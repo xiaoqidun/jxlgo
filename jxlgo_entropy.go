@@ -1,0 +1,2300 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package jxlgo
+
+import (
+	"math/bits"
+	"sort"
+)
+
+// ansLogTabSize、lz77WinSize、huffRootBits等常量定义ANS状态表规模、LZ77滑动窗口大小与哈夫曼根查找表位数
+const (
+	ansLogTabSize = 12
+	ansTabSize    = 1 << ansLogTabSize
+	ansTabMask    = ansTabSize - 1
+	ansSignature  = 0x130000
+	lz77WinSize   = 1 << 20
+	lz77WinMask   = lz77WinSize - 1
+	huffRootBits  = 8
+	huffRootSize  = 1 << huffRootBits
+	huffRootMask  = huffRootSize - 1
+)
+
+// kCodeLengthCodeOrder、kSpecialDistances、ansLogCountLUT等表保存码长前缀解码顺序、LZ77二维距离偏移与ANS对数频次查找表
+var (
+	kCodeLengthCodeOrder    = [18]byte{1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	kCodeLengthPrefixLength = [16]byte{2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4}
+	kCodeLengthPrefixValue  = [16]byte{0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5}
+
+	kSpecialDistances = [120][2]int32{
+		{0, 1}, {1, 0}, {1, 1}, {-1, 1}, {0, 2}, {2, 0}, {1, 2}, {-1, 2}, {2, 1}, {-2, 1}, {2, 2},
+		{-2, 2}, {0, 3}, {3, 0}, {1, 3}, {-1, 3}, {3, 1}, {-3, 1}, {2, 3}, {-2, 3}, {3, 2},
+		{-3, 2}, {0, 4}, {4, 0}, {1, 4}, {-1, 4}, {4, 1}, {-4, 1}, {3, 3}, {-3, 3}, {2, 4},
+		{-2, 4}, {4, 2}, {-4, 2}, {0, 5}, {3, 4}, {-3, 4}, {4, 3}, {-4, 3}, {5, 0}, {1, 5},
+		{-1, 5}, {5, 1}, {-5, 1}, {2, 5}, {-2, 5}, {5, 2}, {-5, 2}, {4, 4}, {-4, 4}, {3, 5},
+		{-3, 5}, {5, 3}, {-5, 3}, {0, 6}, {6, 0}, {1, 6}, {-1, 6}, {6, 1}, {-6, 1}, {2, 6},
+		{-2, 6}, {6, 2}, {-6, 2}, {4, 5}, {-4, 5}, {5, 4}, {-5, 4}, {3, 6}, {-3, 6}, {6, 3},
+		{-6, 3}, {0, 7}, {7, 0}, {1, 7}, {-1, 7}, {5, 5}, {-5, 5}, {7, 1}, {-7, 1}, {4, 6},
+		{-4, 6}, {6, 4}, {-6, 4}, {2, 7}, {-2, 7}, {7, 2}, {-7, 2}, {3, 7}, {-3, 7}, {7, 3},
+		{-7, 3}, {5, 6}, {-5, 6}, {6, 5}, {-6, 5}, {8, 0}, {4, 7}, {-4, 7}, {7, 4}, {-7, 4},
+		{8, 1}, {8, 2}, {6, 6}, {-6, 6}, {8, 3}, {5, 7}, {-5, 7}, {7, 5}, {-7, 5}, {8, 4}, {6, 7},
+		{-6, 7}, {7, 6}, {-7, 6}, {8, 5}, {7, 7}, {-7, 7}, {8, 6}, {8, 7},
+	}
+
+	ansLogCountLUT = func() [128]struct {
+		sym  uint8
+		bits uint8
+	} {
+		codes := [14]struct {
+			code uint8
+			bits uint8
+		}{
+			{0b10001, 5},
+			{0b1011, 4},
+			{0b1111, 4},
+			{0b0011, 4},
+			{0b1001, 4},
+			{0b0111, 4},
+			{0b100, 3},
+			{0b010, 3},
+			{0b101, 3},
+			{0b110, 3},
+			{0b000, 3},
+			{0b100001, 6},
+			{0b0000001, 7},
+			{0b1000001, 7},
+		}
+		var lut [128]struct {
+			sym  uint8
+			bits uint8
+		}
+		for s, c := range codes {
+			step := 1 << c.bits
+			for i := int(c.code); i < 128; i += step {
+				lut[i].sym = uint8(s)
+				lut[i].bits = c.bits
+			}
+		}
+		return lut
+	}()
+)
+
+// hybridUintConfig 表示JXL混合无符号整数编解码配置参数
+type hybridUintConfig struct {
+	splitExponent uint32
+	split         uint32
+	msbInToken    uint32
+	lsbInToken    uint32
+}
+
+// lz77Params 表示熵流中的LZ77回溯复制参数
+type lz77Params struct {
+	enabled   bool
+	minSymbol uint32
+	minLength uint32
+}
+
+// huffEntry 表示哈夫曼解码查找表中的单个符号与码长表项
+type huffEntry struct {
+	sym  uint16
+	bits uint8
+}
+
+// huffTable 表示支持两级查表的规范哈夫曼前缀码解码表
+type huffTable struct {
+	root    [huffRootSize]huffEntry
+	sub     []huffEntry
+	subBits []uint8
+	subOff  []uint32
+}
+
+// ansDist 表示单个ANS分布的归一化频次与别名查表结构
+type ansDist struct {
+	counts  []uint32
+	symbols []uint16
+	offsets []uint16
+	cutoffs []uint16
+}
+
+// entropyDecoder 表示支持前缀码、rANS及LZ77的JXL熵解码器
+type entropyDecoder struct {
+	numDist         int
+	numClusters     int
+	lz77            lz77Params
+	lzDistCtx       int
+	lzLenConf       hybridUintConfig
+	clusters        []uint8
+	configs         []hybridUintConfig
+	usePrefix       bool
+	logAlphabetSize uint32
+	logBucketSize   uint32
+	bucketMask      uint32
+	huff            []huffTable
+	ans             []ansDist
+	state           uint32
+	stateInited     bool
+	window          []uint32
+	numToCopy       uint32
+	copyPos         uint32
+	numDecoded      uint32
+	distMultiplier  uint32
+}
+
+// entropyToken 表示待熵编码的上下文编号与无符号整数值对
+type entropyToken struct {
+	ctx uint16
+	val uint32
+}
+
+// encodedToken 表示经混合无符号整数拆分后的聚类、令牌与附加位信息
+type encodedToken struct {
+	cluster uint8
+	token   uint16
+	nbits   uint8
+	bits    uint32
+}
+
+// huffEncCode 表示单个符号的位反转哈夫曼编码字与位长
+type huffEncCode struct {
+	code uint16
+	bits uint8
+}
+
+// entropyEncoder 表示支持多流共享码表的哈夫曼与rANS熵编码器
+type entropyEncoder struct {
+	clusters    []uint8
+	numClusters int
+	configs     []hybridUintConfig
+	usePrefix   bool
+	huffEnc     [][]huffEncCode
+	allCounts   [][]uint32
+	invAlias    [][][]uint16
+}
+
+// rawEncSym 表示LZ77匹配转换后的单个原始熵编码符号及其附加位
+type rawEncSym struct {
+	cluster uint8
+	sym     uint32
+	nb      uint8
+	eb      uint32
+}
+
+// ceilLog2 计算不小于log2(x)的最小非负整数
+// 入参: x 待计算的无符号整数
+// 返回: uint32 向上取整后的二进制对数值
+func ceilLog2(x uint32) uint32 {
+	if x <= 1 {
+		return 0
+	}
+	return uint32(bits.Len32(x - 1))
+}
+
+// readHybridUintConfig 从位读取器解析混合无符号整数编码配置
+// 入参: br 源位读取器, logAlphabetSize 字母表大小的对数位宽
+// 返回: hybridUintConfig 解析得到的配置参数, error 读取或校验错误
+func readHybridUintConfig(br *bitReader, logAlphabetSize uint32) (hybridUintConfig, error) {
+	var cfg hybridUintConfig
+	seBits := int(ceilLog2(logAlphabetSize + 1))
+	se, err := br.readBits(seBits)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.splitExponent = uint32(se)
+	if cfg.splitExponent > logAlphabetSize {
+		return cfg, formatErr("entropy", "split_exponent exceeds log_alphabet_size")
+	}
+	if cfg.splitExponent != logAlphabetSize {
+		nbits := int(ceilLog2(cfg.splitExponent + 1))
+		msb, err := br.readBits(nbits)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.msbInToken = uint32(msb)
+		if cfg.msbInToken > cfg.splitExponent {
+			return cfg, formatErr("entropy", "msb_in_token exceeds split_exponent")
+		}
+		nbits = int(ceilLog2(cfg.splitExponent - cfg.msbInToken + 1))
+		lsb, err := br.readBits(nbits)
+		if err != nil {
+			return cfg, err
+		}
+		cfg.lsbInToken = uint32(lsb)
+		if cfg.msbInToken+cfg.lsbInToken > cfg.splitExponent {
+			return cfg, formatErr("entropy", "msb_in_token + lsb_in_token exceeds split_exponent")
+		}
+	}
+	cfg.split = 1 << cfg.splitExponent
+	return cfg, nil
+}
+
+// writeHybridUintConfig 将混合无符号整数编码配置写入位写入器
+// 入参: bw 目标位写入器, cfg 待写入的配置参数, logAlphabetSize 字母表大小的对数位宽
+func writeHybridUintConfig(bw *bitWriter, cfg hybridUintConfig, logAlphabetSize uint32) {
+	seBits := int(ceilLog2(logAlphabetSize + 1))
+	bw.writeBits(uint64(cfg.splitExponent), seBits)
+	if cfg.splitExponent != logAlphabetSize {
+		nbits := int(ceilLog2(cfg.splitExponent + 1))
+		bw.writeBits(uint64(cfg.msbInToken), nbits)
+		nbits = int(ceilLog2(cfg.splitExponent - cfg.msbInToken + 1))
+		bw.writeBits(uint64(cfg.lsbInToken), nbits)
+	}
+}
+
+// readU8ANS 从位读取器读取JXL规范定义的变长U8整数
+// 入参: br 源位读取器
+// 返回: uint32 解码得到的无符号整数, error 读取错误
+func readU8ANS(br *bitReader) (uint32, error) {
+	b, err := br.readBits(1)
+	if err != nil {
+		return 0, err
+	}
+	if b == 0 {
+		return 0, nil
+	}
+	n, err := br.readBits(3)
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 1, nil
+	}
+	v, err := br.readBits(int(n))
+	if err != nil {
+		return 0, err
+	}
+	return uint32(v) + (1 << n), nil
+}
+
+// writeU8ANS 将非负整数按JXL规范的变长U8格式写入位写入器
+// 入参: bw 目标位写入器, v 待写入的无符号整数
+func writeU8ANS(bw *bitWriter, v uint32) {
+	if v == 0 {
+		bw.writeBits(0, 1)
+		return
+	}
+	bw.writeBits(1, 1)
+	n := uint32(bits.Len32(v) - 1)
+	bw.writeBits(uint64(n), 3)
+	if n > 0 {
+		bw.writeBits(uint64(v-(1<<n)), int(n))
+	}
+}
+
+// buildHuffTable 根据各符号码长或单符号特例构建两级哈夫曼解码查找表
+// 入参: lengths 各符号对应的哈夫曼码长数组, singleSym 单符号模式下的唯一符号值，非单符号时为-1
+// 返回: huffTable 构建完成的哈夫曼解码表, error 码长非法或码树不完备错误
+func buildHuffTable(lengths []uint8, singleSym int) (huffTable, error) {
+	var ht huffTable
+	if singleSym >= 0 {
+		e := huffEntry{sym: uint16(singleSym), bits: 0}
+		for i := range ht.root {
+			ht.root[i] = e
+		}
+		return ht, nil
+	}
+	var blCount [16]uint32
+	maxBits := 0
+	for _, l := range lengths {
+		if l > 15 {
+			return ht, formatErr("entropy", "huffman code length exceeds 15")
+		}
+		if l > 0 {
+			blCount[l]++
+			if int(l) > maxBits {
+				maxBits = int(l)
+			}
+		}
+	}
+	if maxBits == 0 {
+		return ht, formatErr("entropy", "empty huffman table")
+	}
+	var nextCode [16]uint32
+	var code uint32
+	for b := 1; b <= 15; b++ {
+		code = (code + blCount[b-1]) << 1
+		nextCode[b] = code
+	}
+	if code+(blCount[15]) != (1 << 15) {
+		var space uint32 = 1 << 15
+		for b := 1; b <= 15; b++ {
+			space -= blCount[b] << (15 - b)
+		}
+		if space != 0 {
+			return ht, formatErr("entropy", "incomplete or oversubscribed huffman code")
+		}
+	}
+	if maxBits > huffRootBits {
+		ht.subBits = make([]uint8, huffRootSize)
+		ht.subOff = make([]uint32, huffRootSize)
+		var maxSub [huffRootSize]uint8
+		var tmpCode [16]uint32
+		copy(tmpCode[:], nextCode[:])
+		for sym, l := range lengths {
+			if l == 0 {
+				continue
+			}
+			c := tmpCode[l]
+			tmpCode[l]++
+			rev := bits.Reverse16(uint16(c)) >> (16 - l)
+			if l > huffRootBits {
+				rIdx := rev & huffRootMask
+				if l-huffRootBits > maxSub[rIdx] {
+					maxSub[rIdx] = l - huffRootBits
+				}
+			}
+			_ = sym
+		}
+		var totalSub uint32
+		for rIdx := range huffRootSize {
+			if maxSub[rIdx] > 0 {
+				ht.subBits[rIdx] = maxSub[rIdx]
+				ht.subOff[rIdx] = totalSub
+				ht.root[rIdx] = huffEntry{sym: uint16(rIdx), bits: 0xff}
+				totalSub += 1 << maxSub[rIdx]
+			}
+		}
+		ht.sub = make([]huffEntry, totalSub)
+	}
+	for sym, l := range lengths {
+		if l == 0 {
+			continue
+		}
+		c := nextCode[l]
+		nextCode[l]++
+		rev := uint32(bits.Reverse16(uint16(c)) >> (16 - l))
+		if l <= huffRootBits {
+			step := uint32(1) << l
+			e := huffEntry{sym: uint16(sym), bits: l}
+			for i := rev; i < huffRootSize; i += step {
+				ht.root[i] = e
+			}
+		} else {
+			rIdx := rev & huffRootMask
+			sb := ht.subBits[rIdx]
+			off := ht.subOff[rIdx]
+			subLen := l - huffRootBits
+			subCode := rev >> huffRootBits
+			step := uint32(1) << subLen
+			subSize := uint32(1) << sb
+			e := huffEntry{sym: uint16(sym), bits: subLen}
+			for i := subCode; i < subSize; i += step {
+				ht.sub[off+i] = e
+			}
+		}
+	}
+	return ht, nil
+}
+
+// decode 使用两级哈夫曼查找表从位读取器解码单个前缀码符号
+// 入参: br 源位读取器
+// 返回: uint16 解码得到的符号值
+func (ht *huffTable) decode(br *bitReader) uint16 {
+	v := uint32(br.peekBits(huffRootBits))
+	e := ht.root[v]
+	if e.bits != 0xff {
+		br.consumeBits(int(e.bits))
+		return e.sym
+	}
+	br.consumeBits(huffRootBits)
+	sb := ht.subBits[v]
+	sv := uint32(br.peekBits(int(sb)))
+	se := ht.sub[ht.subOff[v]+sv]
+	br.consumeBits(int(se.bits))
+	return se.sym
+}
+
+// readPrefixCode 从位读取器解析简单或复杂前缀码定义并构建哈夫曼解码表
+// 入参: br 源位读取器, alphabetSize 当前分布的字母表大小
+// 返回: huffTable 构建完成的哈夫曼解码表, error 读取或码表校验错误
+func readPrefixCode(br *bitReader, alphabetSize int) (huffTable, error) {
+	if alphabetSize <= 0 {
+		return huffTable{}, formatErr("entropy", "zero alphabet size")
+	}
+	if alphabetSize == 1 {
+		return buildHuffTable(nil, 0)
+	}
+	hskip, err := br.readBits(2)
+	if err != nil {
+		return huffTable{}, err
+	}
+	if hskip == 1 {
+		nsymVal, err := br.readBits(2)
+		if err != nil {
+			return huffTable{}, err
+		}
+		nsym := int(nsymVal) + 1
+		abits := int(ceilLog2(uint32(alphabetSize)))
+		var syms [4]int
+		for i := range nsym {
+			s, err := br.readBits(abits)
+			if err != nil {
+				return huffTable{}, err
+			}
+			if int(s) >= alphabetSize {
+				return huffTable{}, formatErr("entropy", "simple prefix symbol out of range")
+			}
+			for j := range i {
+				if syms[j] == int(s) {
+					return huffTable{}, formatErr("entropy", "duplicate symbol in simple prefix code")
+				}
+			}
+			syms[i] = int(s)
+		}
+		if nsym == 1 {
+			return buildHuffTable(nil, syms[0])
+		}
+		lengths := make([]uint8, alphabetSize)
+		switch nsym {
+		case 2:
+			lengths[syms[0]] = 1
+			lengths[syms[1]] = 1
+		case 3:
+			lengths[syms[0]] = 1
+			lengths[syms[1]] = 2
+			lengths[syms[2]] = 2
+		case 4:
+			ts, err := br.readBits(1)
+			if err != nil {
+				return huffTable{}, err
+			}
+			if ts == 0 {
+				lengths[syms[0]] = 2
+				lengths[syms[1]] = 2
+				lengths[syms[2]] = 2
+				lengths[syms[3]] = 2
+			} else {
+				lengths[syms[0]] = 1
+				lengths[syms[1]] = 2
+				lengths[syms[2]] = 3
+				lengths[syms[3]] = 3
+			}
+		}
+		return buildHuffTable(lengths, -1)
+	}
+	var clLengths [18]uint8
+	space := 32
+	numCodes := 0
+	singleCL := -1
+	for i := int(hskip); i < 18 && space > 0; i++ {
+		idx := kCodeLengthCodeOrder[i]
+		peek := br.peekBits(4)
+		clLen := kCodeLengthPrefixLength[peek]
+		clVal := kCodeLengthPrefixValue[peek]
+		if _, err := br.readBits(int(clLen)); err != nil {
+			return huffTable{}, err
+		}
+		clLengths[idx] = clVal
+		if clVal != 0 {
+			space -= 32 >> clVal
+			numCodes++
+			singleCL = int(idx)
+			if space < 0 {
+				return huffTable{}, formatErr("entropy", "oversubscribed code-length prefix code")
+			}
+		}
+	}
+	if numCodes == 0 || (numCodes != 1 && space != 0) {
+		return huffTable{}, formatErr("entropy", "invalid code-length prefix code")
+	}
+	var clTable huffTable
+	if numCodes == 1 {
+		clTable, err = buildHuffTable(nil, singleCL)
+	} else {
+		clTable, err = buildHuffTable(clLengths[:], -1)
+	}
+	if err != nil {
+		return huffTable{}, err
+	}
+	lengths := make([]uint8, alphabetSize)
+	prevLen := uint8(8)
+	repeat := 0
+	repeatCodeLen := uint8(0)
+	symSpace := 32768
+	sym := 0
+	for sym < alphabetSize && symSpace > 0 {
+		code := clTable.decode(br)
+		if err := br.checkOverrun(); err != nil {
+			return huffTable{}, err
+		}
+		if code < 16 {
+			repeat = 0
+			lengths[sym] = uint8(code)
+			sym++
+			if code != 0 {
+				prevLen = uint8(code)
+				symSpace -= 32768 >> code
+				if symSpace < 0 {
+					return huffTable{}, formatErr("entropy", "oversubscribed prefix code")
+				}
+			}
+		} else {
+			extraBits := int(code - 14)
+			newLen := uint8(0)
+			if code == 16 {
+				newLen = prevLen
+			}
+			if repeatCodeLen != newLen {
+				repeat = 0
+				repeatCodeLen = newLen
+			}
+			oldRepeat := repeat
+			if repeat > 0 {
+				repeat = (repeat - 2) << extraBits
+			}
+			v, err := br.readBits(extraBits)
+			if err != nil {
+				return huffTable{}, err
+			}
+			repeat += int(v) + 3
+			delta := repeat - oldRepeat
+			if sym+delta > alphabetSize {
+				return huffTable{}, formatErr("entropy", "prefix code repeat exceeds alphabet")
+			}
+			if repeatCodeLen != 0 {
+				for range delta {
+					lengths[sym] = repeatCodeLen
+					sym++
+				}
+				symSpace -= delta * (32768 >> repeatCodeLen)
+				if symSpace < 0 {
+					return huffTable{}, formatErr("entropy", "oversubscribed prefix code on repeat")
+				}
+			} else {
+				sym += delta
+			}
+		}
+	}
+	if symSpace != 0 {
+		return huffTable{}, formatErr("entropy", "incomplete complex prefix code")
+	}
+	return buildHuffTable(lengths, -1)
+}
+
+// readANSDistribution 从位读取器解析单个ANS概率分布并构建别名解码表
+// 入参: br 源位读取器, logAlphabetSize 字母表大小的对数位宽
+// 返回: ansDist 构建完成的ANS分布结构, error 读取或分布校验错误
+func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error) {
+	tableSize := 1 << logAlphabetSize
+	counts := make([]uint32, tableSize)
+	var alphabetSize int
+	b1, err := br.readBool()
+	if err != nil {
+		return ansDist{}, err
+	}
+	if b1 {
+		b2, err := br.readBool()
+		if err != nil {
+			return ansDist{}, err
+		}
+		if b2 {
+			v1, err := readU8ANS(br)
+			if err != nil {
+				return ansDist{}, err
+			}
+			v2, err := readU8ANS(br)
+			if err != nil {
+				return ansDist{}, err
+			}
+			if v1 == v2 || int(v1) >= tableSize || int(v2) >= tableSize {
+				return ansDist{}, formatErr("entropy", "invalid 2-symbol ANS distribution")
+			}
+			c1, err := br.readBits(12)
+			if err != nil {
+				return ansDist{}, err
+			}
+			counts[v1] = uint32(c1)
+			counts[v2] = ansTabSize - uint32(c1)
+			alphabetSize = 1 + int(max(v1, v2))
+		} else {
+			x, err := readU8ANS(br)
+			if err != nil {
+				return ansDist{}, err
+			}
+			if int(x) >= tableSize {
+				return ansDist{}, formatErr("entropy", "invalid 1-symbol ANS distribution")
+			}
+			counts[x] = ansTabSize
+			alphabetSize = 1 + int(x)
+		}
+	} else {
+		flat, err := br.readBool()
+		if err != nil {
+			return ansDist{}, err
+		}
+		if flat {
+			sz, err := readU8ANS(br)
+			if err != nil {
+				return ansDist{}, err
+			}
+			alphabetSize = int(sz) + 1
+			if alphabetSize > tableSize {
+				return ansDist{}, formatErr("entropy", "flat ANS alphabet exceeds table size")
+			}
+			base := uint32(ansTabSize / alphabetSize)
+			rem := ansTabSize % alphabetSize
+			for i := range alphabetSize {
+				counts[i] = base
+			}
+			for i := range rem {
+				counts[i]++
+			}
+		} else {
+			var length uint32
+			for length < 3 {
+				b, err := br.readBool()
+				if err != nil {
+					return ansDist{}, err
+				}
+				if b {
+					length++
+				} else {
+					break
+				}
+			}
+			shiftExtra, err := br.readBits(int(length))
+			if err != nil {
+				return ansDist{}, err
+			}
+			shift := int(shiftExtra) + (1 << length) - 1
+			if shift > 13 {
+				return ansDist{}, formatErr("entropy", "ANS shift exceeds 13")
+			}
+			sz, err := readU8ANS(br)
+			if err != nil {
+				return ansDist{}, err
+			}
+			alphabetSize = int(sz) + 3
+			if alphabetSize > tableSize {
+				return ansDist{}, formatErr("entropy", "ANS alphabet size exceeds table size")
+			}
+			logcounts := make([]int, alphabetSize)
+			same := make([]int, alphabetSize)
+			omitLog := -1
+			omitPos := -1
+			for i := 0; i < alphabetSize; i++ {
+				peek := br.peekBits(7)
+				entry := ansLogCountLUT[peek]
+				if _, err := br.readBits(int(entry.bits)); err != nil {
+					return ansDist{}, err
+				}
+				lc := int(entry.sym)
+				logcounts[i] = lc
+				if lc == 13 {
+					rle, err := readU8ANS(br)
+					if err != nil {
+						return ansDist{}, err
+					}
+					same[i] = int(rle) + 5
+					i += int(rle) + 3
+					continue
+				}
+				if lc > omitLog {
+					omitLog = lc
+					omitPos = i
+				}
+			}
+			if omitPos < 0 || (omitPos+1 < alphabetSize && logcounts[omitPos+1] == 13) {
+				return ansDist{}, formatErr("entropy", "invalid ANS omit position")
+			}
+			var totalCount uint32
+			var prev uint32
+			numSame := 0
+			for i := range alphabetSize {
+				if same[i] != 0 {
+					numSame = same[i] - 1
+					if i > 0 {
+						prev = counts[i-1]
+					} else {
+						prev = 0
+					}
+				}
+				if numSame > 0 {
+					counts[i] = prev
+					numSame--
+				} else {
+					code := logcounts[i]
+					if i == omitPos || code == 0 {
+						continue
+					}
+					if code == 1 {
+						counts[i] = 1
+					} else {
+						bitcount := min(max(0, shift-((12-code+1)>>1)), code-1)
+						extra, err := br.readBits(bitcount)
+						if err != nil {
+							return ansDist{}, err
+						}
+						counts[i] = (1 << (code - 1)) + (uint32(extra) << (code - 1 - bitcount))
+					}
+				}
+				totalCount += counts[i]
+			}
+			if totalCount > ansTabSize {
+				return ansDist{}, formatErr("entropy", "ANS distribution total exceeds 4096")
+			}
+			counts[omitPos] = ansTabSize - totalCount
+		}
+	}
+	return buildAliasTable(counts, alphabetSize, logAlphabetSize)
+}
+
+// buildAliasTable 根据归一化ANS符号频次构建O(1)解码所需的别名查找表
+// 入参: counts 总和为4096的符号频次切片, alphabetSize 有效字母表大小, logAlphabetSize 字母表大小的对数位宽
+// 返回: ansDist 包含别名表的ANS分布结构, error 分布为空或桶平衡失败错误
+func buildAliasTable(counts []uint32, alphabetSize int, logAlphabetSize uint32) (ansDist, error) {
+	logBucketSize := ansLogTabSize - logAlphabetSize
+	bucketSize := uint32(1) << logBucketSize
+	tableSize := 1 << logAlphabetSize
+	symbols := make([]uint16, tableSize)
+	offsets := make([]uint16, tableSize)
+	cutoffs := make([]uint16, tableSize)
+	nonZeroCount := 0
+	singleSym := 0
+	for i := range alphabetSize {
+		if counts[i] > 0 {
+			nonZeroCount++
+			singleSym = i
+		}
+	}
+	if nonZeroCount == 0 {
+		return ansDist{}, formatErr("entropy", "empty ANS distribution")
+	}
+	if nonZeroCount == 1 {
+		for i := range tableSize {
+			symbols[i] = uint16(singleSym)
+			offsets[i] = uint16(bucketSize * uint32(i))
+			cutoffs[i] = 0
+		}
+		return ansDist{counts: counts, symbols: symbols, offsets: offsets, cutoffs: cutoffs}, nil
+	}
+	overfull := make([]int, 0, tableSize)
+	underfull := make([]int, 0, tableSize)
+	for i := range alphabetSize {
+		c := counts[i]
+		cutoffs[i] = uint16(c)
+		symbols[i] = uint16(i)
+		if c > bucketSize {
+			overfull = append(overfull, i)
+		} else if c < bucketSize {
+			underfull = append(underfull, i)
+		}
+	}
+	for i := alphabetSize; i < tableSize; i++ {
+		cutoffs[i] = 0
+		symbols[i] = uint16(i)
+		underfull = append(underfull, i)
+	}
+	for len(overfull) > 0 {
+		if len(underfull) == 0 {
+			return ansDist{}, formatErr("entropy", "invalid ANS alias table balance")
+		}
+		o := overfull[len(overfull)-1]
+		overfull = overfull[:len(overfull)-1]
+		u := underfull[len(underfull)-1]
+		underfull = underfull[:len(underfull)-1]
+		by := bucketSize - uint32(cutoffs[u])
+		cutoffs[o] -= uint16(by)
+		symbols[u] = uint16(o)
+		offsets[u] = cutoffs[o]
+		if uint32(cutoffs[o]) < bucketSize {
+			underfull = append(underfull, o)
+		} else if uint32(cutoffs[o]) > bucketSize {
+			overfull = append(overfull, o)
+		}
+	}
+	for i := range tableSize {
+		if uint32(cutoffs[i]) == bucketSize {
+			symbols[i] = uint16(i)
+			offsets[i] = 0
+			cutoffs[i] = 0
+		} else {
+			offsets[i] -= cutoffs[i]
+		}
+	}
+	return ansDist{counts: counts, symbols: symbols, offsets: offsets, cutoffs: cutoffs}, nil
+}
+
+// readContextMap 从位读取器解析上下文到聚类的映射表并可选执行MTF逆变换
+// 入参: br 源位读取器, numDist 上下文总数, allowLZ77 是否允许嵌套熵流启用LZ77
+// 返回: []uint8 上下文到聚类的映射切片, int 聚类总数, error 读取或映射校验错误
+func readContextMap(br *bitReader, numDist int, allowLZ77 bool) ([]uint8, int, error) {
+	if numDist <= 0 {
+		return nil, 0, formatErr("entropy", "zero numDist in context map")
+	}
+	if numDist == 1 {
+		return []uint8{0}, 1, nil
+	}
+	clusters := make([]uint8, numDist)
+	isSimple, err := br.readBool()
+	if err != nil {
+		return nil, 0, err
+	}
+	if isSimple {
+		nbitsVal, err := br.readBits(2)
+		if err != nil {
+			return nil, 0, err
+		}
+		nbits := int(nbitsVal)
+		for i := range numDist {
+			v, err := br.readBits(nbits)
+			if err != nil {
+				return nil, 0, err
+			}
+			clusters[i] = uint8(v)
+		}
+	} else {
+		useMTF, err := br.readBool()
+		if err != nil {
+			return nil, 0, err
+		}
+		subDec, err := newEntropyDecoderInternal(br, 1, allowLZ77 && numDist > 2)
+		if err != nil {
+			return nil, 0, err
+		}
+		for i := range numDist {
+			v, err := subDec.readUint(br, 0)
+			if err != nil {
+				return nil, 0, err
+			}
+			if v >= 256 {
+				return nil, 0, formatErr("entropy", "cluster id exceeds 255")
+			}
+			clusters[i] = uint8(v)
+		}
+		if err := subDec.checkFinalState(); err != nil {
+			return nil, 0, err
+		}
+		if useMTF {
+			var mtf [256]uint8
+			for i := range 256 {
+				mtf[i] = uint8(i)
+			}
+			for i := range numDist {
+				idx := int(clusters[i])
+				val := mtf[idx]
+				clusters[i] = val
+				if idx != 0 {
+					copy(mtf[1:idx+1], mtf[0:idx])
+					mtf[0] = val
+				}
+			}
+		}
+	}
+	maxCluster := 0
+	for _, c := range clusters {
+		if int(c) > maxCluster {
+			maxCluster = int(c)
+		}
+	}
+	numClusters := maxCluster + 1
+	if numClusters > numDist || numClusters > 255 {
+		return nil, 0, formatErr("entropy", "invalid number of clusters")
+	}
+	return clusters, numClusters, nil
+}
+
+// newEntropyDecoder 从位读取器解析熵流头部并创建允许LZ77的熵解码器
+// 入参: br 源位读取器, numDist 熵流上下文数量
+// 返回: *entropyDecoder 初始化完成的熵解码器, error 解析错误
+func newEntropyDecoder(br *bitReader, numDist int) (*entropyDecoder, error) {
+	return newEntropyDecoderInternal(br, numDist, true)
+}
+
+// newEntropyDecoderInternal 从位读取器解析LZ77配置、上下文映射与码表以构造熵解码器
+// 入参: br 源位读取器, numDist 熵流上下文数量, allowLZ77 是否允许启用LZ77压缩
+// 返回: *entropyDecoder 初始化完成的熵解码器, error 解析或校验错误
+func newEntropyDecoderInternal(br *bitReader, numDist int, allowLZ77 bool) (*entropyDecoder, error) {
+	ed := &entropyDecoder{numDist: numDist}
+	lzEnabled, err := br.readBool()
+	if err != nil {
+		return nil, err
+	}
+	ed.lz77.enabled = lzEnabled
+	if lzEnabled {
+		if !allowLZ77 {
+			return nil, formatErr("entropy", "LZ77 forbidden in nested small context map")
+		}
+		ed.lz77.minSymbol, err = br.readU32(224, 0, 512, 0, 4096, 0, 8, 15)
+		if err != nil {
+			return nil, err
+		}
+		ed.lz77.minLength, err = br.readU32(3, 0, 4, 0, 5, 2, 9, 8)
+		if err != nil {
+			return nil, err
+		}
+		ed.lzDistCtx = numDist
+		numDist++
+		ed.numDist = numDist
+		ed.lzLenConf, err = readHybridUintConfig(br, 8)
+		if err != nil {
+			return nil, err
+		}
+	}
+	clusters, numClusters, err := readContextMap(br, numDist, true)
+	if err != nil {
+		return nil, err
+	}
+	ed.clusters = clusters
+	ed.numClusters = numClusters
+	ed.usePrefix, err = br.readBool()
+	if err != nil {
+		return nil, err
+	}
+	if ed.usePrefix {
+		ed.logAlphabetSize = 15
+	} else {
+		v, err := br.readBits(2)
+		if err != nil {
+			return nil, err
+		}
+		ed.logAlphabetSize = 5 + uint32(v)
+		ed.logBucketSize = ansLogTabSize - ed.logAlphabetSize
+		ed.bucketMask = (1 << ed.logBucketSize) - 1
+	}
+	ed.configs = make([]hybridUintConfig, numClusters)
+	for i := range numClusters {
+		ed.configs[i], err = readHybridUintConfig(br, ed.logAlphabetSize)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if ed.usePrefix {
+		counts := make([]int, numClusters)
+		for i := range numClusters {
+			hasMore, err := br.readBool()
+			if err != nil {
+				return nil, err
+			}
+			if !hasMore {
+				counts[i] = 1
+			} else {
+				n, err := br.readBits(4)
+				if err != nil {
+					return nil, err
+				}
+				extra, err := br.readBits(int(n))
+				if err != nil {
+					return nil, err
+				}
+				counts[i] = 1 + (1 << n) + int(extra)
+				if counts[i] > 1<<15 {
+					return nil, formatErr("entropy", "prefix alphabet size exceeds 32768")
+				}
+			}
+		}
+		ed.huff = make([]huffTable, numClusters)
+		for i := range numClusters {
+			ed.huff[i], err = readPrefixCode(br, counts[i])
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		ed.ans = make([]ansDist, numClusters)
+		for i := range numClusters {
+			ed.ans[i], err = readANSDistribution(br, ed.logAlphabetSize)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if ed.lz77.enabled {
+		ed.window = make([]uint32, lz77WinSize)
+	}
+	return ed, nil
+}
+
+// cloneForStream 共享只读码表并克隆独立解码状态以供单个子流使用
+// 入参: distMultiplier LZ77二维特殊距离行跨度乘数
+// 返回: *entropyDecoder 带有独立状态与滑动窗口的熵解码器副本
+func (ed *entropyDecoder) cloneForStream(distMultiplier uint32) *entropyDecoder {
+	cp := &entropyDecoder{
+		numDist:         ed.numDist,
+		numClusters:     ed.numClusters,
+		lz77:            ed.lz77,
+		lzDistCtx:       ed.lzDistCtx,
+		lzLenConf:       ed.lzLenConf,
+		clusters:        ed.clusters,
+		configs:         ed.configs,
+		usePrefix:       ed.usePrefix,
+		logAlphabetSize: ed.logAlphabetSize,
+		logBucketSize:   ed.logBucketSize,
+		bucketMask:      ed.bucketMask,
+		huff:            ed.huff,
+		ans:             ed.ans,
+		distMultiplier:  distMultiplier,
+	}
+	if cp.lz77.enabled {
+		cp.window = make([]uint32, lz77WinSize)
+	}
+	return cp
+}
+
+// readSymbol 按指定聚类从位读取器解码单个哈夫曼或rANS原始符号
+// 入参: br 源位读取器, cluster 目标分布聚类编号
+// 返回: uint32 解码得到的符号值, error 读取或越界错误
+func (ed *entropyDecoder) readSymbol(br *bitReader, cluster uint8) (uint32, error) {
+	if ed.usePrefix {
+		sym := uint32(ed.huff[cluster].decode(br))
+		if err := br.checkOverrun(); err != nil {
+			return 0, err
+		}
+		return sym, nil
+	}
+	if !ed.stateInited {
+		s, err := br.readBits(32)
+		if err != nil {
+			return 0, err
+		}
+		ed.state = uint32(s)
+		ed.stateInited = true
+	}
+	d := &ed.ans[cluster]
+	idx := ed.state & ansTabMask
+	i := idx >> ed.logBucketSize
+	pos := idx & ed.bucketMask
+	var sym uint32
+	var offset uint32
+	if pos >= uint32(d.cutoffs[i]) {
+		sym = uint32(d.symbols[i])
+		offset = uint32(d.offsets[i]) + pos
+	} else {
+		sym = i
+		offset = pos
+	}
+	ed.state = d.counts[sym]*(ed.state>>ansLogTabSize) + offset
+	if ed.state < (1 << 16) {
+		v, err := br.readBits(16)
+		if err != nil {
+			return 0, err
+		}
+		ed.state = (ed.state << 16) | uint32(v)
+	}
+	return sym, nil
+}
+
+// readHybridUintValue 结合符号令牌与位流中的额外尾数位还原混合无符号整数
+// 入参: br 源位读取器, cfg 混合无符号整数配置, token 已解码的符号令牌
+// 返回: uint32 还原得到的32位无符号整数, error 读取或溢出错误
+func readHybridUintValue(br *bitReader, cfg hybridUintConfig, token uint32) (uint32, error) {
+	if token < cfg.split {
+		return token, nil
+	}
+	n := cfg.splitExponent - cfg.msbInToken - cfg.lsbInToken + ((token - cfg.split) >> (cfg.msbInToken + cfg.lsbInToken))
+	if n >= 32 {
+		return 0, formatErr("entropy", "hybrid uint bit width >= 32")
+	}
+	low := token & ((1 << cfg.lsbInToken) - 1)
+	t := token >> cfg.lsbInToken
+	t &= (1 << cfg.msbInToken) - 1
+	t |= 1 << cfg.msbInToken
+	extra, err := br.readBits(int(n))
+	if err != nil {
+		return 0, err
+	}
+	res := ((uint64(t)<<n | extra) << cfg.lsbInToken) | uint64(low)
+	if res >= (uint64(1) << 32) {
+		return 0, formatErr("entropy", "hybrid uint overflow 32-bit")
+	}
+	return uint32(res), nil
+}
+
+// readUint 按给定上下文解码下一个无符号整数并处理LZ77历史窗口回溯复制
+// 入参: br 源位读取器, ctx 上下文索引
+// 返回: uint32 解码得到的无符号整数, error 读取或上下文越界错误
+func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
+	if ed.numToCopy > 0 {
+		r := ed.window[ed.copyPos&lz77WinMask]
+		ed.copyPos++
+		ed.numToCopy--
+		ed.window[ed.numDecoded&lz77WinMask] = r
+		ed.numDecoded++
+		return r, nil
+	}
+	if ctx < 0 || ctx >= len(ed.clusters) {
+		return 0, formatErr("entropy", "context index out of range")
+	}
+	cluster := ed.clusters[ctx]
+	token, err := ed.readSymbol(br, cluster)
+	if err != nil {
+		return 0, err
+	}
+	if ed.lz77.enabled && token >= ed.lz77.minSymbol {
+		nCopy, err := readHybridUintValue(br, ed.lzLenConf, token-ed.lz77.minSymbol)
+		if err != nil {
+			return 0, err
+		}
+		ed.numToCopy = nCopy + ed.lz77.minLength
+		distCluster := ed.clusters[ed.lzDistCtx]
+		distTok, err := ed.readSymbol(br, distCluster)
+		if err != nil {
+			return 0, err
+		}
+		dist, err := readHybridUintValue(br, ed.configs[distCluster], distTok)
+		if err != nil {
+			return 0, err
+		}
+		var d64 int64
+		if ed.distMultiplier == 0 {
+			d64 = int64(dist) + 1
+		} else if dist < 120 {
+			sd := kSpecialDistances[dist]
+			d64 = int64(sd[0]) + int64(ed.distMultiplier)*int64(sd[1])
+			if d64 < 1 {
+				d64 = 1
+			}
+		} else {
+			d64 = int64(dist) - 119
+		}
+		maxDist := int64(min(ed.numDecoded, lz77WinSize))
+		if d64 > maxDist {
+			d64 = maxDist
+		}
+		ed.copyPos = ed.numDecoded - uint32(d64)
+		r := ed.window[ed.copyPos&lz77WinMask]
+		ed.copyPos++
+		ed.numToCopy--
+		ed.window[ed.numDecoded&lz77WinMask] = r
+		ed.numDecoded++
+		return r, nil
+	}
+	r, err := readHybridUintValue(br, ed.configs[cluster], token)
+	if err != nil {
+		return 0, err
+	}
+	if ed.lz77.enabled {
+		ed.window[ed.numDecoded&lz77WinMask] = r
+		ed.numDecoded++
+	}
+	return r, nil
+}
+
+// checkFinalState 校验rANS解码结束时的状态值是否等于标准终态签名
+// 返回: error 终态不匹配错误
+func (ed *entropyDecoder) checkFinalState() error {
+	if ed.usePrefix || !ed.stateInited {
+		return nil
+	}
+	if ed.state != ansSignature {
+		return formatErrf("entropy", "invalid ANS final state 0x%x", ed.state)
+	}
+	return nil
+}
+
+// encodeHybridUintToken 将32位无符号整数按混合无符号整数配置拆分为令牌及附加位
+// 入参: cfg 混合无符号整数配置, val 待编码的无符号整数
+// 返回: uint16 符号令牌, uint8 附加位宽, uint32 附加位数值
+func encodeHybridUintToken(cfg hybridUintConfig, val uint32) (uint16, uint8, uint32) {
+	if val < cfg.split {
+		return uint16(val), 0, 0
+	}
+	n := uint32(bits.Len32(val)) - 1
+	low := val & ((1 << cfg.lsbInToken) - 1)
+	msbShift := n - cfg.msbInToken
+	msb := (val >> msbShift) & ((1 << cfg.msbInToken) - 1)
+	extraBits := msbShift - cfg.lsbInToken
+	extra := (val >> cfg.lsbInToken) & ((1 << extraBits) - 1)
+	tok := cfg.split + ((n - cfg.splitExponent) << (cfg.msbInToken + cfg.lsbInToken)) + (msb << cfg.lsbInToken) + low
+	return uint16(tok), uint8(extraBits), extra
+}
+
+// buildOptimalPrefixLengths 根据符号频次构建哈夫曼树并生成受最大码长约束的码长数组
+// 入参: freqs 各符号出现频次切片, maxBits 允许的最大码长位数
+// 返回: []uint8 各符号对应的码长切片
+func buildOptimalPrefixLengths(freqs []uint64, maxBits int) []uint8 {
+	n := len(freqs)
+	lengths := make([]uint8, n)
+	type node struct {
+		freq  uint64
+		sym   int
+		left  int
+		right int
+	}
+	active := make([]int, 0, n)
+	nodes := make([]node, 0, n*2)
+	for i, f := range freqs {
+		if f > 0 {
+			nodes = append(nodes, node{freq: f, sym: i, left: -1, right: -1})
+			active = append(active, len(nodes)-1)
+		}
+	}
+	if len(active) == 0 {
+		return lengths
+	}
+	if len(active) == 1 {
+		lengths[nodes[active[0]].sym] = 1
+		return lengths
+	}
+	for len(active) > 1 {
+		sort.Slice(active, func(i, j int) bool {
+			if nodes[active[i]].freq != nodes[active[j]].freq {
+				return nodes[active[i]].freq < nodes[active[j]].freq
+			}
+			return active[i] < active[j]
+		})
+		a := active[0]
+		b := active[1]
+		nodes = append(nodes, node{freq: nodes[a].freq + nodes[b].freq, sym: -1, left: a, right: b})
+		active = append(active[2:], len(nodes)-1)
+	}
+	var walk func(idx, depth int)
+	maxDepth := 0
+	walk = func(idx, depth int) {
+		nd := nodes[idx]
+		if nd.sym >= 0 {
+			lengths[nd.sym] = uint8(depth)
+			if depth > maxDepth {
+				maxDepth = depth
+			}
+			return
+		}
+		walk(nd.left, depth+1)
+		walk(nd.right, depth+1)
+	}
+	walk(active[0], 0)
+	if maxDepth > maxBits {
+		limitPrefixLengths(lengths, freqs, maxBits)
+	}
+	return lengths
+}
+
+// limitPrefixLengths 将超出上限的哈夫曼码长截断至maxBits并按Kraft不等式重新平衡码长空间
+// 入参: lengths 待就地调整的码长数组, freqs 各符号出现频次切片, maxBits 允许的最大码长位数
+func limitPrefixLengths(lengths []uint8, freqs []uint64, maxBits int) {
+	syms := make([]int, 0, len(lengths))
+	for i, l := range lengths {
+		if l > 0 {
+			if int(l) > maxBits {
+				lengths[i] = uint8(maxBits)
+			}
+			syms = append(syms, i)
+		}
+	}
+	sort.Slice(syms, func(i, j int) bool {
+		if freqs[syms[i]] != freqs[syms[j]] {
+			return freqs[syms[i]] > freqs[syms[j]]
+		}
+		return syms[i] < syms[j]
+	})
+	maxSpace := 1 << maxBits
+	used := 0
+	for _, s := range syms {
+		used += 1 << (maxBits - int(lengths[s]))
+	}
+	for used > maxSpace {
+		for i := len(syms) - 1; i >= 0 && used > maxSpace; i-- {
+			s := syms[i]
+			if int(lengths[s]) < maxBits {
+				used -= 1 << (maxBits - int(lengths[s]) - 1)
+				lengths[s]++
+			}
+		}
+	}
+	for used < maxSpace {
+		changed := false
+		for _, s := range syms {
+			if lengths[s] > 1 {
+				add := 1 << (maxBits - int(lengths[s]))
+				if used+add <= maxSpace {
+					used += add
+					lengths[s]--
+					changed = true
+					break
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+}
+
+// buildCanonicalHuffEnc 根据符号码长数组生成位反转后的规范哈夫曼编码表
+// 入参: lengths 各符号对应的码长数组
+// 返回: []huffEncCode 规范哈夫曼编码表
+func buildCanonicalHuffEnc(lengths []uint8) []huffEncCode {
+	enc := make([]huffEncCode, len(lengths))
+	var blCount [16]uint32
+	nonZero := 0
+	for _, l := range lengths {
+		if l > 0 {
+			blCount[l]++
+			nonZero++
+		}
+	}
+	if nonZero <= 1 {
+		return enc
+	}
+	var nextCode [16]uint32
+	var code uint32
+	for b := 1; b <= 15; b++ {
+		code = (code + blCount[b-1]) << 1
+		nextCode[b] = code
+	}
+	for sym, l := range lengths {
+		if l > 0 {
+			c := nextCode[l]
+			nextCode[l]++
+			rev := bits.Reverse16(uint16(c)) >> (16 - l)
+			enc[sym] = huffEncCode{code: rev, bits: l}
+		}
+	}
+	return enc
+}
+
+// writePrefixCode 将哈夫曼码长数组按JXL简单或复杂前缀码格式写入位写入器
+// 入参: bw 目标位写入器, lengths 各符号对应的码长数组, alphabetSize 字母表大小
+func writePrefixCode(bw *bitWriter, lengths []uint8, alphabetSize int) {
+	if alphabetSize <= 1 {
+		return
+	}
+	var used []int
+	for i := range alphabetSize {
+		if lengths[i] > 0 {
+			used = append(used, i)
+		}
+	}
+	if len(used) == 0 {
+		bw.writeBits(1, 2)
+		bw.writeBits(0, 2)
+		abits := int(ceilLog2(uint32(alphabetSize)))
+		bw.writeBits(0, abits)
+		return
+	}
+	if len(used) <= 4 {
+		if len(used) == 1 {
+			bw.writeBits(1, 2)
+			bw.writeBits(0, 2)
+			abits := int(ceilLog2(uint32(alphabetSize)))
+			bw.writeBits(uint64(used[0]), abits)
+			return
+		}
+		if len(used) == 2 {
+			bw.writeBits(1, 2)
+			bw.writeBits(1, 2)
+			abits := int(ceilLog2(uint32(alphabetSize)))
+			bw.writeBits(uint64(used[0]), abits)
+			bw.writeBits(uint64(used[1]), abits)
+			return
+		}
+		if len(used) == 3 {
+			var s1 int
+			var s2 []int
+			for _, s := range used {
+				if lengths[s] == 1 {
+					s1 = s
+				} else {
+					s2 = append(s2, s)
+				}
+			}
+			if len(s2) == 2 {
+				bw.writeBits(1, 2)
+				bw.writeBits(2, 2)
+				abits := int(ceilLog2(uint32(alphabetSize)))
+				bw.writeBits(uint64(s1), abits)
+				bw.writeBits(uint64(s2[0]), abits)
+				bw.writeBits(uint64(s2[1]), abits)
+				return
+			}
+		}
+		if len(used) == 4 {
+			all2 := true
+			for _, s := range used {
+				if lengths[s] != 2 {
+					all2 = false
+					break
+				}
+			}
+			if all2 {
+				bw.writeBits(1, 2)
+				bw.writeBits(3, 2)
+				abits := int(ceilLog2(uint32(alphabetSize)))
+				for _, s := range used {
+					bw.writeBits(uint64(s), abits)
+				}
+				bw.writeBits(0, 1)
+				return
+			}
+			var s1, s2 int
+			var s3 []int
+			c1, c2 := 0, 0
+			for _, s := range used {
+				switch lengths[s] {
+				case 1:
+					s1 = s
+					c1++
+				case 2:
+					s2 = s
+					c2++
+				case 3:
+					s3 = append(s3, s)
+				}
+			}
+			if c1 == 1 && c2 == 1 && len(s3) == 2 {
+				bw.writeBits(1, 2)
+				bw.writeBits(3, 2)
+				abits := int(ceilLog2(uint32(alphabetSize)))
+				bw.writeBits(uint64(s1), abits)
+				bw.writeBits(uint64(s2), abits)
+				bw.writeBits(uint64(s3[0]), abits)
+				bw.writeBits(uint64(s3[1]), abits)
+				bw.writeBits(1, 1)
+				return
+			}
+		}
+	}
+	var clTokens []uint8
+	var clExtra []uint8
+	var clExtraBits []uint8
+	var clFreqs [18]uint64
+	lastNonZero := alphabetSize - 1
+	for lastNonZero > 0 && lengths[lastNonZero] == 0 {
+		lastNonZero--
+	}
+	prevLen := uint8(8)
+	for i := 0; i <= lastNonZero; {
+		l := lengths[i]
+		run := 1
+		for i+run <= lastNonZero && lengths[i+run] == l {
+			run++
+		}
+		if l == 0 && run >= 3 {
+			x := run - 2
+			var digits [16]uint8
+			nd := 0
+			for x > 0 {
+				x--
+				digits[nd] = uint8(x & 7)
+				nd++
+				x >>= 3
+			}
+			for j := nd - 1; j >= 0; j-- {
+				clTokens = append(clTokens, 17)
+				clExtra = append(clExtra, digits[j])
+				clExtraBits = append(clExtraBits, 3)
+				clFreqs[17]++
+			}
+			i += run
+			continue
+		}
+		if l != 0 && l == prevLen && run >= 3 {
+			x := run - 2
+			var digits [16]uint8
+			nd := 0
+			for x > 0 {
+				x--
+				digits[nd] = uint8(x & 3)
+				nd++
+				x >>= 2
+			}
+			for j := nd - 1; j >= 0; j-- {
+				clTokens = append(clTokens, 16)
+				clExtra = append(clExtra, digits[j])
+				clExtraBits = append(clExtraBits, 2)
+				clFreqs[16]++
+			}
+			i += run
+			continue
+		}
+		clTokens = append(clTokens, l)
+		clExtra = append(clExtra, 0)
+		clExtraBits = append(clExtraBits, 0)
+		clFreqs[l]++
+		if l != 0 {
+			prevLen = l
+		}
+		i++
+	}
+	clLengths := buildOptimalPrefixLengths(clFreqs[:], 5)
+	nonZeroCL := 0
+	for _, l := range clLengths {
+		if l > 0 {
+			nonZeroCL++
+		}
+	}
+	if nonZeroCL == 0 {
+		for sym, f := range clFreqs {
+			if f > 0 {
+				clLengths[sym] = 1
+				nonZeroCL = 1
+				break
+			}
+		}
+	}
+	bw.writeBits(0, 2)
+	clCodeBits := [6]struct {
+		code uint8
+		bits uint8
+	}{
+		{0b00, 2},
+		{0b0111, 4},
+		{0b011, 3},
+		{0b10, 2},
+		{0b01, 2},
+		{0b1111, 4},
+	}
+	space := 32
+	for i := range 18 {
+		if space <= 0 {
+			break
+		}
+		idx := kCodeLengthCodeOrder[i]
+		v := clLengths[idx]
+		c := clCodeBits[v]
+		bw.writeBits(uint64(c.code), int(c.bits))
+		if v != 0 {
+			space -= 32 >> v
+		}
+	}
+	var clEnc []huffEncCode
+	if nonZeroCL > 1 {
+		clEnc = buildCanonicalHuffEnc(clLengths)
+	}
+	for i, tok := range clTokens {
+		if nonZeroCL > 1 {
+			e := clEnc[tok]
+			bw.writeBits(uint64(e.code), int(e.bits))
+		}
+		if clExtraBits[i] > 0 {
+			bw.writeBits(uint64(clExtra[i]), int(clExtraBits[i]))
+		}
+	}
+}
+
+// encodeEntropyStreamPrefix 使用规范哈夫曼前缀码编码完整熵流头部与令牌载荷
+// 入参: bw 目标位写入器, numDist 上下文数量, tokens 待编码令牌序列, clusters 上下文到聚类映射, configs 各聚类混合整数配置
+func encodeEntropyStreamPrefix(bw *bitWriter, numDist int, tokens []entropyToken, clusters []uint8, configs []hybridUintConfig) {
+	if numDist <= 0 {
+		numDist = 1
+	}
+	if len(clusters) != numDist {
+		clusters = make([]uint8, numDist)
+	}
+	numClusters := 1
+	for _, c := range clusters {
+		if int(c)+1 > numClusters {
+			numClusters = int(c) + 1
+		}
+	}
+	if len(configs) != numClusters {
+		configs = make([]hybridUintConfig, numClusters)
+		for i := range configs {
+			configs[i] = hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+		}
+	}
+	bw.writeBool(false)
+	writeContextMap(bw, clusters, numClusters)
+	bw.writeBool(true)
+	for i := range numClusters {
+		writeHybridUintConfig(bw, configs[i], 15)
+	}
+	encoded := make([]encodedToken, len(tokens))
+	maxSym := make([]int, numClusters)
+	for i, t := range tokens {
+		cl := clusters[t.ctx]
+		tok, nb, eb := encodeHybridUintToken(configs[cl], t.val)
+		encoded[i] = encodedToken{cluster: cl, token: tok, nbits: nb, bits: eb}
+		if int(tok)+1 > maxSym[cl] {
+			maxSym[cl] = int(tok) + 1
+		}
+	}
+	freqs := make([][]uint64, numClusters)
+	for c := range numClusters {
+		if maxSym[c] < 1 {
+			maxSym[c] = 1
+		}
+		freqs[c] = make([]uint64, maxSym[c])
+	}
+	for _, e := range encoded {
+		freqs[e.cluster][e.token]++
+	}
+	for c := range numClusters {
+		cnt := maxSym[c]
+		if cnt <= 1 {
+			bw.writeBool(false)
+		} else {
+			bw.writeBool(true)
+			n := uint32(bits.Len32(uint32(cnt-1)) - 1)
+			bw.writeBits(uint64(n), 4)
+			bw.writeBits(uint64(uint32(cnt-1)-(1<<n)), int(n))
+		}
+	}
+	huffEnc := make([][]huffEncCode, numClusters)
+	for c := range numClusters {
+		lens := buildOptimalPrefixLengths(freqs[c], 15)
+		writePrefixCode(bw, lens, maxSym[c])
+		huffEnc[c] = buildCanonicalHuffEnc(lens)
+	}
+	for _, e := range encoded {
+		hc := huffEnc[e.cluster][e.token]
+		if hc.bits > 0 {
+			bw.writeBits(uint64(hc.code), int(hc.bits))
+		}
+		if e.nbits > 0 {
+			bw.writeBits(uint64(e.bits), int(e.nbits))
+		}
+	}
+}
+
+// normalizeANSCounts 将原始符号频次按比例归一化为总和恰好为4096的ANS频次表
+// 入参: freqs 各符号原始出现频次, maxAlpha 允许的最大字母表容量
+// 返回: []uint32 归一化后的ANS频次切片, int 有效字母表大小
+func normalizeANSCounts(freqs []uint64, maxAlpha int) ([]uint32, int) {
+	counts := make([]uint32, maxAlpha)
+	var total uint64
+	nonZero := 0
+	lastSym := 0
+	for i := range min(len(freqs), maxAlpha) {
+		if freqs[i] > 0 {
+			total += freqs[i]
+			nonZero++
+			lastSym = i
+		}
+	}
+	if nonZero == 0 {
+		counts[0] = ansTabSize
+		return counts, 1
+	}
+	if nonZero == 1 {
+		counts[lastSym] = ansTabSize
+		return counts, lastSym + 1
+	}
+	alphabetSize := lastSym + 1
+	var sum uint32
+	for i := range alphabetSize {
+		if freqs[i] > 0 {
+			c := uint32((freqs[i] * uint64(ansTabSize)) / total)
+			if c == 0 {
+				c = 1
+			}
+			counts[i] = c
+			sum += c
+		}
+	}
+	for sum > ansTabSize {
+		best := -1
+		for i := range alphabetSize {
+			if counts[i] > 1 && (best < 0 || counts[i] > counts[best]) {
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		counts[best]--
+		sum--
+	}
+	for sum < ansTabSize {
+		best := -1
+		for i := range alphabetSize {
+			if freqs[i] > 0 && (best < 0 || freqs[i]*uint64(counts[best]) > freqs[best]*uint64(counts[i])) {
+				best = i
+			}
+		}
+		if best < 0 {
+			counts[0] += ansTabSize - sum
+			break
+		}
+		counts[best]++
+		sum++
+	}
+	return counts, alphabetSize
+}
+
+// writeANSDistribution 将单个归一化ANS概率分布按JXL语法写入位写入器
+// 入参: bw 目标位写入器, counts 总和为4096的符号频次切片, alphabetSize 有效字母表大小
+func writeANSDistribution(bw *bitWriter, counts []uint32, alphabetSize int) {
+	var nonZero []int
+	for i := range alphabetSize {
+		if counts[i] > 0 {
+			nonZero = append(nonZero, i)
+		}
+	}
+	if len(nonZero) == 1 {
+		bw.writeBool(true)
+		bw.writeBool(false)
+		writeU8ANS(bw, uint32(nonZero[0]))
+		return
+	}
+	if len(nonZero) == 2 {
+		bw.writeBool(true)
+		bw.writeBool(true)
+		v1, v2 := nonZero[0], nonZero[1]
+		writeU8ANS(bw, uint32(v1))
+		writeU8ANS(bw, uint32(v2))
+		bw.writeBits(uint64(counts[v1]), 12)
+		return
+	}
+	if alphabetSize < 3 {
+		alphabetSize = 3
+	}
+	bw.writeBool(false)
+	bw.writeBool(false)
+	bw.writeBits(0b111, 3)
+	bw.writeBits(5, 3)
+	writeU8ANS(bw, uint32(alphabetSize-3))
+	logCodes := [14]struct {
+		code uint8
+		bits uint8
+	}{
+		{0b10001, 5}, {0b1011, 4}, {0b1111, 4}, {0b0011, 4},
+		{0b1001, 4}, {0b0111, 4}, {0b100, 3}, {0b010, 3},
+		{0b101, 3}, {0b110, 3}, {0b000, 3}, {0b100001, 6},
+		{0b0000001, 7}, {0b1000001, 7},
+	}
+	logcounts := make([]int, alphabetSize)
+	omitLog := -1
+	omitPos := 0
+	for i := range alphabetSize {
+		c := counts[i]
+		lc := 0
+		if c > 0 {
+			lc = bits.Len32(c)
+		}
+		logcounts[i] = lc
+		if lc > omitLog {
+			omitLog = lc
+			omitPos = i
+		}
+	}
+	for i := range alphabetSize {
+		lc := logcounts[i]
+		bw.writeBits(uint64(logCodes[lc].code), int(logCodes[lc].bits))
+	}
+	for i := range alphabetSize {
+		if i == omitPos {
+			continue
+		}
+		lc := logcounts[i]
+		if lc >= 2 {
+			bw.writeBits(uint64(counts[i]-(1<<(lc-1))), lc-1)
+		}
+	}
+}
+
+// writeContextMap 将上下文到聚类映射表以简单位打包或MTF前缀码形式写入位写入器
+// 入参: bw 目标位写入器, clusters 上下文到聚类映射切片, numClusters 聚类总数
+func writeContextMap(bw *bitWriter, clusters []uint8, numClusters int) {
+	numDist := len(clusters)
+	if numDist <= 1 {
+		return
+	}
+	if numClusters <= 8 && numDist <= 32 {
+		bw.writeBool(true)
+		nbits := uint32(0)
+		if numClusters > 1 {
+			nbits = ceilLog2(uint32(numClusters))
+		}
+		bw.writeBits(uint64(nbits), 2)
+		for _, c := range clusters {
+			bw.writeBits(uint64(c), int(nbits))
+		}
+		return
+	}
+	bw.writeBool(false)
+	bw.writeBool(true)
+	var mtf [256]uint8
+	for i := range 256 {
+		mtf[i] = uint8(i)
+	}
+	tokens := make([]entropyToken, numDist)
+	for i, v := range clusters {
+		idx := 0
+		for mtf[idx] != v {
+			idx++
+		}
+		tokens[i] = entropyToken{ctx: 0, val: uint32(idx)}
+		if idx != 0 {
+			copy(mtf[1:idx+1], mtf[0:idx])
+			mtf[0] = v
+		}
+	}
+	cfg := []hybridUintConfig{{splitExponent: 4, split: 16, msbInToken: 0, lsbInToken: 0}}
+	encodeEntropyStreamPrefix(bw, 1, tokens, []uint8{0}, cfg)
+}
+
+// buildAndWriteEntropyEncoder 统计多条令牌流频次、写入熵流头部码表并构建可复用熵编码器
+// 入参: bw 目标位写入器, numDist 上下文数量, clusters 上下文到聚类映射, streams 参与联合统计的多条令牌流, configs 各聚类混合整数配置, preferANS 是否优先采用rANS编码
+// 返回: *entropyEncoder 构建完成的熵编码器, error 构建或别名表生成错误
+func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, streams [][]entropyToken, configs []hybridUintConfig, preferANS bool) (*entropyEncoder, error) {
+	if numDist <= 0 {
+		numDist = 1
+	}
+	if len(clusters) != numDist {
+		clusters = make([]uint8, numDist)
+	}
+	numClusters := 1
+	for _, c := range clusters {
+		if int(c)+1 > numClusters {
+			numClusters = int(c) + 1
+		}
+	}
+	if len(configs) != numClusters {
+		configs = make([]hybridUintConfig, numClusters)
+		for i := range configs {
+			configs[i] = hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+		}
+	}
+	const logAlpha = 8
+	const maxAlpha = 1 << logAlpha
+	useANS := preferANS
+	maxSym := make([]int, numClusters)
+	for _, st := range streams {
+		for _, t := range st {
+			cl := clusters[t.ctx]
+			tok, _, _ := encodeHybridUintToken(configs[cl], t.val)
+			if int(tok)+1 > maxSym[cl] {
+				maxSym[cl] = int(tok) + 1
+			}
+			if int(tok) >= maxAlpha {
+				useANS = false
+			}
+		}
+	}
+	freqs := make([][]uint64, numClusters)
+	for c := range numClusters {
+		sz := maxSym[c]
+		if sz < 1 {
+			sz = 1
+		}
+		if useANS && sz < maxAlpha {
+			sz = maxAlpha
+		}
+		freqs[c] = make([]uint64, sz)
+	}
+	for _, st := range streams {
+		for _, t := range st {
+			cl := clusters[t.ctx]
+			tok, _, _ := encodeHybridUintToken(configs[cl], t.val)
+			freqs[cl][tok]++
+		}
+	}
+	bw.writeBool(false)
+	writeContextMap(bw, clusters, numClusters)
+	ee := &entropyEncoder{
+		clusters:    clusters,
+		numClusters: numClusters,
+		configs:     configs,
+		usePrefix:   !useANS,
+	}
+	if !useANS {
+		bw.writeBool(true)
+		for i := range numClusters {
+			writeHybridUintConfig(bw, configs[i], 15)
+		}
+		for c := range numClusters {
+			cnt := maxSym[c]
+			if cnt < 1 {
+				cnt = 1
+			}
+			if cnt <= 1 {
+				bw.writeBool(false)
+			} else {
+				bw.writeBool(true)
+				n := uint32(bits.Len32(uint32(cnt-1)) - 1)
+				bw.writeBits(uint64(n), 4)
+				bw.writeBits(uint64(uint32(cnt-1)-(1<<n)), int(n))
+			}
+		}
+		ee.huffEnc = make([][]huffEncCode, numClusters)
+		for c := range numClusters {
+			cnt := maxSym[c]
+			if cnt < 1 {
+				cnt = 1
+			}
+			lens := buildOptimalPrefixLengths(freqs[c][:cnt], 15)
+			writePrefixCode(bw, lens, cnt)
+			ee.huffEnc[c] = buildCanonicalHuffEnc(lens)
+		}
+		return ee, nil
+	}
+	bw.writeBool(false)
+	bw.writeBits(logAlpha-5, 2)
+	for i := range numClusters {
+		writeHybridUintConfig(bw, configs[i], logAlpha)
+	}
+	ee.allCounts = make([][]uint32, numClusters)
+	ee.invAlias = make([][][]uint16, numClusters)
+	const logBucket = ansLogTabSize - logAlpha
+	const bucketMask = (1 << logBucket) - 1
+	for c := range numClusters {
+		counts, alphaSz := normalizeANSCounts(freqs[c], maxAlpha)
+		writeANSDistribution(bw, counts, alphaSz)
+		ee.allCounts[c] = counts
+		dist, err := buildAliasTable(counts, alphaSz, logAlpha)
+		if err != nil {
+			return nil, err
+		}
+		inv := make([][]uint16, maxAlpha)
+		for s := range alphaSz {
+			if counts[s] > 0 {
+				inv[s] = make([]uint16, counts[s])
+			}
+		}
+		for x := range ansTabSize {
+			bi := uint32(x) >> logBucket
+			pos := uint32(x) & bucketMask
+			var sym, off uint32
+			if pos >= uint32(dist.cutoffs[bi]) {
+				sym = uint32(dist.symbols[bi])
+				off = uint32(dist.offsets[bi]) + pos
+			} else {
+				sym = bi
+				off = pos
+			}
+			inv[sym][off] = uint16(x)
+		}
+		ee.invAlias[c] = inv
+	}
+	return ee, nil
+}
+
+// encodeStream 使用已构建的哈夫曼或rANS码表将单条令牌流编码写入位写入器
+// 入参: bw 目标位写入器, tokens 待编码令牌序列
+func (ee *entropyEncoder) encodeStream(bw *bitWriter, tokens []entropyToken) {
+	if ee.usePrefix {
+		for _, t := range tokens {
+			cl := ee.clusters[t.ctx]
+			tok, nb, eb := encodeHybridUintToken(ee.configs[cl], t.val)
+			hc := ee.huffEnc[cl][tok]
+			if hc.bits > 0 {
+				bw.writeBits(uint64(hc.code), int(hc.bits))
+			}
+			if nb > 0 {
+				bw.writeBits(uint64(eb), int(nb))
+			}
+		}
+		return
+	}
+	if len(tokens) == 0 {
+		return
+	}
+	type bitChunk struct {
+		val  uint32
+		bits uint8
+	}
+	stack := make([]bitChunk, 0, len(tokens)*2)
+	state := uint32(ansSignature)
+	for i := len(tokens) - 1; i >= 0; i-- {
+		t := tokens[i]
+		cl := ee.clusters[t.ctx]
+		tok, nb, eb := encodeHybridUintToken(ee.configs[cl], t.val)
+		if nb > 0 {
+			stack = append(stack, bitChunk{val: eb, bits: nb})
+		}
+		freq := ee.allCounts[cl][tok]
+		if uint64(state) >= (uint64(freq) << 20) {
+			stack = append(stack, bitChunk{val: state & 0xffff, bits: 16})
+			state >>= 16
+		}
+		q := state / freq
+		r := state % freq
+		state = (q << ansLogTabSize) | uint32(ee.invAlias[cl][tok][r])
+	}
+	bw.writeBits(uint64(state), 32)
+	for i := len(stack) - 1; i >= 0; i-- {
+		bw.writeBits(uint64(stack[i].val), int(stack[i].bits))
+	}
+}
+
+// encodeEntropyStreamANS 优先采用rANS模式编码单条熵流头部与令牌载荷
+// 入参: bw 目标位写入器, numDist 上下文数量, tokens 待编码令牌序列, clusters 上下文到聚类映射, configs 各聚类混合整数配置
+// 返回: error 编码错误
+func encodeEntropyStreamANS(bw *bitWriter, numDist int, tokens []entropyToken, clusters []uint8, configs []hybridUintConfig) error {
+	ee, err := buildAndWriteEntropyEncoder(bw, numDist, clusters, [][]entropyToken{tokens}, configs, true)
+	if err != nil {
+		return err
+	}
+	ee.encodeStream(bw, tokens)
+	return nil
+}
+
+// encodeLZ77DistCode 将回溯距离映射为JXL特殊二维距离索引或线性距离编码值
+// 入参: d 回溯距离, distMultiplier 二维距离行跨度乘数
+// 返回: uint32 编码后的距离符号值
+func encodeLZ77DistCode(d uint32, distMultiplier uint32) uint32 {
+	if distMultiplier == 0 {
+		return d - 1
+	}
+	for idx := range 120 {
+		sd := kSpecialDistances[idx]
+		cand := int64(sd[0]) + int64(distMultiplier)*int64(sd[1])
+		if cand < 1 {
+			cand = 1
+		}
+		if uint32(cand) == d {
+			return uint32(idx)
+		}
+	}
+	return d + 119
+}
+
+// encodeEntropyStreamLZ77 尝试启用LZ77回溯压缩并结合rANS或前缀码编码令牌流，收益不足时回退普通熵编码
+// 入参: bw 目标位写入器, numDist 上下文数量, tokens 待编码令牌序列, clusters 上下文到聚类映射, configs 各聚类混合整数配置, distMultiplier 二维距离行跨度乘数, preferANS 是否优先采用rANS编码
+// 返回: error 编码错误
+func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, clusters []uint8, configs []hybridUintConfig, distMultiplier uint32, preferANS bool) error {
+	if len(tokens) < 32 {
+		if preferANS {
+			return encodeEntropyStreamANS(bw, numDist, tokens, clusters, configs)
+		}
+		encodeEntropyStreamPrefix(bw, numDist, tokens, clusters, configs)
+		return nil
+	}
+	if numDist <= 0 {
+		numDist = 1
+	}
+	if len(clusters) != numDist {
+		clusters = make([]uint8, numDist)
+	}
+	numClusters := 1
+	for _, c := range clusters {
+		if int(c)+1 > numClusters {
+			numClusters = int(c) + 1
+		}
+	}
+	if len(configs) != numClusters {
+		configs = make([]hybridUintConfig, numClusters)
+		for i := range configs {
+			configs[i] = hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+		}
+	}
+	const minSymbol = uint32(224)
+	const minLength = uint32(3)
+	lzLenConf := hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+	distConf := hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+	for _, t := range tokens {
+		cl := clusters[t.ctx]
+		tok, _, _ := encodeHybridUintToken(configs[cl], t.val)
+		if uint32(tok) >= minSymbol {
+			if preferANS {
+				return encodeEntropyStreamANS(bw, numDist, tokens, clusters, configs)
+			}
+			encodeEntropyStreamPrefix(bw, numDist, tokens, clusters, configs)
+			return nil
+		}
+	}
+	const hashBits = 15
+	const hashSize = 1 << hashBits
+	head := make([]int32, hashSize)
+	for i := range head {
+		head[i] = -1
+	}
+	hash3 := func(a, b, c uint32) uint32 {
+		h := a*2654435761 ^ b*2246822519 ^ c*3266489917
+		return (h >> (32 - hashBits)) & (hashSize - 1)
+	}
+	distCluster := uint8(numClusters)
+	totalClusters := numClusters + 1
+	allClusters := make([]uint8, numDist+1)
+	copy(allClusters, clusters)
+	allClusters[numDist] = distCluster
+	allConfigs := make([]hybridUintConfig, totalClusters)
+	copy(allConfigs, configs)
+	allConfigs[distCluster] = distConf
+	syms := make([]rawEncSym, 0, len(tokens))
+	n := len(tokens)
+	matchedCount := 0
+	for i := 0; i < n; {
+		bestLen := 0
+		bestDist := uint32(0)
+		if i+int(minLength) <= n {
+			h := hash3(tokens[i].val, tokens[i+1].val, tokens[i+2].val)
+			prev := int(head[h])
+			head[h] = int32(i)
+			if prev >= 0 && i-prev <= lz77WinSize {
+				maxL := min(n-i, 4096)
+				l := 0
+				for l < maxL && tokens[prev+l].val == tokens[i+l].val {
+					l++
+				}
+				if l >= int(minLength) {
+					bestLen = l
+					bestDist = uint32(i - prev)
+				}
+			}
+			if bestLen == 0 && i > 0 && tokens[i-1].val == tokens[i].val {
+				maxL := min(n-i, 4096)
+				l := 0
+				for l < maxL && tokens[i-1+l].val == tokens[i+l].val {
+					l++
+				}
+				if l >= int(minLength) {
+					bestLen = l
+					bestDist = 1
+				}
+			}
+		}
+		if bestLen >= int(minLength) {
+			cl := allClusters[tokens[i].ctx]
+			lTok, lNb, lEb := encodeHybridUintToken(lzLenConf, uint32(bestLen)-minLength)
+			dCode := encodeLZ77DistCode(bestDist, distMultiplier)
+			dTok, dNb, dEb := encodeHybridUintToken(distConf, dCode)
+			if minSymbol+uint32(lTok) < 256 && uint32(dTok) < 256 {
+				syms = append(syms, rawEncSym{cluster: cl, sym: minSymbol + uint32(lTok), nb: lNb, eb: lEb})
+				syms = append(syms, rawEncSym{cluster: distCluster, sym: uint32(dTok), nb: dNb, eb: dEb})
+				matchedCount += bestLen
+				end := min(i+bestLen, n-2)
+				for k := i + 1; k < end; k++ {
+					head[hash3(tokens[k].val, tokens[k+1].val, tokens[k+2].val)] = int32(k)
+				}
+				i += bestLen
+				continue
+			}
+		}
+		cl := allClusters[tokens[i].ctx]
+		tok, nb, eb := encodeHybridUintToken(allConfigs[cl], tokens[i].val)
+		syms = append(syms, rawEncSym{cluster: cl, sym: uint32(tok), nb: nb, eb: eb})
+		i++
+	}
+	if matchedCount*10 < n*2 {
+		if preferANS {
+			return encodeEntropyStreamANS(bw, numDist, tokens, clusters, configs)
+		}
+		encodeEntropyStreamPrefix(bw, numDist, tokens, clusters, configs)
+		return nil
+	}
+	const logAlpha = 8
+	const maxAlpha = 1 << logAlpha
+	useANS := preferANS
+	maxSym := make([]int, totalClusters)
+	for _, s := range syms {
+		if int(s.sym)+1 > maxSym[s.cluster] {
+			maxSym[s.cluster] = int(s.sym) + 1
+		}
+		if int(s.sym) >= maxAlpha {
+			useANS = false
+		}
+	}
+	freqs := make([][]uint64, totalClusters)
+	for c := range totalClusters {
+		sz := maxSym[c]
+		if sz < 1 {
+			sz = 1
+		}
+		if useANS && sz < maxAlpha {
+			sz = maxAlpha
+		}
+		freqs[c] = make([]uint64, sz)
+	}
+	for _, s := range syms {
+		freqs[s.cluster][s.sym]++
+	}
+	bw.writeBool(true)
+	if err := bw.writeU32(minSymbol, 224, 0, 512, 0, 4096, 0, 8, 15); err != nil {
+		return err
+	}
+	if err := bw.writeU32(minLength, 3, 0, 4, 0, 5, 2, 9, 8); err != nil {
+		return err
+	}
+	writeHybridUintConfig(bw, lzLenConf, 8)
+	writeContextMap(bw, allClusters, totalClusters)
+	if !useANS {
+		bw.writeBool(true)
+		for i := range totalClusters {
+			writeHybridUintConfig(bw, allConfigs[i], 15)
+		}
+		for c := range totalClusters {
+			cnt := max(maxSym[c], 1)
+			if cnt <= 1 {
+				bw.writeBool(false)
+			} else {
+				bw.writeBool(true)
+				nBits := uint32(bits.Len32(uint32(cnt-1)) - 1)
+				bw.writeBits(uint64(nBits), 4)
+				bw.writeBits(uint64(uint32(cnt-1)-(1<<nBits)), int(nBits))
+			}
+		}
+		huffEnc := make([][]huffEncCode, totalClusters)
+		for c := range totalClusters {
+			cnt := max(maxSym[c], 1)
+			lens := buildOptimalPrefixLengths(freqs[c][:cnt], 15)
+			writePrefixCode(bw, lens, cnt)
+			huffEnc[c] = buildCanonicalHuffEnc(lens)
+		}
+		for _, s := range syms {
+			hc := huffEnc[s.cluster][s.sym]
+			if hc.bits > 0 {
+				bw.writeBits(uint64(hc.code), int(hc.bits))
+			}
+			if s.nb > 0 {
+				bw.writeBits(uint64(s.eb), int(s.nb))
+			}
+		}
+		return nil
+	}
+	bw.writeBool(false)
+	bw.writeBits(logAlpha-5, 2)
+	for i := range totalClusters {
+		writeHybridUintConfig(bw, allConfigs[i], logAlpha)
+	}
+	allCounts := make([][]uint32, totalClusters)
+	invAlias := make([][][]uint16, totalClusters)
+	const logBucket = ansLogTabSize - logAlpha
+	const bucketMask = (1 << logBucket) - 1
+	for c := range totalClusters {
+		counts, alphaSz := normalizeANSCounts(freqs[c], maxAlpha)
+		writeANSDistribution(bw, counts, alphaSz)
+		allCounts[c] = counts
+		dist, err := buildAliasTable(counts, alphaSz, logAlpha)
+		if err != nil {
+			return err
+		}
+		inv := make([][]uint16, maxAlpha)
+		for s := range alphaSz {
+			if counts[s] > 0 {
+				inv[s] = make([]uint16, counts[s])
+			}
+		}
+		for x := range ansTabSize {
+			bi := uint32(x) >> logBucket
+			pos := uint32(x) & bucketMask
+			var sym, off uint32
+			if pos >= uint32(dist.cutoffs[bi]) {
+				sym = uint32(dist.symbols[bi])
+				off = uint32(dist.offsets[bi]) + pos
+			} else {
+				sym = bi
+				off = pos
+			}
+			inv[sym][off] = uint16(x)
+		}
+		invAlias[c] = inv
+	}
+	type bitChunk struct {
+		val  uint32
+		bits uint8
+	}
+	stack := make([]bitChunk, 0, len(syms)*2)
+	state := uint32(ansSignature)
+	for i := len(syms) - 1; i >= 0; i-- {
+		s := syms[i]
+		if s.nb > 0 {
+			stack = append(stack, bitChunk{val: s.eb, bits: s.nb})
+		}
+		freq := allCounts[s.cluster][s.sym]
+		if uint64(state) >= (uint64(freq) << 20) {
+			stack = append(stack, bitChunk{val: state & 0xffff, bits: 16})
+			state >>= 16
+		}
+		q := state / freq
+		r := state % freq
+		state = (q << ansLogTabSize) | uint32(invAlias[s.cluster][s.sym][r])
+	}
+	bw.writeBits(uint64(state), 32)
+	for i := len(stack) - 1; i >= 0; i-- {
+		bw.writeBits(uint64(stack[i].val), int(stack[i].bits))
+	}
+	return nil
+}

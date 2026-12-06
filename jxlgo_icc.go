@@ -1,0 +1,600 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package jxlgo
+
+import "encoding/binary"
+
+// iccTagStrings与iccTypeStrings保存JXL ICC预测压缩使用的标准标签字典与数据类型签名表
+var (
+	iccTagStrings = [17]string{
+		"cprt", "wtpt", "bkpt", "rXYZ", "gXYZ", "bXYZ", "kXYZ", "rTRC", "gTRC",
+		"bTRC", "kTRC", "chad", "desc", "chrm", "dmnd", "dmdd", "lumi",
+	}
+	iccTypeStrings = [8]string{
+		"XYZ ", "desc", "text", "mluc", "para", "curv", "sf32", "gbd ",
+	}
+)
+
+// iccContext 根据字节位置与前两个已解码字节计算ICC熵编码上下文索引（0至40）
+// 入参: i 当前字节索引, b1 前1字节值, b2 前2字节值
+// 返回: int 上下文索引
+func iccContext(i int, b1, b2 byte) int {
+	if i <= 128 {
+		return 0
+	}
+	var p1, p2 int
+	switch {
+	case b1 >= 'a' && b1 <= 'z':
+		p1 = 0
+	case b1 >= 'A' && b1 <= 'Z':
+		p1 = 0
+	case b1 >= '0' && b1 <= '9':
+		p1 = 1
+	case b1 == '.' || b1 == ',':
+		p1 = 1
+	case b1 <= 1:
+		p1 = 2 + int(b1)
+	case b1 > 1 && b1 < 16:
+		p1 = 4
+	case b1 > 240 && b1 < 255:
+		p1 = 5
+	case b1 == 255:
+		p1 = 6
+	default:
+		p1 = 7
+	}
+	switch {
+	case b2 >= 'a' && b2 <= 'z':
+		p2 = 0
+	case b2 >= 'A' && b2 <= 'Z':
+		p2 = 0
+	case b2 >= '0' && b2 <= '9':
+		p2 = 1
+	case b2 == '.' || b2 == ',':
+		p2 = 1
+	case b2 < 16:
+		p2 = 2
+	case b2 > 240:
+		p2 = 3
+	default:
+		p2 = 4
+	}
+	return 1 + p1 + p2*8
+}
+
+// iccHeaderPrediction 预测128字节ICC头中指定偏移处的默认字节值
+// 入参: i 头部字节偏移, outputSize ICC总字节长度, header 已重建的头部前缀
+// 返回: byte 预测字节值
+func iccHeaderPrediction(i int, outputSize uint32, header []byte) byte {
+	switch {
+	case i >= 0 && i <= 3:
+		return byte(outputSize >> (8 * (3 - i)))
+	case i == 8:
+		return 4
+	case i >= 12 && i <= 23:
+		return "mntrRGB XYZ "[i-12]
+	case i >= 36 && i <= 39:
+		return "acsp"[i-36]
+	case (i == 41 || i == 42) && header[40] == 'A':
+		return 'P'
+	case i == 43 && header[40] == 'A':
+		return 'L'
+	case i == 41 && header[40] == 'M':
+		return 'S'
+	case i == 42 && header[40] == 'M':
+		return 'F'
+	case i == 43 && header[40] == 'M':
+		return 'T'
+	case i == 42 && header[40] == 'S' && header[41] == 'G':
+		return 'I'
+	case i == 43 && header[40] == 'S' && header[41] == 'G':
+		return ' '
+	case i == 42 && header[40] == 'S' && header[41] == 'U':
+		return 'N'
+	case i == 43 && header[40] == 'S' && header[41] == 'U':
+		return 'W'
+	case i == 70:
+		return 246
+	case i == 71:
+		return 214
+	case i == 73:
+		return 1
+	case i == 78:
+		return 211
+	case i == 79:
+		return 45
+	case i >= 80 && i < 84:
+		return header[4+i-80]
+	default:
+		return 0
+	}
+}
+
+// iccUnshuffle 按给定字节宽度原地还原ICC流中经字节重排的数据块
+// 入参: b 待反重排的字节切片, width 重排元素字节宽度
+func iccUnshuffle(b []byte, width int) {
+	n := len(b)
+	if width <= 1 || n <= 1 {
+		return
+	}
+	tmp := make([]byte, n)
+	height := (n + width - 1) / width
+	rem := n % width
+	pos := 0
+	for row := range width {
+		rowLen := height
+		if rem != 0 && row >= rem {
+			rowLen = height - 1
+		}
+		for col := range rowLen {
+			tmp[col*width+row] = b[pos]
+			pos++
+		}
+	}
+	copy(b, tmp)
+}
+
+// decodeICCProfile 从码流熵解码ICC压缩字节流并还原完整ICC配置文件
+// 入参: br 比特流读取器, limits 资源上限配置
+// 返回: []byte 解码后的ICC配置文件字节, error 熵解码失败、格式非法或内存超限时返回错误
+func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
+	encSize, err := br.readU64()
+	if err != nil {
+		return nil, err
+	}
+	if encSize > uint64(int(^uint(0)>>1)) {
+		return nil, formatErr("icc", "encoded ICC size overflow")
+	}
+	if err := checkLimitsMemory(limits, encSize, "encoded ICC stream"); err != nil {
+		return nil, err
+	}
+	ed, err := newEntropyDecoder(br, 41)
+	if err != nil {
+		return nil, err
+	}
+	enc := make([]byte, 0, min(encSize, 65536))
+	var b1, b2 byte
+	for i := uint64(0); i < encSize; i++ {
+		ctx := iccContext(int(i), b1, b2)
+		v, err := ed.readUint(br, ctx)
+		if err != nil {
+			return nil, err
+		}
+		if v > 255 {
+			return nil, formatErr("icc", "encoded ICC byte exceeds 255")
+		}
+		b := byte(v)
+		enc = append(enc, b)
+		b2 = b1
+		b1 = b
+	}
+	if err := ed.checkFinalState(); err != nil {
+		return nil, err
+	}
+	return unpackICCStream(enc, limits)
+}
+
+// unpackICCStream 解析已熵解码的ICC命令流与数据流并重建原始ICC配置文件
+// 入参: enc 熵解码后的ICC压缩流, limits 资源上限配置
+// 返回: []byte 重建后的ICC配置文件字节, error 命令非法、数据截断或内存超限时返回错误
+func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
+	outSize64, n1, err := readVarint(enc)
+	if err != nil {
+		return nil, formatErr("icc", "invalid ICC output size")
+	}
+	if outSize64 > uint64(int(^uint(0)>>1)) {
+		return nil, formatErr("icc", "decoded ICC size overflow")
+	}
+	if err := checkLimitsMemory(limits, outSize64, "decoded ICC profile"); err != nil {
+		return nil, err
+	}
+	cmdSize64, n2, err := readVarint(enc[n1:])
+	if err != nil {
+		return nil, formatErr("icc", "invalid ICC command size")
+	}
+	pos := n1 + n2
+	if cmdSize64 > uint64(len(enc)-pos) {
+		return nil, formatErr("icc", "ICC command stream exceeds encoded stream")
+	}
+	cmds := enc[pos : pos+int(cmdSize64)]
+	data := enc[pos+int(cmdSize64):]
+	cmdPos := 0
+	dataPos := 0
+	outSize := int(outSize64)
+	out := make([]byte, 0, min(outSize, 65536))
+	headerSize := min(128, outSize)
+	if dataPos+headerSize > len(data) {
+		return nil, formatErr("icc", "truncated ICC header data")
+	}
+	for i := range headerSize {
+		p := iccHeaderPrediction(i, uint32(outSize64), out)
+		out = append(out, p+data[dataPos])
+		dataPos++
+	}
+	if outSize <= 128 {
+		if cmdPos != len(cmds) || dataPos != len(data) {
+			return nil, formatErr("icc", "trailing ICC stream bytes")
+		}
+		return out, nil
+	}
+	if cmdPos < len(cmds) {
+		v, n, err := readVarint(cmds[cmdPos:])
+		if err != nil {
+			return nil, formatErr("icc", "invalid ICC tag count")
+		}
+		cmdPos += n
+		if v != 0 {
+			numTags := v - 1
+			out = binary.BigEndian.AppendUint32(out, uint32(numTags))
+			prevTagStart := numTags*12 + 128
+			prevTagSize := uint64(0)
+			for cmdPos < len(cmds) {
+				cmd := cmds[cmdPos]
+				cmdPos++
+				tagcode := cmd & 63
+				if tagcode == 0 {
+					break
+				}
+				var tag [4]byte
+				switch {
+				case tagcode == 1:
+					if dataPos+4 > len(data) {
+						return nil, formatErr("icc", "truncated custom ICC tag")
+					}
+					copy(tag[:], data[dataPos:dataPos+4])
+					dataPos += 4
+				case tagcode == 2:
+					tag = [4]byte{'r', 'T', 'R', 'C'}
+				case tagcode == 3:
+					tag = [4]byte{'r', 'X', 'Y', 'Z'}
+				case tagcode >= 4 && tagcode < 21:
+					copy(tag[:], iccTagStrings[tagcode-4])
+				default:
+					return nil, formatErr("icc", "invalid ICC tagcode")
+				}
+				tagStart := prevTagStart + prevTagSize
+				if cmd&64 != 0 {
+					ts, n, err := readVarint(cmds[cmdPos:])
+					if err != nil {
+						return nil, formatErr("icc", "invalid ICC tagstart")
+					}
+					cmdPos += n
+					tagStart = ts
+				}
+				tagSize := prevTagSize
+				tagStr := string(tag[:])
+				if tagStr == "rXYZ" || tagStr == "gXYZ" || tagStr == "bXYZ" || tagStr == "kXYZ" || tagStr == "wtpt" || tagStr == "bkpt" || tagStr == "lumi" {
+					tagSize = 20
+				}
+				if cmd&128 != 0 {
+					ts, n, err := readVarint(cmds[cmdPos:])
+					if err != nil {
+						return nil, formatErr("icc", "invalid ICC tagsize")
+					}
+					cmdPos += n
+					tagSize = ts
+				}
+				prevTagStart = tagStart
+				prevTagSize = tagSize
+				out = append(out, tag[:]...)
+				out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
+				out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+				if tagcode == 2 {
+					out = append(out, 'g', 'T', 'R', 'C')
+					out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
+					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+					out = append(out, 'b', 'T', 'R', 'C')
+					out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
+					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+				} else if tagcode == 3 {
+					out = append(out, 'g', 'X', 'Y', 'Z')
+					out = binary.BigEndian.AppendUint32(out, uint32(tagStart+tagSize))
+					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+					out = append(out, 'b', 'X', 'Y', 'Z')
+					out = binary.BigEndian.AppendUint32(out, uint32(tagStart+2*tagSize))
+					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+				}
+				if len(out) > outSize {
+					return nil, formatErr("icc", "ICC tag list exceeds output_size")
+				}
+			}
+		}
+	}
+	for cmdPos < len(cmds) {
+		cmd := cmds[cmdPos]
+		cmdPos++
+		switch {
+		case cmd == 1:
+			num, n, err := readVarint(cmds[cmdPos:])
+			if err != nil || num == 0 {
+				return nil, formatErr("icc", "invalid ICC cmd 1")
+			}
+			cmdPos += n
+			if num > uint64(len(data)-dataPos) {
+				return nil, formatErr("icc", "truncated ICC cmd 1 data")
+			}
+			out = append(out, data[dataPos:dataPos+int(num)]...)
+			dataPos += int(num)
+		case cmd == 2 || cmd == 3:
+			num, n, err := readVarint(cmds[cmdPos:])
+			if err != nil || num == 0 {
+				return nil, formatErr("icc", "invalid ICC shuffle cmd")
+			}
+			cmdPos += n
+			if num > uint64(len(data)-dataPos) {
+				return nil, formatErr("icc", "truncated ICC shuffle data")
+			}
+			buf := append([]byte(nil), data[dataPos:dataPos+int(num)]...)
+			dataPos += int(num)
+			w := 2
+			if cmd == 3 {
+				w = 4
+			}
+			iccUnshuffle(buf, w)
+			out = append(out, buf...)
+		case cmd == 4:
+			if cmdPos >= len(cmds) {
+				return nil, formatErr("icc", "truncated ICC predict flags")
+			}
+			flags := cmds[cmdPos]
+			cmdPos++
+			width := int(flags&3) + 1
+			order := int(flags&12) >> 2
+			if width == 3 || order == 3 {
+				return nil, formatErr("icc", "invalid ICC predict width or order")
+			}
+			strideU := uint64(width)
+			if flags&16 != 0 {
+				st, n, err := readVarint(cmds[cmdPos:])
+				if err != nil {
+					return nil, formatErr("icc", "invalid ICC predict stride")
+				}
+				cmdPos += n
+				strideU = st
+			}
+			if strideU < uint64(width) || strideU > uint64(len(out))/4 || strideU*4 >= uint64(len(out)) {
+				return nil, formatErr("icc", "invalid ICC predict stride bounds")
+			}
+			stride := int(strideU)
+			num, n, err := readVarint(cmds[cmdPos:])
+			if err != nil || num == 0 {
+				return nil, formatErr("icc", "invalid ICC predict num")
+			}
+			cmdPos += n
+			if num > uint64(len(data)-dataPos) {
+				return nil, formatErr("icc", "truncated ICC predict data")
+			}
+			buf := append([]byte(nil), data[dataPos:dataPos+int(num)]...)
+			dataPos += int(num)
+			if width == 2 || width == 4 {
+				iccUnshuffle(buf, width)
+			}
+			for i := 0; i < int(num); i += width {
+				var prev [3]uint32
+				for j := range order + 1 {
+					off := len(out) - stride*(j+1)
+					if off < 0 || off+width > len(out) {
+						return nil, formatErr("icc", "ICC predict reference out of bounds")
+					}
+					var pv uint32
+					switch width {
+					case 1:
+						pv = uint32(out[off])
+					case 2:
+						pv = uint32(binary.BigEndian.Uint16(out[off : off+2]))
+					case 4:
+						pv = binary.BigEndian.Uint32(out[off : off+4])
+					}
+					prev[j] = pv
+				}
+				var p uint32
+				switch order {
+				case 0:
+					p = prev[0]
+				case 1:
+					p = 2*prev[0] - prev[1]
+				case 2:
+					p = 3*prev[0] - 3*prev[1] + prev[2]
+				}
+				for j := 0; j < width && i+j < int(num); j++ {
+					val := buf[i+j] + byte(p>>(8*(width-1-j)))
+					out = append(out, val)
+				}
+			}
+		case cmd == 10:
+			if dataPos+12 > len(data) {
+				return nil, formatErr("icc", "truncated ICC XYZ data")
+			}
+			out = append(out, 'X', 'Y', 'Z', ' ', 0, 0, 0, 0)
+			out = append(out, data[dataPos:dataPos+12]...)
+			dataPos += 12
+		case cmd >= 16 && cmd < 24:
+			out = append(out, iccTypeStrings[cmd-16]...)
+			out = append(out, 0, 0, 0, 0)
+		default:
+			return nil, formatErrf("icc", "invalid ICC command %d", cmd)
+		}
+		if len(out) > outSize {
+			return nil, formatErr("icc", "ICC decoded size exceeds output_size")
+		}
+	}
+	if len(out) != outSize || dataPos != len(data) {
+		return nil, formatErr("icc", "ICC stream size mismatch")
+	}
+	return out, nil
+}
+
+// findICCTagCode 查找标准ICC标签名对应的预设标签码，未命中时返回自定义标签码1
+// 入参: tag 4字节ICC标签字符串
+// 返回: byte 对应的标签命令码
+func findICCTagCode(tag string) byte {
+	for i, s := range iccTagStrings {
+		if s == tag {
+			return byte(4 + i)
+		}
+	}
+	return 1
+}
+
+// findICCTypeCmd 检测字节前缀是否匹配预定义ICC类型签名加4个零字节并返回命令码
+// 入参: b 待匹配的字节切片
+// 返回: byte 对应的类型命令码, bool 是否命中预设类型签名
+func findICCTypeCmd(b []byte) (byte, bool) {
+	if len(b) < 8 || b[4] != 0 || b[5] != 0 || b[6] != 0 || b[7] != 0 {
+		return 0, false
+	}
+	sig := string(b[:4])
+	for i, s := range iccTypeStrings {
+		if s == sig {
+			return byte(16 + i), true
+		}
+	}
+	return 0, false
+}
+
+// encodeICCProfile 将原始ICC配置文件按JXL命令预测与ANS熵编码写入比特流
+// 入参: bw 比特流写入器, icc 原始ICC配置文件字节
+// 返回: error 熵编码失败时返回错误
+func encodeICCProfile(bw *bitWriter, icc []byte) error {
+	outSize := uint64(len(icc))
+	var cmds []byte
+	var data []byte
+	headerSize := min(128, len(icc))
+	for i := range headerSize {
+		p := iccHeaderPrediction(i, uint32(outSize), icc[:i])
+		data = append(data, icc[i]-p)
+	}
+	if len(icc) > 128 {
+		bodyPos := 128
+		usedTagTable := false
+		if len(icc) >= 132 {
+			numTags := uint64(binary.BigEndian.Uint32(icc[128:132]))
+			if numTags <= 10000 && 132+numTags*12 <= uint64(len(icc)) {
+				usedTagTable = true
+				cmds = appendVarint(cmds, numTags+1)
+				prevStart := numTags*12 + 128
+				prevSize := uint64(0)
+				for ti := uint64(0); ti < numTags; {
+					off := 132 + int(ti)*12
+					tagStr := string(icc[off : off+4])
+					tStart := uint64(binary.BigEndian.Uint32(icc[off+4 : off+8]))
+					tSize := uint64(binary.BigEndian.Uint32(icc[off+8 : off+12]))
+					var tagcode byte
+					step := uint64(1)
+					if tagStr == "rTRC" && ti+2 < numTags &&
+						string(icc[off+12:off+16]) == "gTRC" &&
+						string(icc[off+24:off+28]) == "bTRC" &&
+						uint64(binary.BigEndian.Uint32(icc[off+16:off+20])) == tStart &&
+						uint64(binary.BigEndian.Uint32(icc[off+20:off+24])) == tSize &&
+						uint64(binary.BigEndian.Uint32(icc[off+28:off+32])) == tStart &&
+						uint64(binary.BigEndian.Uint32(icc[off+32:off+36])) == tSize {
+						tagcode = 2
+						step = 3
+					} else if tagStr == "rXYZ" && ti+2 < numTags &&
+						string(icc[off+12:off+16]) == "gXYZ" &&
+						string(icc[off+24:off+28]) == "bXYZ" &&
+						uint64(binary.BigEndian.Uint32(icc[off+16:off+20])) == tStart+tSize &&
+						uint64(binary.BigEndian.Uint32(icc[off+20:off+24])) == tSize &&
+						uint64(binary.BigEndian.Uint32(icc[off+28:off+32])) == tStart+2*tSize &&
+						uint64(binary.BigEndian.Uint32(icc[off+32:off+36])) == tSize {
+						tagcode = 3
+						step = 3
+					} else {
+						tagcode = findICCTagCode(tagStr)
+					}
+					defStart := prevStart + prevSize
+					defSize := prevSize
+					if tagStr == "rXYZ" || tagStr == "gXYZ" || tagStr == "bXYZ" || tagStr == "kXYZ" || tagStr == "wtpt" || tagStr == "bkpt" || tagStr == "lumi" {
+						defSize = 20
+					}
+					cmd := tagcode
+					if tStart != defStart {
+						cmd |= 64
+					}
+					if tSize != defSize {
+						cmd |= 128
+					}
+					cmds = append(cmds, cmd)
+					if tagcode == 1 {
+						data = append(data, icc[off:off+4]...)
+					}
+					if cmd&64 != 0 {
+						cmds = appendVarint(cmds, tStart)
+					}
+					if cmd&128 != 0 {
+						cmds = appendVarint(cmds, tSize)
+					}
+					prevStart = tStart
+					prevSize = tSize
+					ti += step
+				}
+				cmds = append(cmds, 0)
+				bodyPos = 132 + int(numTags)*12
+			}
+		}
+		if !usedTagTable {
+			cmds = appendVarint(cmds, 0)
+		}
+		rawStart := bodyPos
+		flushRaw := func(end int) {
+			if end > rawStart {
+				cmds = append(cmds, 1)
+				cmds = appendVarint(cmds, uint64(end-rawStart))
+				data = append(data, icc[rawStart:end]...)
+				rawStart = end
+			}
+		}
+		for pos := bodyPos; pos < len(icc); {
+			if pos+20 <= len(icc) && string(icc[pos:pos+4]) == "XYZ " && icc[pos+4] == 0 && icc[pos+5] == 0 && icc[pos+6] == 0 && icc[pos+7] == 0 {
+				flushRaw(pos)
+				cmds = append(cmds, 10)
+				data = append(data, icc[pos+8:pos+20]...)
+				pos += 20
+				rawStart = pos
+				continue
+			}
+			if tc, ok := findICCTypeCmd(icc[pos:]); ok {
+				flushRaw(pos)
+				cmds = append(cmds, tc)
+				pos += 8
+				rawStart = pos
+				continue
+			}
+			pos++
+		}
+		flushRaw(len(icc))
+	}
+	enc := appendVarint(nil, outSize)
+	enc = appendVarint(enc, uint64(len(cmds)))
+	enc = append(enc, cmds...)
+	enc = append(enc, data...)
+	bw.writeU64(uint64(len(enc)))
+	tokens := make([]entropyToken, len(enc))
+	var b1, b2 byte
+	for i, b := range enc {
+		tokens[i] = entropyToken{ctx: uint16(iccContext(i, b1, b2)), val: uint32(b)}
+		b2 = b1
+		b1 = b
+	}
+	clusters := make([]uint8, 41)
+	for i := 1; i < 41; i++ {
+		clusters[i] = uint8(1 + (i-1)%4)
+	}
+	configs := make([]hybridUintConfig, 5)
+	for i := range configs {
+		configs[i] = hybridUintConfig{splitExponent: 8, split: 256}
+	}
+	return encodeEntropyStreamANS(bw, 41, tokens, clusters, configs)
+}

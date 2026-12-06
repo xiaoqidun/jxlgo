@@ -1,0 +1,1230 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package jxlgo
+
+import "math"
+
+// patchBlend 表示单个补丁通道组的混合模式、透明度通道索引与钳位标志
+type patchBlend struct {
+	mode         uint32
+	alphaChannel uint32
+	clamp        bool
+}
+
+// patchPosition 表示补丁在目标帧中的粘贴坐标及各通道混合配置
+type patchPosition struct {
+	x        int32
+	y        int32
+	blending []patchBlend
+}
+
+// patchEntry 表示来自参考帧缓冲的一个矩形补丁源区域及其全部粘贴位置
+type patchEntry struct {
+	ref       uint32
+	x0        uint32
+	y0        uint32
+	width     uint32
+	height    uint32
+	positions []patchPosition
+}
+
+// splineEntry 表示单条样条曲线的控制点坐标及XYB颜色与宽度DCT系数
+type splineEntry struct {
+	points   [][2]float64
+	qDctX    [32]int32
+	qDctY    [32]int32
+	qDctB    [32]int32
+	qDctS    [32]int32
+	dctX     [32]float64
+	dctY     [32]float64
+	dctB     [32]float64
+	dctSigma [32]float64
+}
+
+// splinesData 保存帧级样条全局量化调整因子与全部样条条目
+type splinesData struct {
+	quantAdjust int32
+	splines     []splineEntry
+}
+
+// noiseParams 保存噪声合成使用的8点强度查找表
+type noiseParams struct {
+	lut [8]float32
+}
+
+// refFrameBuffer 保存用于补丁、混合或LF帧引用的参考帧宽高与通道平面
+type refFrameBuffer struct {
+	width  int
+	height int
+	planes [][]float32
+}
+
+// upsampleNonSeparable 使用5x5不可分离对称核及局部极值钳位对通道平面执行整数倍上采样
+// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率, dstW 目标宽度, dstH 目标高度, weights 对称核权重表
+// 返回: []float32 上采样后的浮点平面
+func upsampleNonSeparable(src []float32, w, h, factor, dstW, dstH int, weights []float32) []float32 {
+	if factor <= 1 {
+		return src
+	}
+	if factor > 8 {
+		midW := min(w*8, (dstW+factor/8-1)/(factor/8))
+		midH := min(h*8, (dstH+factor/8-1)/(factor/8))
+		tmp := upsampleNonSeparable(src, w, h, 8, midW, midH, defaultUp8Weights[:])
+		var subW []float32
+		switch factor / 8 {
+		case 2:
+			subW = defaultUp2Weights[:]
+		case 4:
+			subW = defaultUp4Weights[:]
+		default:
+			subW = defaultUp8Weights[:]
+		}
+		return upsampleNonSeparable(tmp, midW, midH, factor/8, dstW, dstH, subW)
+	}
+	k := factor
+	half := k / 2
+	kernels := make([][25]float64, k*k)
+	for ky := range k {
+		for kx := range k {
+			kern := &kernels[ky*k+kx]
+			for iy := range 5 {
+				var j int
+				if ky < half {
+					j = iy + 5*ky
+				} else {
+					j = (4 - iy) + 5*(k-1-ky)
+				}
+				for ix := range 5 {
+					var i int
+					if kx < half {
+						i = ix + 5*kx
+					} else {
+						i = (4 - ix) + 5*(k-1-kx)
+					}
+					yMin := min(i, j)
+					xMax := max(i, j)
+					idx := 5*k*yMin/2 - yMin*(yMin-1)/2 + xMax - yMin
+					kern[iy*5+ix] = float64(weights[idx])
+				}
+			}
+		}
+	}
+	dst := make([]float32, dstW*dstH)
+	for sy := range h {
+		var rows [5][]float32
+		for dy := range 5 {
+			ry := mirrorCoord(sy+dy-2, h)
+			rows[dy] = src[ry*w : (ry+1)*w]
+		}
+		for sx := range w {
+			var win [25]float64
+			minV := math.Inf(1)
+			maxV := math.Inf(-1)
+			for dy := range 5 {
+				r := rows[dy]
+				for dx := range 5 {
+					v := float64(r[mirrorCoord(sx+dx-2, w)])
+					win[dy*5+dx] = v
+					if v < minV {
+						minV = v
+					}
+					if v > maxV {
+						maxV = v
+					}
+				}
+			}
+			baseY := sy * k
+			baseX := sx * k
+			for ky := range k {
+				ty := baseY + ky
+				if ty >= dstH {
+					break
+				}
+				dRow := dst[ty*dstW:]
+				for kx := range k {
+					tx := baseX + kx
+					if tx >= dstW {
+						break
+					}
+					kern := &kernels[ky*k+kx]
+					var sum float64
+					for m := range 25 {
+						sum += win[m] * kern[m]
+					}
+					if sum < minV {
+						sum = minV
+					} else if sum > maxV {
+						sum = maxV
+					}
+					dRow[tx] = float32(sum)
+				}
+			}
+		}
+	}
+	return dst
+}
+
+// decodePatches 从位流中熵解码帧级补丁表并校验参考帧索引与内存上限
+// 入参: br 位流读取器, hdr 码流头配置, limits 解码资源限制
+// 返回: []patchEntry 解码得到的补丁条目列表, error 格式或解码错误
+func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patchEntry, error) {
+	ed, err := newEntropyDecoder(br, 10)
+	if err != nil {
+		return nil, err
+	}
+	numPatches, err := ed.readUint(br, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkLimitsMemory(limits, uint64(numPatches)*64, "patches table"); err != nil {
+		return nil, err
+	}
+	numExtra := len(hdr.extraChannels)
+	numAlpha := 0
+	defaultAlpha := uint32(0)
+	for i, ec := range hdr.extraChannels {
+		if ec.Type == ExtraChannelAlpha {
+			if numAlpha == 0 {
+				defaultAlpha = uint32(i)
+			}
+			numAlpha++
+		}
+	}
+	patches := make([]patchEntry, 0, min(numPatches, 1024))
+	var totalPositions uint64
+	for range numPatches {
+		ref, err := ed.readUint(br, 1)
+		if err != nil {
+			return nil, err
+		}
+		if ref > 3 {
+			return nil, formatErr("patches", "reference frame index > 3")
+		}
+		x0, err := ed.readUint(br, 3)
+		if err != nil {
+			return nil, err
+		}
+		y0, err := ed.readUint(br, 3)
+		if err != nil {
+			return nil, err
+		}
+		w, err := ed.readUint(br, 2)
+		if err != nil {
+			return nil, err
+		}
+		h, err := ed.readUint(br, 2)
+		if err != nil {
+			return nil, err
+		}
+		cnt, err := ed.readUint(br, 7)
+		if err != nil {
+			return nil, err
+		}
+		posCount := uint64(cnt) + 1
+		totalPositions += posCount
+		if err := checkLimitsMemory(limits, totalPositions*uint64(32+(numExtra+1)*16), "patch positions"); err != nil {
+			return nil, err
+		}
+		p := patchEntry{
+			ref:       ref,
+			x0:        x0,
+			y0:        y0,
+			width:     w + 1,
+			height:    h + 1,
+			positions: make([]patchPosition, 0, min(posCount, 1024)),
+		}
+		for j := uint64(0); j < posCount; j++ {
+			var px, py int32
+			if j == 0 {
+				ux, err := ed.readUint(br, 4)
+				if err != nil {
+					return nil, err
+				}
+				uy, err := ed.readUint(br, 4)
+				if err != nil {
+					return nil, err
+				}
+				px = int32(ux)
+				py = int32(uy)
+			} else {
+				dx, err := ed.readUint(br, 6)
+				if err != nil {
+					return nil, err
+				}
+				dy, err := ed.readUint(br, 6)
+				if err != nil {
+					return nil, err
+				}
+				px = unpackSigned(dx) + p.positions[j-1].x
+				py = unpackSigned(dy) + p.positions[j-1].y
+			}
+			blends := make([]patchBlend, numExtra+1)
+			for k := range numExtra + 1 {
+				mode, err := ed.readUint(br, 5)
+				if err != nil {
+					return nil, err
+				}
+				if mode >= 8 {
+					return nil, formatErrf("patches", "invalid patch blend mode %d", mode)
+				}
+				pb := patchBlend{mode: mode, alphaChannel: defaultAlpha}
+				if mode > 3 && numAlpha > 1 {
+					ac, err := ed.readUint(br, 8)
+					if err != nil {
+						return nil, err
+					}
+					if int(ac) >= numExtra {
+						return nil, formatErr("patches", "patch alpha channel out of range")
+					}
+					pb.alphaChannel = ac
+				}
+				if mode > 2 {
+					cl, err := ed.readUint(br, 9)
+					if err != nil {
+						return nil, err
+					}
+					pb.clamp = cl != 0
+				}
+				blends[k] = pb
+			}
+			p.positions = append(p.positions, patchPosition{x: px, y: py, blending: blends})
+		}
+		patches = append(patches, p)
+	}
+	if err := ed.checkFinalState(); err != nil {
+		return nil, err
+	}
+	return patches, nil
+}
+
+// clamp01 将双精度浮点数钳位至[0,1]闭区间
+// 入参: v 待钳位数值
+// 返回: float64 钳位后的数值
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+// blendSample 按指定混合模式计算背景样本与前景样本的合成结果
+// 入参: mode 混合模式, oldS 背景样本值, newS 前景样本值, oldA 背景透明度, newA 前景透明度, premul 是否为预乘透明度, isAlphaChan 当前是否为对应透明度通道本身, clamp 是否钳位权重或乘数至[0,1]
+// 返回: float64 混合后的样本值
+func blendSample(mode BlendMode, oldS, newS, oldA, newA float64, premul, isAlphaChan, clamp bool) float64 {
+	if clamp {
+		if mode == BlendMul {
+			newS = clamp01(newS)
+		} else if mode == BlendBlend || mode == BlendMulAdd {
+			newA = clamp01(newA)
+		}
+	}
+	switch mode {
+	case BlendReplace:
+		return newS
+	case BlendAdd:
+		return oldS + newS
+	case BlendMul:
+		return oldS * newS
+	case BlendMulAdd:
+		if isAlphaChan {
+			return oldA
+		}
+		return oldS + newA*newS
+	case BlendBlend:
+		alpha := oldA + newA*(1.0-oldA)
+		if isAlphaChan {
+			return alpha
+		}
+		if premul {
+			return newS + oldS*(1.0-newA)
+		}
+		if alpha <= 1e-12 {
+			return 0
+		}
+		return (newA*newS + oldA*oldS*(1.0-newA)) / alpha
+	default:
+		return newS
+	}
+}
+
+// renderPatches 将解码得到的补丁从参考帧缓冲按指定混合模式渲染到当前帧平面
+// 入参: planes 目标帧通道平面切片, w 目标帧宽度, h 目标帧高度, patches 补丁条目列表, refs 四个参考帧缓冲槽位, hdr 码流头配置
+// 返回: error 越界或缺失参考帧错误
+func renderPatches(planes [][]float32, w, h int, patches []patchEntry, refs [4]*refFrameBuffer, hdr *codestreamHeader) error {
+	numColor := 3
+	if len(planes) < 3 {
+		numColor = len(planes)
+	}
+	numExtra := len(hdr.extraChannels)
+	for _, p := range patches {
+		rb := refs[p.ref]
+		if rb == nil {
+			return formatErr("patches", "referenced frame buffer is empty")
+		}
+		pw := int(p.width)
+		ph := int(p.height)
+		sx0 := int(p.x0)
+		sy0 := int(p.y0)
+		if sx0 < 0 || sy0 < 0 || sx0+pw > rb.width || sy0+ph > rb.height {
+			return formatErr("patches", "patch source rectangle out of bounds")
+		}
+		for _, pos := range p.positions {
+			dx0 := int(pos.x)
+			dy0 := int(pos.y)
+			if dx0 < 0 || dy0 < 0 || dx0+pw > w || dy0+ph > h {
+				return formatErr("patches", "patch destination rectangle out of bounds")
+			}
+			for iy := range ph {
+				sOff := (sy0+iy)*rb.width + sx0
+				dOff := (dy0+iy)*w + dx0
+				for ix := range pw {
+					si := sOff + ix
+					di := dOff + ix
+					var oldAlphas, newAlphas [16]float64
+					for e := range min(numExtra, 16) {
+						if numColor+e < len(planes) && numColor+e < len(rb.planes) {
+							oldAlphas[e] = float64(planes[numColor+e][di])
+							newAlphas[e] = float64(rb.planes[numColor+e][si])
+						}
+					}
+					for cIdx := range numExtra + 1 {
+						pb := pos.blending[cIdx]
+						if pb.mode == 0 {
+							continue
+						}
+						var bm BlendMode
+						swap := false
+						switch pb.mode {
+						case 1:
+							bm = BlendReplace
+						case 2:
+							bm = BlendAdd
+						case 3:
+							bm = BlendMul
+						case 4:
+							bm = BlendBlend
+						case 5:
+							bm = BlendBlend
+							swap = true
+						case 6:
+							bm = BlendMulAdd
+						case 7:
+							bm = BlendMulAdd
+							swap = true
+						}
+						var oa, na float64
+						var premul bool
+						if bm == BlendBlend || bm == BlendMulAdd {
+							ac := int(pb.alphaChannel)
+							if ac < numExtra {
+								if ac < 16 {
+									oa = oldAlphas[ac]
+									na = newAlphas[ac]
+								} else if numColor+ac < len(planes) && numColor+ac < len(rb.planes) {
+									oa = float64(planes[numColor+ac][di])
+									na = float64(rb.planes[numColor+ac][si])
+								}
+								premul = hdr.extraChannels[ac].AlphaAssociated
+							} else {
+								oa = 1.0
+								na = 1.0
+							}
+						}
+						if cIdx == 0 {
+							for cc := range numColor {
+								if cc >= len(rb.planes) {
+									continue
+								}
+								os := float64(planes[cc][di])
+								ns := float64(rb.planes[cc][si])
+								if swap {
+									planes[cc][di] = float32(blendSample(bm, ns, os, na, oa, premul, false, pb.clamp))
+								} else {
+									planes[cc][di] = float32(blendSample(bm, os, ns, oa, na, premul, false, pb.clamp))
+								}
+							}
+						} else {
+							ch := numColor + cIdx - 1
+							if ch >= len(planes) || ch >= len(rb.planes) {
+								continue
+							}
+							os := float64(planes[ch][di])
+							ns := float64(rb.planes[ch][si])
+							isA := (bm == BlendBlend || bm == BlendMulAdd) && int(pb.alphaChannel) == cIdx-1
+							if swap {
+								planes[ch][di] = float32(blendSample(bm, ns, os, na, oa, premul, isA, pb.clamp))
+							} else {
+								planes[ch][di] = float32(blendSample(bm, os, ns, oa, na, premul, isA, pb.clamp))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// decodeSplines 从位流中熵解码样条曲线控制点及量化后的颜色与宽度DCT系数
+// 入参: br 位流读取器, limits 解码资源限制
+// 返回: *splinesData 解码得到的样条数据, error 格式或解码错误
+func decodeSplines(br *bitReader, limits Limits) (*splinesData, error) {
+	ed, err := newEntropyDecoder(br, 6)
+	if err != nil {
+		return nil, err
+	}
+	numSplinesVal, err := ed.readUint(br, 2)
+	if err != nil {
+		return nil, err
+	}
+	numSplines := uint64(numSplinesVal) + 1
+	if err := checkLimitsMemory(limits, numSplines*1024, "splines table"); err != nil {
+		return nil, err
+	}
+	startX := make([]int64, 0, min(numSplines, 1024))
+	startY := make([]int64, 0, min(numSplines, 1024))
+	var lastX, lastY int64
+	for i := uint64(0); i < numSplines; i++ {
+		ux, err := ed.readUint(br, 1)
+		if err != nil {
+			return nil, err
+		}
+		uy, err := ed.readUint(br, 1)
+		if err != nil {
+			return nil, err
+		}
+		var x, y int64
+		if i == 0 {
+			x = int64(ux)
+			y = int64(uy)
+		} else {
+			x = int64(unpackSigned(ux)) + lastX
+			y = int64(unpackSigned(uy)) + lastY
+		}
+		startX = append(startX, x)
+		startY = append(startY, y)
+		lastX = x
+		lastY = y
+	}
+	qaU, err := ed.readUint(br, 0)
+	if err != nil {
+		return nil, err
+	}
+	quantAdjust := unpackSigned(qaU)
+	sd := &splinesData{
+		quantAdjust: quantAdjust,
+		splines:     make([]splineEntry, 0, min(numSplines, 1024)),
+	}
+	var totalPoints uint64
+	for i := uint64(0); i < numSplines; i++ {
+		ncpVal, err := ed.readUint(br, 3)
+		if err != nil {
+			return nil, err
+		}
+		ncp := uint64(ncpVal) + 1
+		totalPoints += ncp
+		if err := checkLimitsMemory(limits, totalPoints*256, "spline control points"); err != nil {
+			return nil, err
+		}
+		pts := make([][2]float64, 0, min(ncp, 1024))
+		pts = append(pts, [2]float64{float64(startX[i]), float64(startY[i])})
+		curX, curY := startX[i], startY[i]
+		var dX, dY int64
+		for j := uint64(1); j < ncp; j++ {
+			ux, err := ed.readUint(br, 4)
+			if err != nil {
+				return nil, err
+			}
+			uy, err := ed.readUint(br, 4)
+			if err != nil {
+				return nil, err
+			}
+			dX += int64(unpackSigned(ux))
+			dY += int64(unpackSigned(uy))
+			curX += dX
+			curY += dY
+			pts = append(pts, [2]float64{float64(curX), float64(curY)})
+		}
+		se := splineEntry{points: pts}
+		for k := range 32 {
+			v, err := ed.readUint(br, 5)
+			if err != nil {
+				return nil, err
+			}
+			se.qDctX[k] = unpackSigned(v)
+		}
+		for k := range 32 {
+			v, err := ed.readUint(br, 5)
+			if err != nil {
+				return nil, err
+			}
+			se.qDctY[k] = unpackSigned(v)
+		}
+		for k := range 32 {
+			v, err := ed.readUint(br, 5)
+			if err != nil {
+				return nil, err
+			}
+			se.qDctB[k] = unpackSigned(v)
+		}
+		for k := range 32 {
+			v, err := ed.readUint(br, 5)
+			if err != nil {
+				return nil, err
+			}
+			se.qDctS[k] = unpackSigned(v)
+		}
+		sd.splines = append(sd.splines, se)
+	}
+	if err := ed.checkFinalState(); err != nil {
+		return nil, err
+	}
+	return sd, nil
+}
+
+// dequantizeSplines 结合通道相关性系数对样条DCT系数执行反量化
+// 入参: sd 样条数据指针, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
+func dequantizeSplines(sd *splinesData, baseCorrX, baseCorrB float64) {
+	if sd == nil {
+		return
+	}
+	var qa float64
+	if sd.quantAdjust >= 0 {
+		qa = 1.0 + float64(sd.quantAdjust)/8.0
+	} else {
+		qa = 1.0 / (1.0 - float64(sd.quantAdjust)/8.0)
+	}
+	for i := range sd.splines {
+		se := &sd.splines[i]
+		for k := range 32 {
+			se.dctY[k] = float64(se.qDctY[k]) * 0.075 / qa
+			se.dctX[k] = float64(se.qDctX[k])*0.0042/qa + baseCorrX*se.dctY[k]
+			se.dctB[k] = float64(se.qDctB[k])*0.07/qa + baseCorrB*se.dctY[k]
+			se.dctSigma[k] = float64(se.qDctS[k]) * 0.3333 / qa
+		}
+	}
+}
+
+// continuousIDCT32 在连续位置t处计算32点一维逆离散余弦变换值
+// 入参: dct 32点DCT系数数组, t 连续插值参数
+// 返回: float64 逆变换采样值
+func continuousIDCT32(dct [32]float64, t float64) float64 {
+	sum := dct[0]
+	const piOver32 = math.Pi / 32.0
+	for k := 1; k < 32; k++ {
+		sum += math.Sqrt2 * dct[k] * math.Cos(float64(k)*piOver32*(t+0.5))
+	}
+	return sum
+}
+
+// renderSplines 通过向心Catmull-Rom细分、弧长重采样与高斯误差函数核将样条叠加渲染到XYB平面
+// 入参: planes 目标XYB通道平面切片, w 平面宽度, h 平面高度, sd 反量化后的样条数据
+func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
+	if sd == nil || len(planes) < 3 {
+		return
+	}
+	type arcSample struct {
+		x   float64
+		y   float64
+		len float64
+	}
+	sqrtOneEighth := math.Sqrt(0.125)
+	for _, sp := range sd.splines {
+		pts := sp.points
+		if len(pts) == 0 {
+			continue
+		}
+		var upsampled [][2]float64
+		if len(pts) == 1 {
+			upsampled = append(upsampled, pts[0])
+		} else {
+			ext := make([][2]float64, 0, len(pts)+2)
+			ext = append(ext, [2]float64{2*pts[0][0] - pts[1][0], 2*pts[0][1] - pts[1][1]})
+			ext = append(ext, pts...)
+			n := len(pts)
+			ext = append(ext, [2]float64{2*pts[n-1][0] - pts[n-2][0], 2*pts[n-1][1] - pts[n-2][1]})
+			for i := 0; i < len(ext)-3; i++ {
+				p := ext[i : i+4]
+				upsampled = append(upsampled, p[1])
+				var t [4]float64
+				for k := 1; k < 4; k++ {
+					dx := p[k][0] - p[k-1][0]
+					dy := p[k][1] - p[k-1][1]
+					t[k] = t[k-1] + math.Pow(dx*dx+dy*dy, 0.25)
+				}
+				for step := 1; step < 16; step++ {
+					knot := t[1] + (float64(step)/16.0)*(t[2]-t[1])
+					var a [3][2]float64
+					for k := range 3 {
+						denom := t[k+1] - t[k]
+						var f float64
+						if denom > 0 {
+							f = (knot - t[k]) / denom
+						}
+						a[k][0] = p[k][0] + f*(p[k+1][0]-p[k][0])
+						a[k][1] = p[k][1] + f*(p[k+1][1]-p[k][1])
+					}
+					var b [2][2]float64
+					for k := range 2 {
+						denom := t[k+2] - t[k]
+						var f float64
+						if denom > 0 {
+							f = (knot - t[k]) / denom
+						}
+						b[k][0] = a[k][0] + f*(a[k+1][0]-a[k][0])
+						b[k][1] = a[k][1] + f*(a[k+1][1]-a[k][1])
+					}
+					denom := t[2] - t[1]
+					var f float64
+					if denom > 0 {
+						f = (knot - t[1]) / denom
+					}
+					upsampled = append(upsampled, [2]float64{
+						b[0][0] + f*(b[1][0]-b[0][0]),
+						b[0][1] + f*(b[1][1]-b[0][1]),
+					})
+				}
+			}
+			upsampled = append(upsampled, pts[len(pts)-1])
+		}
+		var samples []arcSample
+		maxSamples := max(w+h, 1024) * 64
+		cur := upsampled[0]
+		next := 0
+		samples = append(samples, arcSample{x: cur[0], y: cur[1], len: 1.0})
+		for next < len(upsampled) && len(samples) < maxSamples {
+			prev := cur
+			arc := 0.0
+			for {
+				if next == len(upsampled) {
+					samples = append(samples, arcSample{x: prev[0], y: prev[1], len: arc})
+					break
+				}
+				dx := upsampled[next][0] - prev[0]
+				dy := upsampled[next][1] - prev[1]
+				dist := math.Hypot(dx, dy)
+				if math.IsNaN(dist) || math.IsInf(dist, 0) {
+					next = len(upsampled)
+					break
+				}
+				if arc+dist >= 1.0 && dist > 0 {
+					f := (1.0 - arc) / dist
+					cur = [2]float64{prev[0] + f*dx, prev[1] + f*dy}
+					samples = append(samples, arcSample{x: cur[0], y: cur[1], len: 1.0})
+					break
+				}
+				arc += dist
+				prev = upsampled[next]
+				next++
+			}
+		}
+		if len(samples) == 0 {
+			continue
+		}
+		totalArc := float64(len(samples)-2) + samples[len(samples)-1].len
+		for i, smp := range samples {
+			if math.IsNaN(smp.x) || math.IsNaN(smp.y) || math.IsInf(smp.x, 0) || math.IsInf(smp.y, 0) {
+				continue
+			}
+			var afs float64
+			if totalArc > 0 {
+				afs = min(1.0, float64(i)/totalArc)
+			}
+			tVal := 31.0 * afs
+			sigma := continuousIDCT32(sp.dctSigma, tVal)
+			absSigma := math.Abs(sigma)
+			if absSigma < 1e-6 || math.IsNaN(absSigma) || math.IsInf(absSigma, 0) {
+				continue
+			}
+			vx := continuousIDCT32(sp.dctX, tVal)
+			vy := continuousIDCT32(sp.dctY, tVal)
+			vb := continuousIDCT32(sp.dctB, tVal)
+			maxMag := max(math.Abs(vx), max(math.Abs(vy), math.Abs(vb)))
+			if maxMag*smp.len*absSigma < 1e-7 {
+				continue
+			}
+			radius := math.Ceil(8.0*absSigma + 2.0)
+			if smp.x+radius < 0 || smp.x-radius >= float64(w) || smp.y+radius < 0 || smp.y-radius >= float64(h) {
+				continue
+			}
+			minX := max(0, int(math.Floor(smp.x-radius)))
+			maxX := min(w-1, int(math.Ceil(smp.x+radius)))
+			minY := max(0, int(math.Floor(smp.y-radius)))
+			maxY := min(h-1, int(math.Ceil(smp.y+radius)))
+			invSigma := 1.0 / sigma
+			scale := smp.len * sigma * 0.25
+			for y := minY; y <= maxY; y++ {
+				dy := float64(y) - smp.y
+				rowOff := y * w
+				for x := minX; x <= maxX; x++ {
+					dx := float64(x) - smp.x
+					d := math.Hypot(dx, dy)
+					f := math.Erf((d*0.5+sqrtOneEighth)*invSigma) - math.Erf((d*0.5-sqrtOneEighth)*invSigma)
+					wgt := scale * f * f
+					planes[0][rowOff+x] += float32(vx * wgt)
+					planes[1][rowOff+x] += float32(vy * wgt)
+					planes[2][rowOff+x] += float32(vb * wgt)
+				}
+			}
+		}
+	}
+}
+
+// decodeNoiseParams 从位流读取8个10位定点数并解码为噪声强度查找表
+// 入参: br 位流读取器
+// 返回: noiseParams 解码得到的噪声参数, error 位流读取错误
+func decodeNoiseParams(br *bitReader) (noiseParams, error) {
+	var np noiseParams
+	for i := range 8 {
+		v, err := br.readBits(10)
+		if err != nil {
+			return np, err
+		}
+		np.lut[i] = float32(v) / 1024.0
+	}
+	return np, nil
+}
+
+// encodeNoiseParams 将噪声强度查找表量化为8个10位整数并写入位流
+// 入参: bw 位流写入器, np 噪声参数
+func encodeNoiseParams(bw *bitWriter, np noiseParams) {
+	for i := range 8 {
+		v := int(math.Round(float64(np.lut[i]) * 1024.0))
+		if v < 0 {
+			v = 0
+		} else if v > 1023 {
+			v = 1023
+		}
+		bw.writeBits(uint64(v), 10)
+	}
+}
+
+// noiseLUTFromISO 根据等效ISO感光度生成8点光子噪声强度查找表
+// 入参: iso 等效ISO感光度值
+// 返回: [8]float32 噪声强度查找表
+func noiseLUTFromISO(iso float32) [8]float32 {
+	var lut [8]float32
+	if iso <= 0 {
+		return lut
+	}
+	base := math.Sqrt(float64(iso)) * 0.0022
+	for i := range 8 {
+		y := float64(i) / 7.0
+		atten := 1.0 - 0.35*y
+		v := base * atten
+		if v > 0.999 {
+			v = 0.999
+		}
+		lut[i] = float32(v)
+	}
+	return lut
+}
+
+// encodeSplines 将公开样条列表差分编码、量化并熵编码写入位流
+// 入参: bw 位流写入器, splines 样条列表, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
+// 返回: error 样条参数无效或编码错误
+func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64) error {
+	if len(splines) == 0 {
+		return nil
+	}
+	qa := splines[0].QuantDelta
+	var qaScale float64
+	if qa >= 0 {
+		qaScale = 1.0 + float64(qa)/8.0
+	} else {
+		qaScale = 1.0 / (1.0 - float64(qa)/8.0)
+	}
+	var tokens []entropyToken
+	tokens = append(tokens, entropyToken{ctx: 2, val: uint32(len(splines) - 1)})
+	var lastX, lastY int64
+	for i, sp := range splines {
+		if len(sp.Points) == 0 {
+			return formatErr("splines", "spline must have at least 1 control point")
+		}
+		sx := int64(math.Round(sp.Points[0][0]))
+		sy := int64(math.Round(sp.Points[0][1]))
+		if i == 0 {
+			if sx < 0 {
+				sx = 0
+			}
+			if sy < 0 {
+				sy = 0
+			}
+			tokens = append(tokens, entropyToken{ctx: 1, val: uint32(sx)}, entropyToken{ctx: 1, val: uint32(sy)})
+		} else {
+			tokens = append(tokens, entropyToken{ctx: 1, val: packSigned(int32(sx - lastX))}, entropyToken{ctx: 1, val: packSigned(int32(sy - lastY))})
+		}
+		lastX, lastY = sx, sy
+	}
+	tokens = append(tokens, entropyToken{ctx: 0, val: packSigned(qa)})
+	for _, sp := range splines {
+		pts := sp.Points
+		tokens = append(tokens, entropyToken{ctx: 3, val: uint32(len(pts) - 1)})
+		curX := int64(math.Round(pts[0][0]))
+		curY := int64(math.Round(pts[0][1]))
+		var prevDX, prevDY int64
+		for j := 1; j < len(pts); j++ {
+			nx := int64(math.Round(pts[j][0]))
+			ny := int64(math.Round(pts[j][1]))
+			dx := nx - curX
+			dy := ny - curY
+			ddx := dx - prevDX
+			ddy := dy - prevDY
+			tokens = append(tokens, entropyToken{ctx: 4, val: packSigned(int32(ddx))}, entropyToken{ctx: 4, val: packSigned(int32(ddy))})
+			prevDX, prevDY = dx, dy
+			curX, curY = nx, ny
+		}
+		var qY [32]int32
+		for k := range 32 {
+			qY[k] = int32(math.Round(sp.ColorY[k] * qaScale / 0.075))
+		}
+		for k := range 32 {
+			recY := float64(qY[k]) * 0.075 / qaScale
+			qX := int32(math.Round((sp.ColorX[k] - baseCorrX*recY) * qaScale / 0.0042))
+			tokens = append(tokens, entropyToken{ctx: 5, val: packSigned(qX)})
+		}
+		for k := range 32 {
+			tokens = append(tokens, entropyToken{ctx: 5, val: packSigned(qY[k])})
+		}
+		for k := range 32 {
+			recY := float64(qY[k]) * 0.075 / qaScale
+			qB := int32(math.Round((sp.ColorB[k] - baseCorrB*recY) * qaScale / 0.07))
+			tokens = append(tokens, entropyToken{ctx: 5, val: packSigned(qB)})
+		}
+		for k := range 32 {
+			qS := int32(math.Round(sp.Sigma[k] * qaScale / 0.3333))
+			tokens = append(tokens, entropyToken{ctx: 5, val: packSigned(qS)})
+		}
+	}
+	encodeEntropyStreamPrefix(bw, 6, tokens, []uint8{0, 1, 2, 3, 4, 5}, nil)
+	return nil
+}
+
+// encodePatches 将补丁条目列表差分并前缀熵编码写入位流
+// 入参: bw 位流写入器, patches 补丁条目列表, hdr 码流头配置
+// 返回: error 补丁参数无效或编码错误
+func encodePatches(bw *bitWriter, patches []patchEntry, hdr *codestreamHeader) error {
+	numExtra := len(hdr.extraChannels)
+	numAlpha := 0
+	for _, ec := range hdr.extraChannels {
+		if ec.Type == ExtraChannelAlpha {
+			numAlpha++
+		}
+	}
+	var tokens []entropyToken
+	tokens = append(tokens, entropyToken{ctx: 0, val: uint32(len(patches))})
+	for _, p := range patches {
+		if len(p.positions) == 0 || p.width == 0 || p.height == 0 {
+			return formatErr("patches", "invalid patch entry")
+		}
+		tokens = append(tokens,
+			entropyToken{ctx: 1, val: p.ref},
+			entropyToken{ctx: 3, val: p.x0},
+			entropyToken{ctx: 3, val: p.y0},
+			entropyToken{ctx: 2, val: p.width - 1},
+			entropyToken{ctx: 2, val: p.height - 1},
+			entropyToken{ctx: 7, val: uint32(len(p.positions) - 1)},
+		)
+		for j, pos := range p.positions {
+			if j == 0 {
+				tokens = append(tokens, entropyToken{ctx: 4, val: uint32(pos.x)}, entropyToken{ctx: 4, val: uint32(pos.y)})
+			} else {
+				dx := pos.x - p.positions[j-1].x
+				dy := pos.y - p.positions[j-1].y
+				tokens = append(tokens, entropyToken{ctx: 6, val: packSigned(dx)}, entropyToken{ctx: 6, val: packSigned(dy)})
+			}
+			for k := range numExtra + 1 {
+				pb := patchBlend{mode: 1}
+				if k < len(pos.blending) {
+					pb = pos.blending[k]
+				}
+				tokens = append(tokens, entropyToken{ctx: 5, val: pb.mode})
+				if pb.mode > 3 && numAlpha > 1 {
+					tokens = append(tokens, entropyToken{ctx: 8, val: pb.alphaChannel})
+				}
+				if pb.mode > 2 {
+					cl := uint32(0)
+					if pb.clamp {
+						cl = 1
+					}
+					tokens = append(tokens, entropyToken{ctx: 9, val: cl})
+				}
+			}
+		}
+	}
+	encodeEntropyStreamPrefix(bw, 10, tokens, []uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, nil)
+	return nil
+}
+
+// splitMix64 执行单步SplitMix64伪随机混合哈希用于初始化噪声种子状态
+// 入参: z 64位输入种子值
+// 返回: uint64 混合后的64位哈希值
+func splitMix64(z uint64) uint64 {
+	z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+	z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+	return z ^ (z >> 31)
+}
+
+// renderNoise 按分组生成Xorshift128+伪随机噪声并经5x5高通滤波与亮度查找表调幅后叠加到XYB平面
+// 入参: planes 目标XYB通道平面切片, w 平面宽度, h 平面高度, groupDim 分组边长, np 噪声参数, visFrameIdx 可见帧序号, invisFrameIdx 不可见帧序号, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
+func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFrameIdx, invisFrameIdx uint64, baseCorrX, baseCorrB float64) {
+	if len(planes) < 3 || w <= 0 || h <= 0 {
+		return
+	}
+	raw := [3][]float32{
+		make([]float32, w*h),
+		make([]float32, w*h),
+		make([]float32, w*h),
+	}
+	seed0 := (visFrameIdx << 32) | invisFrameIdx
+	for y0 := 0; y0 < h; y0 += groupDim {
+		gh := min(groupDim, h-y0)
+		for x0 := 0; x0 < w; x0 += groupDim {
+			gw := min(groupDim, w-x0)
+			seed1 := (uint64(x0) << 32) | uint64(y0)
+			var s0, s1 [8]uint64
+			s0[0] = splitMix64(seed0 + 0x9E3779B97F4A7C15)
+			s1[0] = splitMix64(seed1 + 0x9E3779B97F4A7C15)
+			for i := 1; i < 8; i++ {
+				s0[i] = splitMix64(s0[i-1])
+				s1[i] = splitMix64(s1[i-1])
+			}
+			for c := range 3 {
+				dst := raw[c]
+				for ry := range gh {
+					rowOff := (y0+ry)*w + x0
+					for rx := 0; rx < gw; rx += 16 {
+						var batch [8]uint64
+						for i := range 8 {
+							s1v := s0[i]
+							s0v := s1[i]
+							batch[i] = s1v + s0v
+							s0[i] = s0v
+							s1v ^= s1v << 23
+							s1[i] = s1v ^ s0v ^ (s1v >> 18) ^ (s0v >> 5)
+						}
+						rem := min(16, gw-rx)
+						for j := range rem {
+							var b32 uint32
+							if j&1 == 0 {
+								b32 = uint32(batch[j>>1])
+							} else {
+								b32 = uint32(batch[j>>1] >> 32)
+							}
+							dst[rowOff+rx+j] = math.Float32frombits((b32 >> 9) | 0x3F800000)
+						}
+					}
+				}
+			}
+		}
+	}
+	filt := [3][]float32{
+		make([]float32, w*h),
+		make([]float32, w*h),
+		make([]float32, w*h),
+	}
+	for c := range 3 {
+		src := raw[c]
+		dst := filt[c]
+		for y := range h {
+			var ys [5]int
+			for dy := range 5 {
+				ys[dy] = mirrorCoord(y+dy-2, h) * w
+			}
+			rowOff := y * w
+			for x := range w {
+				var xs [5]int
+				for dx := range 5 {
+					xs[dx] = mirrorCoord(x+dx-2, w)
+				}
+				var sum float64
+				for dy := range 5 {
+					ry := ys[dy]
+					for dx := range 5 {
+						sum += float64(src[ry+xs[dx]])
+					}
+				}
+				center := float64(src[rowOff+x])
+				dst[rowOff+x] = float32((0.16*sum - 4.0*center) * 0.22)
+			}
+		}
+	}
+	lut := np.lut
+	const c1 = 1.0 / 128.0
+	const c2 = 127.0 / 128.0
+	for i := range w * h {
+		x := float64(planes[0][i])
+		y := float64(planes[1][i])
+		inR := max(0.0, (y+x)*3.0)
+		inG := max(0.0, (y-x)*3.0)
+		var sr, sg float64
+		if inR >= 7.0 {
+			sr = float64(lut[7])
+		} else {
+			idx := int(math.Floor(inR))
+			frac := inR - float64(idx)
+			sr = float64(lut[idx])*(1.0-frac) + float64(lut[idx+1])*frac
+		}
+		if inG >= 7.0 {
+			sg = float64(lut[7])
+		} else {
+			idx := int(math.Floor(inG))
+			frac := inG - float64(idx)
+			sg = float64(lut[idx])*(1.0-frac) + float64(lut[idx+1])*frac
+		}
+		sr = clamp01(sr)
+		sg = clamp01(sg)
+		ar := float64(filt[0][i])
+		ag := float64(filt[1][i])
+		ab := float64(filt[2][i])
+		nr := c1*ar*sr + c2*ab*sr
+		ng := c1*ag*sg + c2*ab*sg
+		planes[0][i] += float32(baseCorrX*(nr+ng) + nr - ng)
+		planes[1][i] += float32(nr + ng)
+		planes[2][i] += float32(baseCorrB * (nr + ng))
+	}
+}
+
+// blendFrameToCanvas 将当前解码帧按裁剪偏移、画布重置与混合配置合成到完整画布平面
+// 入参: framePlanes 当前帧通道平面切片, fh 帧头配置, hdr 码流头配置, refs 四个参考帧缓冲槽位
+// 返回: [][]float32 合成后的完整画布通道平面切片
+func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestreamHeader, refs [4]*refFrameBuffer) [][]float32 {
+	imgW := int(hdr.width)
+	imgH := int(hdr.height)
+	numColor := hdr.colorChannels()
+	numExtra := len(hdr.extraChannels)
+	totalCh := numColor + numExtra
+	fw := int(fh.width)
+	fhH := int(fh.height)
+	x0 := int(fh.x0)
+	y0 := int(fh.y0)
+	if fh.resetsCanvas && x0 == 0 && y0 == 0 && fw == imgW && fhH == imgH && len(framePlanes) == totalCh {
+		allReplace := fh.blendingInfo.Mode == BlendReplace
+		for e := range numExtra {
+			if fh.ecBlendingInfo[e].Mode != BlendReplace {
+				allReplace = false
+				break
+			}
+		}
+		if allReplace {
+			return framePlanes
+		}
+	}
+	out := make([][]float32, totalCh)
+	for c := range totalCh {
+		out[c] = make([]float32, imgW*imgH)
+		var srcIdx uint8
+		if c < numColor {
+			srcIdx = fh.blendingInfo.Source
+		} else {
+			srcIdx = fh.ecBlendingInfo[c-numColor].Source
+		}
+		if !fh.resetsCanvas && refs[srcIdx] != nil && c < len(refs[srcIdx].planes) {
+			copy(out[c], refs[srcIdx].planes[c])
+		}
+	}
+	startX := max(0, x0)
+	startY := max(0, y0)
+	endX := min(imgW, x0+fw)
+	endY := min(imgH, y0+fhH)
+	if startX >= endX || startY >= endY {
+		return out
+	}
+	for y := startY; y < endY; y++ {
+		sy := y - y0
+		for x := startX; x < endX; x++ {
+			sx := x - x0
+			di := y*imgW + x
+			si := sy*fw + sx
+			var oldAlphas, newAlphas [16]float64
+			for e := range min(numExtra, 16) {
+				ch := numColor + e
+				oldAlphas[e] = float64(out[ch][di])
+				newAlphas[e] = float64(framePlanes[ch][si])
+			}
+			cbi := fh.blendingInfo
+			var cOldA, cNewA float64
+			var cPremul bool
+			if numExtra > 0 && (cbi.Mode == BlendBlend || cbi.Mode == BlendMulAdd) {
+				ac := int(cbi.AlphaChannel)
+				if ac < 16 {
+					cOldA = oldAlphas[ac]
+					cNewA = newAlphas[ac]
+				} else {
+					cOldA = float64(out[numColor+ac][di])
+					cNewA = float64(framePlanes[numColor+ac][si])
+				}
+				cPremul = hdr.extraChannels[ac].AlphaAssociated
+			} else if numExtra == 0 && (cbi.Mode == BlendBlend || cbi.Mode == BlendMulAdd) {
+				cOldA = 1.0
+				cNewA = 1.0
+			}
+			for cc := range numColor {
+				out[cc][di] = float32(blendSample(cbi.Mode, float64(out[cc][di]), float64(framePlanes[cc][si]), cOldA, cNewA, cPremul, false, cbi.Clamp))
+			}
+			for e := range numExtra {
+				ebi := fh.ecBlendingInfo[e]
+				ch := numColor + e
+				var eOldA, eNewA float64
+				var ePremul bool
+				isA := false
+				if ebi.Mode == BlendBlend || ebi.Mode == BlendMulAdd {
+					ac := int(ebi.AlphaChannel)
+					if ac < 16 {
+						eOldA = oldAlphas[ac]
+						eNewA = newAlphas[ac]
+					} else {
+						eOldA = float64(out[numColor+ac][di])
+						eNewA = float64(framePlanes[numColor+ac][si])
+					}
+					ePremul = hdr.extraChannels[ac].AlphaAssociated
+					isA = ac == e
+				}
+				out[ch][di] = float32(blendSample(ebi.Mode, float64(out[ch][di]), float64(framePlanes[ch][si]), eOldA, eNewA, ePremul, isA, ebi.Clamp))
+			}
+		}
+	}
+	return out
+}
+
+// renderSpotColors 按扩展通道中的专色定义与不透明度将专色叠加混合到前三个颜色平面
+// 入参: planes 画布通道平面切片, hdr 码流头配置
+func renderSpotColors(planes [][]float32, hdr *codestreamHeader) {
+	numColor := hdr.colorChannels()
+	if numColor < 3 {
+		return
+	}
+	n := len(planes[0])
+	for e, ec := range hdr.extraChannels {
+		if ec.Type != ExtraChannelSpotColor {
+			continue
+		}
+		sPlane := planes[numColor+e]
+		sr := float64(ec.SpotColor[0])
+		sg := float64(ec.SpotColor[1])
+		sb := float64(ec.SpotColor[2])
+		sol := float64(ec.SpotColor[3])
+		for i := range n {
+			mix := float64(sPlane[i]) * sol
+			inv := 1.0 - mix
+			planes[0][i] = float32(mix*sr + inv*float64(planes[0][i]))
+			planes[1][i] = float32(mix*sg + inv*float64(planes[1][i]))
+			planes[2][i] = float32(mix*sb + inv*float64(planes[2][i]))
+		}
+	}
+}

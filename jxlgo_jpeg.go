@@ -1,0 +1,2904 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package jxlgo
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"io"
+	"math/bits"
+
+	"github.com/andybalholm/brotli"
+)
+
+// jpegZigzag 保存JPEG中8x8块从之字形扫描顺序到行主序索引的映射表
+var jpegZigzag = [64]uint8{
+	0, 1, 8, 16, 9, 2, 3, 10,
+	17, 24, 32, 25, 18, 11, 4, 5,
+	12, 19, 26, 33, 40, 48, 41, 34,
+	27, 20, 13, 6, 7, 14, 21, 28,
+	35, 42, 49, 56, 57, 50, 43, 36,
+	29, 22, 15, 23, 30, 37, 44, 51,
+	58, 59, 52, 45, 38, 31, 39, 46,
+	53, 60, 61, 54, 47, 55, 62, 63,
+}
+
+// jbrdAppMarker 表示jbrd盒中记录的单个JPEG应用标记段类型与字节长度
+type jbrdAppMarker struct {
+	typ    uint32
+	length uint32
+}
+
+// jbrdQuantTable 表示jbrd盒中记录的JPEG量化表精度、索引与段末标记
+type jbrdQuantTable struct {
+	precision uint8
+	index     uint8
+	isLast    bool
+}
+
+// jbrdHuffmanCode 表示jbrd盒中记录的JPEG哈夫曼表类别、编号、码长计数与符号列表
+type jbrdHuffmanCode struct {
+	isAC   bool
+	id     uint8
+	isLast bool
+	counts [17]uint32
+	values []uint32
+}
+
+// jbrdScanComp 表示JPEG扫描段内单个分量的索引及其直流与交流哈夫曼表编号
+type jbrdScanComp struct {
+	compIdx  uint8
+	acTblIdx uint8
+	dcTblIdx uint8
+}
+
+// jbrdScanInfo 表示jbrd盒中记录的JPEG扫描头谱选择、逐次逼近与分量配置
+type jbrdScanInfo struct {
+	numComps       uint8
+	ss             uint8
+	se             uint8
+	al             uint8
+	ah             uint8
+	components     []jbrdScanComp
+	lastNeededPass uint32
+}
+
+// jbrdExtraZeroRun 表示JPEG熵编码中需额外保留的16连零ZRL游程数量及所在块索引
+type jbrdExtraZeroRun struct {
+	numRuns  uint32
+	blockIdx uint32
+}
+
+// jbrdScanMoreInfo 表示JPEG单次扫描中用于比特级重建的EOB游程重置点与额外零游程列表
+type jbrdScanMoreInfo struct {
+	resetPoints   []uint32
+	extraZeroRuns []jbrdExtraZeroRun
+}
+
+// jbrdData 保存JPEG无损重建盒jbrd解析后的标记序列、表定义、扫描元数据及载荷数据
+type jbrdData struct {
+	isGrey          bool
+	markers         []uint8
+	appMarkers      []jbrdAppMarker
+	comLengths      []uint32
+	quantTables     []jbrdQuantTable
+	compType        uint8
+	numComp         int
+	compIDs         []uint8
+	compQIdx        []uint8
+	huffCodes       []jbrdHuffmanCode
+	scans           []jbrdScanInfo
+	hasDRI          bool
+	restartInterval uint16
+	scanMore        []jbrdScanMoreInfo
+	intermarkerLens []uint32
+	tailDataLen     uint32
+	hasPadding      bool
+	paddingBits     []bool
+	appData         [][]byte
+	comData         [][]byte
+	intermarkerData [][]byte
+	tailData        []byte
+}
+
+// jpegHuffEncTable 保存JPEG编码端按符号索引的哈夫曼码字、码长及有效标记
+type jpegHuffEncTable struct {
+	codes [256]uint16
+	lens  [256]uint8
+	valid bool
+}
+
+// jpegBitWriter 实现带0xFF字节填充转义与可选原始填充位回放的JPEG熵编码位写入器
+type jpegBitWriter struct {
+	out        *bytes.Buffer
+	buf        uint64
+	nbits      int
+	hasPadding bool
+	padBits    []bool
+	padPos     int
+}
+
+// jpegHuffDecTable 保存JPEG解码端按码长索引的规范哈夫曼最小码、最大码、偏移指针与符号表
+type jpegHuffDecTable struct {
+	maxCode [17]int32
+	valPtr  [17]int32
+	minCode [17]int32
+	values  []uint8
+	valid   bool
+}
+
+// jpegBitReader 实现支持0xFF00字节反转义与标记截断检测的JPEG熵编码位读取器
+type jpegBitReader struct {
+	data    []byte
+	pos     int
+	buf     uint64
+	nbits   int
+	hitMark uint8
+}
+
+// parsedJPEG 保存待无损转码的JPEG图像尺寸、量化表、DCT系数、元标记及ICC/Exif/XMP信息
+type parsedJPEG struct {
+	width, height int
+	isProgressive bool
+	jd            *jbrdData
+	hSamp, vSamp  []int
+	compBlocksW   []int
+	compBlocksH   []int
+	compCoeffs    [][][64]int32
+	quantVals     [4][64]int32
+	iccChunks     map[int][]byte
+	iccTotal      int
+	iccSeqOrder   []int
+	iccAppIdxs    []int
+	exifAppIdxs   []int
+	xmpAppIdxs    []int
+	exifs         [][]byte
+	xmls          [][]byte
+}
+
+// ReconstructJPEG 从包含jbrd盒的JXL容器比特级无损重建原始JPEG并写入w
+// 入参: ctx 控制取消的Context, w 输出目标写入器
+// 返回: error 重建、状态或写入错误
+func (d *Decoder) ReconstructJPEG(ctx context.Context, w io.Writer) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil {
+		return formatErr("jbrd", "nil writer")
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return ErrClosed
+	}
+	pc := d.container
+	hdr := d.header
+	start := d.framesStart
+	opts := d.opts
+	d.mu.Unlock()
+	jpg, err := reconstructJPEGBytes(ctx, pc, hdr, start, opts)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(jpg)
+	return err
+}
+
+// ReconstructJPEG 从JXL容器读取并比特级无损重建原始JPEG写入w
+// 入参: ctx 控制取消的Context, w 输出目标写入器, r JXL容器输入读取器, opts 可选解码选项
+// 返回: error 解码、重建或写入错误
+func ReconstructJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *DecodeOptions) error {
+	dec, err := NewDecoder(ctx, r, opts)
+	if err != nil {
+		return err
+	}
+	defer dec.Close()
+	return dec.ReconstructJPEG(ctx, w)
+}
+
+// TranscodeJPEG 将任意合规Baseline/Progressive JPEG比特级无损转码为带jbrd盒的JXL容器并写入w
+// 入参: ctx 控制取消的Context, w JXL容器输出写入器, r 原始JPEG输入读取器, opts 可选JPEG转码选项
+// 返回: error 读取、解析、编码或写入错误
+func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTranscodeOptions) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || r == nil {
+		return formatErr("jpeg", "nil writer or reader")
+	}
+	var o JPEGTranscodeOptions
+	if opts != nil {
+		o = *opts
+	}
+	raw, err := readAllWithLimit(r, o.Limits.MaxInputBytes)
+	if err != nil {
+		return err
+	}
+	pj, err := parseJPEGForTranscode(raw, o.Limits)
+	if err != nil {
+		return err
+	}
+	usedQT := make([]bool, len(pj.jd.quantTables))
+	for i, tq := range pj.jd.compQIdx {
+		foundIdx := -1
+		for qi, qt := range pj.jd.quantTables {
+			if qt.index == tq {
+				foundIdx = qi
+				break
+			}
+		}
+		if foundIdx < 0 {
+			return formatErrf("jpeg", "missing quantization table %d", tq)
+		}
+		pj.jd.compQIdx[i] = uint8(foundIdx)
+		usedQT[foundIdx] = true
+	}
+	for qi, qt := range pj.jd.quantTables {
+		if usedQT[qi] {
+			continue
+		}
+		if qi == 0 || pj.quantVals[qt.index] != pj.quantVals[pj.jd.quantTables[qi-1].index] {
+			return unsupportedErr("jpeg", "JPEG contains non-trivial unused quantization table")
+		}
+	}
+	isRGB := pj.jd.compType == 2
+	if !isRGB && pj.jd.numComp == 3 {
+		var hasR, hasG, hasB bool
+		for _, id := range pj.jd.compIDs {
+			switch id {
+			case 'R':
+				hasR = true
+			case 'G':
+				hasG = true
+			case 'B':
+				hasB = true
+			}
+		}
+		if hasR && hasG && hasB {
+			isRGB = true
+		}
+	}
+	doYCbCr := !isRGB
+	ce := defaultColorEncoding(pj.jd.isGrey)
+	var icc []byte
+	iccSequential := pj.iccTotal > 0 && len(pj.iccAppIdxs) == pj.iccTotal
+	if iccSequential {
+		var ib bytes.Buffer
+		for i := range pj.iccTotal {
+			if pj.iccSeqOrder[i] != i+1 {
+				iccSequential = false
+				break
+			}
+			ch, exists := pj.iccChunks[i+1]
+			if !exists {
+				iccSequential = false
+				break
+			}
+			ib.Write(ch)
+		}
+		if iccSequential && ib.Len() > 0 {
+			icc = ib.Bytes()
+			ce.WantICC = true
+			for _, appIdx := range pj.iccAppIdxs {
+				pj.jd.appMarkers[appIdx].typ = 1
+			}
+		} else {
+			iccSequential = false
+		}
+	}
+	if !iccSequential && pj.iccTotal > 0 {
+		var ib bytes.Buffer
+		ok := true
+		for i := 1; i <= pj.iccTotal; i++ {
+			ch, exists := pj.iccChunks[i]
+			if !exists {
+				ok = false
+				break
+			}
+			ib.Write(ch)
+		}
+		if ok && ib.Len() > 0 {
+			icc = ib.Bytes()
+			ce.WantICC = true
+		}
+	}
+	var outExifs [][]byte
+	if len(pj.exifAppIdxs) > 0 {
+		pj.jd.appMarkers[pj.exifAppIdxs[0]].typ = 2
+		outExifs = [][]byte{pj.exifs[0]}
+	}
+	var outXMLs [][]byte
+	if len(pj.xmpAppIdxs) > 0 {
+		pj.jd.appMarkers[pj.xmpAppIdxs[0]].typ = 3
+		outXMLs = [][]byte{pj.xmls[0]}
+	}
+	if iccSequential || len(outExifs) > 0 || len(outXMLs) > 0 {
+		filtered := make([][]byte, 0, len(pj.jd.appData))
+		for i, am := range pj.jd.appMarkers {
+			if am.typ == 0 {
+				filtered = append(filtered, pj.jd.appData[i])
+			}
+		}
+		pj.jd.appData = filtered
+	}
+	hdr := &codestreamHeader{
+		width:         uint32(pj.width),
+		height:        uint32(pj.height),
+		orientation:   OrientationIdentity,
+		bitDepth:      BitDepth{BitsPerSample: 8},
+		modular16Bit:  true,
+		xybEncoded:    false,
+		colorEncoding: ce,
+		toneMapping:   ToneMapping{IntensityTarget: 255.0},
+		opsinMatrix:   defaultOpsinInverseMatrix,
+		iccProfile:    icc,
+	}
+	var jup [3]uint8
+	if doYCbCr && pj.jd.numComp == 3 {
+		for c := range 3 {
+			jxlCh := jpegCompToJXLChan(c, 3, true, pj.jd.compIDs)
+			hs, vs := pj.hSamp[c], pj.vSamp[c]
+			switch {
+			case hs == 2 && vs == 2:
+				jup[jxlCh] = 1
+			case hs == 2 && vs == 1:
+				jup[jxlCh] = 2
+			case hs == 1 && vs == 2:
+				jup[jxlCh] = 3
+			default:
+				jup[jxlCh] = 0
+			}
+		}
+	}
+	rf := defaultRestorationFilter()
+	rf.Gaborish = false
+	rf.EPFIters = 0
+	fh := &frameHeader{
+		frameType:      FrameRegular,
+		encoding:       EncodingVarDCT,
+		flags:          FlagSkipAdaptiveLFSmoothing,
+		doYCbCr:        doYCbCr,
+		jpegUpsampling: jup,
+		upsampling:     1,
+		groupSizeShift: 1,
+		xQMScale:       2,
+		bQMScale:       2,
+		passes:         PassesInfo{NumPasses: 1},
+		width:          uint32(pj.width),
+		height:         uint32(pj.height),
+		blendingInfo:   BlendingInfo{Mode: BlendReplace},
+		isLast:         true,
+		restoration:    rf,
+	}
+	raw8 := &rawDequant8x8{denom: f16ToF32(0x1004)}
+	for c := range 3 {
+		for i := range 64 {
+			raw8.mats[c][i] = 1
+		}
+	}
+	var lfDequant [3]float32
+	for c := range 3 {
+		lfDequant[c] = 1.0 / (255.0 * 8.0)
+	}
+	const globalScale = uint32(65536)
+	const quantLF = uint32(1)
+	for c := range pj.jd.numComp {
+		jxlCh := jpegCompToJXLChan(c, pj.jd.numComp, doYCbCr, pj.jd.compIDs)
+		qTbl := pj.quantVals[pj.jd.quantTables[pj.jd.compQIdx[c]].index]
+		raw8.mats[jxlCh] = qTbl
+		lfDequant[jxlCh] = float32(qTbl[0]) / (255.0 * 8.0)
+	}
+	q := vardctQuantizer{globalScale: globalScale, quantLF: quantLF}
+	bctx := blockCtxMap{ctxMap: defaultBlockCtxMapValues, numBlockCtx: 15}
+	corr := lfChannelCorr{colourFactor: 84, baseCorrX: 0, baseCorrB: 0, xFactorLF: 128, bFactorLF: 128}
+	vd := initVarDCTFrameData(fh, lfDequant, q, bctx, corr, true)
+	for i := range vd.blockMeta {
+		vd.blockMeta[i] = vardctBlockMeta{dctType: dct8x8, hfMul: 1, isStart: true}
+	}
+	for c := range pj.jd.numComp {
+		jxlCh := jpegCompToJXLChan(c, pj.jd.numComp, doYCbCr, pj.jd.compIDs)
+		dcQF := raw8.mats[jxlCh][0]
+		var dcOffset int32
+		if !doYCbCr && dcQF > 0 {
+			dcOffset = 1024 / dcQF
+		}
+		bw := vd.lfBlocksW[jxlCh]
+		bh := vd.lfBlocksH[jxlCh]
+		sbw := pj.compBlocksW[c]
+		sbh := pj.compBlocksH[c]
+		for by := range bh {
+			sy := min(by, sbh-1)
+			for bx := range bw {
+				sx := min(bx, sbw-1)
+				src := &pj.compCoeffs[c][sy*sbw+sx]
+				bi := by*bw + bx
+				vd.lfQuant[jxlCh][bi] = src[0] + dcOffset
+				var ac [64]int32
+				anyAC := false
+				for y := range 8 {
+					for x := range 8 {
+						if x == 0 && y == 0 {
+							continue
+						}
+						v := src[y*8+x]
+						if v != 0 {
+							ac[x*8+y] = v
+							anyAC = true
+						}
+					}
+				}
+				if anyAC {
+					arr := make([]int32, 64)
+					copy(arr, ac[:])
+					vd.blockCoeffs[jxlCh][bi] = arr
+				}
+			}
+		}
+	}
+	sections, err := encodeVarDCTCore(ctx, fh, hdr, vd, false, false, raw8, nil, nil, nil, o.Workers)
+	if err != nil {
+		return err
+	}
+	csBW := newBitWriter(len(raw))
+	if err := writeCodestreamHeader(csBW, hdr); err != nil {
+		return err
+	}
+	csBW.zeroPadToByte()
+	headerLen := len(csBW.bytes())
+	if err := writeFrameHeader(csBW, fh, hdr); err != nil {
+		return err
+	}
+	sizes := make([]uint32, len(sections))
+	for i, s := range sections {
+		sizes[i] = uint32(len(s))
+	}
+	if err := writeFrameTOC(csBW, sizes); err != nil {
+		return err
+	}
+	for _, s := range sections {
+		csBW.writeBytesAligned(s)
+	}
+	jbrdBytes, err := serializeJBRD(pj.jd)
+	if err != nil {
+		return err
+	}
+	container, err := buildContainer(csBW.bytes(), 5, nil, 0, outExifs, outXMLs, nil, nil, nil, jbrdBytes, o.ExtraBoxes, o.CompressMeta, o.PartialCodestreamSize, headerLen)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(container)
+	return err
+}
+
+// parseJBRD 解析jbrd盒原始字节流并解压其携带的JPEG元数据载荷
+// 入参: raw jbrd盒原始字节数据, limits 资源与内存上限配置
+// 返回: *jbrdData 解析后的JPEG重建数据结构, error 解析、限额或解压错误
+func parseJBRD(raw []byte, limits Limits) (*jbrdData, error) {
+	br := newBitReader(raw)
+	jd := &jbrdData{}
+	var err error
+	jd.isGrey, err = br.readBool()
+	if err != nil {
+		return nil, err
+	}
+	var numApp, numCom, numScans, numInter int
+	for {
+		v, err := br.readBits(6)
+		if err != nil {
+			return nil, err
+		}
+		m := uint8(0xC0 + v)
+		jd.markers = append(jd.markers, m)
+		switch {
+		case m >= 0xE0 && m <= 0xEF:
+			numApp++
+		case m == 0xFE:
+			numCom++
+		case m == 0xDA:
+			numScans++
+		case m == 0xFF:
+			numInter++
+		case m == 0xDD:
+			jd.hasDRI = true
+		}
+		if m == 0xD9 {
+			break
+		}
+		if len(jd.markers) > 1<<20 {
+			return nil, formatErr("jbrd", "too many markers")
+		}
+	}
+	jd.appMarkers = make([]jbrdAppMarker, numApp)
+	for i := range numApp {
+		t, err := br.readU32(0, 0, 1, 0, 2, 1, 4, 2)
+		if err != nil {
+			return nil, err
+		}
+		l, err := br.readBits(16)
+		if err != nil {
+			return nil, err
+		}
+		jd.appMarkers[i] = jbrdAppMarker{typ: t, length: uint32(l) + 1}
+	}
+	jd.comLengths = make([]uint32, numCom)
+	for i := range numCom {
+		l, err := br.readBits(16)
+		if err != nil {
+			return nil, err
+		}
+		jd.comLengths[i] = uint32(l) + 1
+	}
+	nqtVal, err := br.readBits(2)
+	if err != nil {
+		return nil, err
+	}
+	numQT := int(nqtVal) + 1
+	jd.quantTables = make([]jbrdQuantTable, numQT)
+	for i := range numQT {
+		prec, err := br.readBits(1)
+		if err != nil {
+			return nil, err
+		}
+		idx, err := br.readBits(2)
+		if err != nil {
+			return nil, err
+		}
+		last, err := br.readBool()
+		if err != nil {
+			return nil, err
+		}
+		jd.quantTables[i] = jbrdQuantTable{precision: uint8(prec), index: uint8(idx), isLast: last}
+	}
+	ctVal, err := br.readBits(2)
+	if err != nil {
+		return nil, err
+	}
+	jd.compType = uint8(ctVal)
+	switch jd.compType {
+	case 0:
+		jd.numComp = 1
+		jd.compIDs = []uint8{1}
+	case 1:
+		jd.numComp = 3
+		jd.compIDs = []uint8{1, 2, 3}
+	case 2:
+		jd.numComp = 3
+		jd.compIDs = []uint8{'R', 'G', 'B'}
+	case 3:
+		ncVal, err := br.readBits(2)
+		if err != nil {
+			return nil, err
+		}
+		jd.numComp = int(ncVal) + 1
+		jd.compIDs = make([]uint8, jd.numComp)
+		for i := range jd.numComp {
+			cid, err := br.readBits(8)
+			if err != nil {
+				return nil, err
+			}
+			jd.compIDs[i] = uint8(cid)
+		}
+	}
+	jd.compQIdx = make([]uint8, jd.numComp)
+	for i := range jd.numComp {
+		qi, err := br.readBits(2)
+		if err != nil {
+			return nil, err
+		}
+		jd.compQIdx[i] = uint8(qi)
+	}
+	numHuff, err := br.readU32(4, 0, 2, 3, 10, 4, 26, 6)
+	if err != nil {
+		return nil, err
+	}
+	jd.huffCodes = make([]jbrdHuffmanCode, numHuff)
+	for i := range numHuff {
+		isAC, err := br.readBool()
+		if err != nil {
+			return nil, err
+		}
+		id, err := br.readBits(2)
+		if err != nil {
+			return nil, err
+		}
+		isLast, err := br.readBool()
+		if err != nil {
+			return nil, err
+		}
+		var hc jbrdHuffmanCode
+		hc.isAC = isAC
+		hc.id = uint8(id)
+		hc.isLast = isLast
+		var sum uint32
+		for j := range 17 {
+			c, err := br.readU32(0, 0, 1, 0, 2, 3, 0, 8)
+			if err != nil {
+				return nil, err
+			}
+			hc.counts[j] = c
+			sum += c
+		}
+		if sum > 257 {
+			return nil, formatErr("jbrd", "huffman symbol count exceeds 257")
+		}
+		hc.values = make([]uint32, sum)
+		for j := range sum {
+			v, err := br.readU32(0, 2, 4, 2, 8, 4, 1, 8)
+			if err != nil {
+				return nil, err
+			}
+			hc.values[j] = v
+		}
+		jd.huffCodes[i] = hc
+	}
+	jd.scans = make([]jbrdScanInfo, numScans)
+	for i := range numScans {
+		nc, err := br.readBits(2)
+		if err != nil {
+			return nil, err
+		}
+		ss, err := br.readBits(6)
+		if err != nil {
+			return nil, err
+		}
+		se, err := br.readBits(6)
+		if err != nil {
+			return nil, err
+		}
+		al, err := br.readBits(4)
+		if err != nil {
+			return nil, err
+		}
+		ah, err := br.readBits(4)
+		if err != nil {
+			return nil, err
+		}
+		if ss > se || se >= 64 {
+			return nil, formatErr("jbrd", "invalid scan spectral selection")
+		}
+		si := jbrdScanInfo{
+			numComps:   uint8(nc) + 1,
+			ss:         uint8(ss),
+			se:         uint8(se),
+			al:         uint8(al),
+			ah:         uint8(ah),
+			components: make([]jbrdScanComp, int(nc)+1),
+		}
+		for j := range int(si.numComps) {
+			ci, err := br.readBits(2)
+			if err != nil {
+				return nil, err
+			}
+			if int(ci) >= jd.numComp {
+				return nil, formatErr("jbrd", "scan component index out of range")
+			}
+			ai, err := br.readBits(2)
+			if err != nil {
+				return nil, err
+			}
+			di, err := br.readBits(2)
+			if err != nil {
+				return nil, err
+			}
+			si.components[j] = jbrdScanComp{
+				compIdx:  uint8(ci),
+				acTblIdx: uint8(ai),
+				dcTblIdx: uint8(di),
+			}
+		}
+		si.lastNeededPass, err = br.readU32(0, 0, 1, 0, 2, 0, 3, 3)
+		if err != nil {
+			return nil, err
+		}
+		jd.scans[i] = si
+	}
+	if jd.hasDRI {
+		ri, err := br.readBits(16)
+		if err != nil {
+			return nil, err
+		}
+		jd.restartInterval = uint16(ri)
+	}
+	jd.scanMore = make([]jbrdScanMoreInfo, numScans)
+	for i := range numScans {
+		nrp, err := br.readU32(0, 0, 1, 2, 4, 4, 20, 16)
+		if err != nil {
+			return nil, err
+		}
+		rp := make([]uint32, 0, min(nrp, 1024))
+		var acc uint32
+		for range nrp {
+			d, err := br.readU32(0, 0, 1, 3, 9, 5, 41, 28)
+			if err != nil {
+				return nil, err
+			}
+			acc += d
+			rp = append(rp, acc)
+		}
+		nez, err := br.readU32(0, 0, 1, 2, 4, 4, 20, 16)
+		if err != nil {
+			return nil, err
+		}
+		ezr := make([]jbrdExtraZeroRun, 0, min(nez, 1024))
+		acc = 0
+		for range nez {
+			nr, err := br.readU32(1, 0, 2, 2, 5, 4, 20, 8)
+			if err != nil {
+				return nil, err
+			}
+			d, err := br.readU32(0, 0, 1, 3, 9, 5, 41, 28)
+			if err != nil {
+				return nil, err
+			}
+			acc += d
+			ezr = append(ezr, jbrdExtraZeroRun{numRuns: nr, blockIdx: acc})
+		}
+		jd.scanMore[i] = jbrdScanMoreInfo{resetPoints: rp, extraZeroRuns: ezr}
+	}
+	jd.intermarkerLens = make([]uint32, numInter)
+	for i := range numInter {
+		l, err := br.readBits(16)
+		if err != nil {
+			return nil, err
+		}
+		jd.intermarkerLens[i] = uint32(l)
+	}
+	jd.tailDataLen, err = br.readU32(0, 0, 1, 8, 257, 16, 65793, 22)
+	if err != nil {
+		return nil, err
+	}
+	jd.hasPadding, err = br.readBool()
+	if err != nil {
+		return nil, err
+	}
+	if jd.hasPadding {
+		nbitVal, err := br.readBits(24)
+		if err != nil {
+			return nil, err
+		}
+		remBits := uint64(len(raw))*8 - uint64(br.bitPos())
+		if nbitVal > remBits {
+			return nil, formatErr("jbrd", "padding bits exceed jbrd length")
+		}
+		nbit := int(nbitVal)
+		jd.paddingBits = make([]bool, nbit)
+		for i := range nbit {
+			b, err := br.readBool()
+			if err != nil {
+				return nil, err
+			}
+			jd.paddingBits[i] = b
+		}
+	}
+	if err := br.zeroPadToByte(); err != nil {
+		return nil, err
+	}
+	rem := raw[br.byteOffset():]
+	var totalNeed uint64
+	for _, am := range jd.appMarkers {
+		if am.typ == 0 {
+			totalNeed += uint64(am.length)
+		}
+	}
+	for _, cl := range jd.comLengths {
+		totalNeed += uint64(cl)
+	}
+	for _, il := range jd.intermarkerLens {
+		totalNeed += uint64(il)
+	}
+	totalNeed += uint64(jd.tailDataLen)
+	if err := checkLimitsMemory(limits, totalNeed, "jbrd metadata"); err != nil {
+		return nil, err
+	}
+	var blob []byte
+	if totalNeed > 0 || len(rem) > 0 {
+		blob, err = brotliDecompress(rem, limits)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if uint64(len(blob)) < totalNeed {
+		return nil, formatErr("jbrd", "decompressed data shorter than expected")
+	}
+	off := 0
+	for _, am := range jd.appMarkers {
+		if am.typ == 0 {
+			l := int(am.length)
+			jd.appData = append(jd.appData, blob[off:off+l])
+			off += l
+		}
+	}
+	for _, cl := range jd.comLengths {
+		l := int(cl)
+		jd.comData = append(jd.comData, blob[off:off+l])
+		off += l
+	}
+	for _, il := range jd.intermarkerLens {
+		l := int(il)
+		jd.intermarkerData = append(jd.intermarkerData, blob[off:off+l])
+		off += l
+	}
+	if jd.tailDataLen > 0 {
+		l := int(jd.tailDataLen)
+		jd.tailData = blob[off : off+l]
+	}
+	return jd, nil
+}
+
+// serializeJBRD 将JPEG重建元数据编码并Brotli压缩载荷序列化为jbrd盒字节流
+// 入参: jd 待序列化的JPEG重建数据结构
+// 返回: []byte 序列化后的jbrd盒字节切片, error 编码或压缩错误
+func serializeJBRD(jd *jbrdData) ([]byte, error) {
+	bw := newBitWriter(512)
+	bw.writeBool(jd.isGrey)
+	for _, m := range jd.markers {
+		if m < 0xC0 {
+			return nil, formatErrf("jbrd", "invalid marker 0x%02x", m)
+		}
+		bw.writeBits(uint64(m-0xC0), 6)
+	}
+	for _, am := range jd.appMarkers {
+		if err := bw.writeU32(am.typ, 0, 0, 1, 0, 2, 1, 4, 2); err != nil {
+			return nil, err
+		}
+		bw.writeBits(uint64(am.length-1), 16)
+	}
+	for _, cl := range jd.comLengths {
+		bw.writeBits(uint64(cl-1), 16)
+	}
+	bw.writeBits(uint64(len(jd.quantTables)-1), 2)
+	for _, qt := range jd.quantTables {
+		bw.writeBits(uint64(qt.precision), 1)
+		bw.writeBits(uint64(qt.index), 2)
+		bw.writeBool(qt.isLast)
+	}
+	bw.writeBits(uint64(jd.compType), 2)
+	if jd.compType == 3 {
+		bw.writeBits(uint64(jd.numComp-1), 2)
+		for _, cid := range jd.compIDs {
+			bw.writeBits(uint64(cid), 8)
+		}
+	}
+	for _, qi := range jd.compQIdx {
+		bw.writeBits(uint64(qi), 2)
+	}
+	if err := bw.writeU32(uint32(len(jd.huffCodes)), 4, 0, 2, 3, 10, 4, 26, 6); err != nil {
+		return nil, err
+	}
+	for _, hc := range jd.huffCodes {
+		bw.writeBool(hc.isAC)
+		bw.writeBits(uint64(hc.id), 2)
+		bw.writeBool(hc.isLast)
+		for j := range 17 {
+			if err := bw.writeU32(hc.counts[j], 0, 0, 1, 0, 2, 3, 0, 8); err != nil {
+				return nil, err
+			}
+		}
+		for _, v := range hc.values {
+			if err := bw.writeU32(v, 0, 2, 4, 2, 8, 4, 1, 8); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, si := range jd.scans {
+		bw.writeBits(uint64(si.numComps-1), 2)
+		bw.writeBits(uint64(si.ss), 6)
+		bw.writeBits(uint64(si.se), 6)
+		bw.writeBits(uint64(si.al), 4)
+		bw.writeBits(uint64(si.ah), 4)
+		for _, c := range si.components {
+			bw.writeBits(uint64(c.compIdx), 2)
+			bw.writeBits(uint64(c.acTblIdx), 2)
+			bw.writeBits(uint64(c.dcTblIdx), 2)
+		}
+		if err := bw.writeU32(si.lastNeededPass, 0, 0, 1, 0, 2, 0, 3, 3); err != nil {
+			return nil, err
+		}
+	}
+	if jd.hasDRI {
+		bw.writeBits(uint64(jd.restartInterval), 16)
+	}
+	for _, sm := range jd.scanMore {
+		if err := bw.writeU32(uint32(len(sm.resetPoints)), 0, 0, 1, 2, 4, 4, 20, 16); err != nil {
+			return nil, err
+		}
+		var prev uint32
+		for _, rp := range sm.resetPoints {
+			if err := bw.writeU32(rp-prev, 0, 0, 1, 3, 9, 5, 41, 28); err != nil {
+				return nil, err
+			}
+			prev = rp
+		}
+		if err := bw.writeU32(uint32(len(sm.extraZeroRuns)), 0, 0, 1, 2, 4, 4, 20, 16); err != nil {
+			return nil, err
+		}
+		prev = 0
+		for _, ezr := range sm.extraZeroRuns {
+			if err := bw.writeU32(ezr.numRuns, 1, 0, 2, 2, 5, 4, 20, 8); err != nil {
+				return nil, err
+			}
+			if err := bw.writeU32(ezr.blockIdx-prev, 0, 0, 1, 3, 9, 5, 41, 28); err != nil {
+				return nil, err
+			}
+			prev = ezr.blockIdx
+		}
+	}
+	for _, il := range jd.intermarkerLens {
+		bw.writeBits(uint64(il), 16)
+	}
+	if err := bw.writeU32(jd.tailDataLen, 0, 0, 1, 8, 257, 16, 65793, 22); err != nil {
+		return nil, err
+	}
+	bw.writeBool(jd.hasPadding)
+	if jd.hasPadding {
+		bw.writeBits(uint64(len(jd.paddingBits)), 24)
+		for _, b := range jd.paddingBits {
+			bw.writeBool(b)
+		}
+	}
+	bw.zeroPadToByte()
+	var rawBlob bytes.Buffer
+	for _, d := range jd.appData {
+		rawBlob.Write(d)
+	}
+	for _, d := range jd.comData {
+		rawBlob.Write(d)
+	}
+	for _, d := range jd.intermarkerData {
+		rawBlob.Write(d)
+	}
+	rawBlob.Write(jd.tailData)
+	var comp bytes.Buffer
+	zw := brotli.NewWriterLevel(&comp, brotli.DefaultCompression)
+	if _, err := zw.Write(rawBlob.Bytes()); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	out := bw.bytes()
+	out = append(out, comp.Bytes()...)
+	return out, nil
+}
+
+// buildJPEGHuffEnc 根据jbrd哈夫曼表定义构建JPEG规范哈夫曼编码查找表
+// 入参: hc jbrd盒中的哈夫曼表定义
+// 返回: jpegHuffEncTable 构建完成的哈夫曼编码表
+func buildJPEGHuffEnc(hc jbrdHuffmanCode) jpegHuffEncTable {
+	var t jpegHuffEncTable
+	t.valid = true
+	var counts [17]uint32
+	copy(counts[:], hc.counts[:])
+	lastNZ := -1
+	for i := 1; i <= 16; i++ {
+		if counts[i] > 0 {
+			lastNZ = i
+		}
+	}
+	if lastNZ > 0 {
+		counts[lastNZ]--
+	}
+	var code uint32
+	vIdx := 0
+	for l := 1; l <= 16; l++ {
+		for range counts[l] {
+			if vIdx < len(hc.values) {
+				sym := hc.values[vIdx]
+				if sym < 256 {
+					t.codes[sym] = uint16(code)
+					t.lens[sym] = uint8(l)
+				}
+			}
+			vIdx++
+			code++
+		}
+		code <<= 1
+	}
+	return t
+}
+
+// writeBits 按高位优先向JPEG熵编码流写入指定位宽的比特并执行0xFF00字节填充
+// 入参: val 待写入的无符号整数值, n 写入比特位数
+func (w *jpegBitWriter) writeBits(val uint32, n int) {
+	if n == 0 {
+		return
+	}
+	w.buf = (w.buf << n) | uint64(val&((uint32(1)<<n)-1))
+	w.nbits += n
+	for w.nbits >= 8 {
+		w.nbits -= 8
+		b := byte(w.buf >> w.nbits)
+		w.out.WriteByte(b)
+		if b == 0xFF {
+			w.out.WriteByte(0x00)
+		}
+	}
+}
+
+// flushByte 使用预设填充位或1比特补齐当前未满字节并刷新输出到JPEG熵编码流
+// 返回: error 预设填充位不足时返回的格式错误
+func (w *jpegBitWriter) flushByte() error {
+	if w.nbits == 0 {
+		return nil
+	}
+	need := 8 - w.nbits
+	for range need {
+		var bit uint32 = 1
+		if w.hasPadding {
+			if w.padPos >= len(w.padBits) {
+				return formatErr("jbrd", "padding bits exhausted")
+			}
+			if w.padBits[w.padPos] {
+				bit = 1
+			} else {
+				bit = 0
+			}
+			w.padPos++
+		}
+		w.writeBits(bit, 1)
+	}
+	return nil
+}
+
+// jpegCategory 计算JPEG系数绝对值对应的幅值类别位宽
+// 入参: v 有符号系数差值或交流系数值
+// 返回: int 对应的JPEG幅值类别（0表示零值）
+func jpegCategory(v int32) int {
+	if v == 0 {
+		return 0
+	}
+	if v < 0 {
+		v = -v
+	}
+	return bits.Len32(uint32(v))
+}
+
+// jpegEncodeAmp 将JPEG有符号系数按指定幅值类别编码为无符号附加比特
+// 入参: v 有符号系数值, cat 对应的幅值类别位宽
+// 返回: uint32 编码后的无符号附加比特值
+func jpegEncodeAmp(v int32, cat int) uint32 {
+	if v >= 0 {
+		return uint32(v)
+	}
+	return uint32(v + (1 << cat) - 1)
+}
+
+// decodeCodestreamForJPEG 解码JXL码流中的VarDCT帧量化系数以供JPEG无损重建
+// 入参: ctx 控制取消的Context, data 帧起始处起的码流字节, hdr 已解析的码流头, opts 解码选项
+// 返回: *frameHeader 解析出的主帧头, *vardctFrameData 保留量化系数的VarDCT帧数据, error 解码错误
+func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHeader, opts DecodeOptions) (*frameHeader, *vardctFrameData, error) {
+	br := newBitReader(data)
+	if hdr.havePreview {
+		pfh, err := readFrameHeader(br, hdr, true)
+		if err != nil {
+			return nil, nil, err
+		}
+		_, _, nSec, err := checkFrameLimits(opts.Limits, hdr, pfh)
+		if err != nil {
+			return nil, nil, err
+		}
+		ptoc, err := readFrameTOC(br, nSec)
+		if err != nil {
+			return nil, nil, err
+		}
+		if _, err := br.readBytesAligned(int(ptoc.totalLen)); err != nil {
+			return nil, nil, err
+		}
+	}
+	fh, err := readFrameHeader(br, hdr, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	if fh.encoding != EncodingVarDCT {
+		return nil, nil, formatErr("jbrd", "JPEG reconstruction requires VarDCT frame")
+	}
+	numGroups, numLFGroups, numSections, err := checkFrameLimits(opts.Limits, hdr, fh)
+	if err != nil {
+		return nil, nil, err
+	}
+	toc, err := readFrameTOC(br, numSections)
+	if err != nil {
+		return nil, nil, err
+	}
+	payload, err := br.readBytesAligned(int(toc.totalLen))
+	if err != nil {
+		return nil, nil, err
+	}
+	sectionReader := func(secIdx int) *bitReader {
+		off := toc.offsets[secIdx]
+		sz := uint64(toc.sizes[secIdx])
+		return newBitReader(payload[off : off+sz])
+	}
+	singleSection := numSections == 1
+	var sharedBR *bitReader
+	if singleSection {
+		sharedBR = sectionReader(0)
+	}
+	getBR := func(secIdx int) *bitReader {
+		if singleSection {
+			return sharedBR
+		}
+		return sectionReader(secIdx)
+	}
+	lfGlobalBR := getBR(0)
+	lfDequant, err := readLFChannelDequant(lfGlobalBR)
+	if err != nil {
+		return nil, nil, err
+	}
+	q, err := readQuantizer(lfGlobalBR)
+	if err != nil {
+		return nil, nil, err
+	}
+	bctx, err := readBlockCtxMap(lfGlobalBR)
+	if err != nil {
+		return nil, nil, err
+	}
+	corr, err := readLFChannelCorr(lfGlobalBR)
+	if err != nil {
+		return nil, nil, err
+	}
+	hasGlobalTree, err := lfGlobalBR.readBool()
+	if err != nil {
+		return nil, nil, err
+	}
+	var globalTree *maTree
+	if hasGlobalTree {
+		globalTree, err = decodeMATree(lfGlobalBR)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	gmod := initGlobalModularImage(hdr, fh)
+	if err := decodeModularSubstream(lfGlobalBR, gmod, globalTree, 0, fh.groupDim(), false); err != nil {
+		return nil, nil, err
+	}
+	vd := initVarDCTFrameData(fh, lfDequant, q, bctx, corr, true)
+	if singleSection {
+		if err := decodeVarDCTLFGroup(sharedBR, vd, gmod, globalTree, fh, hdr, 0, numLFGroups); err != nil {
+			return nil, nil, err
+		}
+		dm, err := readDequantMatrices(sharedBR, globalTree, numLFGroups, int(hdr.bitDepth.BitsPerSample))
+		if err != nil {
+			return nil, nil, err
+		}
+		vd.dequant = dm
+		npBits := int(ceilLog2(uint32(numGroups)))
+		npVal, err := sharedBR.readBits(npBits)
+		if err != nil {
+			return nil, nil, err
+		}
+		vd.numPresets = int(npVal) + 1
+		vd.hfPasses = make([]hfPassData, fh.passes.NumPasses)
+		for p := range int(fh.passes.NumPasses) {
+			vd.hfPasses[p], err = readHFPass(sharedBR, vd.numPresets, vd.bctx.numBlockCtx)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := decodeVarDCTPassGroup(sharedBR, vd, fh, 0, 0); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		for lfg := range numLFGroups {
+			lbr := getBR(1 + lfg)
+			if err := decodeVarDCTLFGroup(lbr, vd, gmod, globalTree, fh, hdr, lfg, numLFGroups); err != nil {
+				return nil, nil, err
+			}
+		}
+		hfGlobalBR := getBR(1 + numLFGroups)
+		dm, err := readDequantMatrices(hfGlobalBR, globalTree, numLFGroups, int(hdr.bitDepth.BitsPerSample))
+		if err != nil {
+			return nil, nil, err
+		}
+		vd.dequant = dm
+		npBits := int(ceilLog2(uint32(numGroups)))
+		npVal, err := hfGlobalBR.readBits(npBits)
+		if err != nil {
+			return nil, nil, err
+		}
+		vd.numPresets = int(npVal) + 1
+		vd.hfPasses = make([]hfPassData, fh.passes.NumPasses)
+		for p := range int(fh.passes.NumPasses) {
+			vd.hfPasses[p], err = readHFPass(hfGlobalBR, vd.numPresets, vd.bctx.numBlockCtx)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		for p := range int(fh.passes.NumPasses) {
+			passBase := 2 + numLFGroups + p*numGroups
+			if err := runWorkers(ctx, opts.Workers, numGroups, func(_ context.Context, g int) error {
+				pbr := getBR(passBase + g)
+				return decodeVarDCTPassGroup(pbr, vd, fh, p, g)
+			}); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	return fh, vd, nil
+}
+
+// jpegCompToJXLChan 将JPEG分量索引映射为对应的JXL内部通道索引
+// 入参: compIdx JPEG分量索引, numComp JPEG总分量数, doYCbCr 是否采用YCbCr编码, compIDs 各分量标识符列表
+// 返回: int 对应的JXL内部通道索引
+func jpegCompToJXLChan(compIdx int, numComp int, doYCbCr bool, compIDs []uint8) int {
+	if numComp == 1 {
+		return 1
+	}
+	if doYCbCr {
+		switch compIdx {
+		case 0:
+			return 1
+		case 1:
+			return 0
+		default:
+			return 2
+		}
+	}
+	if compIdx < len(compIDs) {
+		switch compIDs[compIdx] {
+		case 'R':
+			return 0
+		case 'G':
+			return 1
+		case 'B':
+			return 2
+		}
+	}
+	return compIdx
+}
+
+// jpegSamplingFactors 根据JXL帧头的JPEG上采样配置推算指定JPEG分量的水平与垂直采样因子
+// 入参: fh JXL帧头, compIdx JPEG分量索引, numComp JPEG总分量数, compIDs 各分量标识符列表
+// 返回: int 水平采样因子, int 垂直采样因子
+func jpegSamplingFactors(fh *frameHeader, compIdx int, numComp int, compIDs []uint8) (int, int) {
+	if !fh.doYCbCr || numComp == 1 {
+		return 1, 1
+	}
+	jxlCh := jpegCompToJXLChan(compIdx, numComp, fh.doYCbCr, compIDs)
+	switch fh.jpegUpsampling[jxlCh] {
+	case 1:
+		return 2, 2
+	case 2:
+		return 2, 1
+	case 3:
+		return 1, 2
+	default:
+		return 1, 1
+	}
+}
+
+// reconstructJPEGBytes 结合jbrd盒与JXL码流量化系数比特级无损重建原始JPEG字节流
+// 入参: ctx 控制取消的Context, pc 已解析的JXL容器, hdr 已解析的码流头, framesStart 帧数据在码流中的起始偏移, opts 解码选项
+// 返回: []byte 重建得到的原始JPEG字节流, error 重建或解码错误
+func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestreamHeader, framesStart int, opts DecodeOptions) ([]byte, error) {
+	if len(pc.jbrd) == 0 {
+		return nil, formatErr("jbrd", "container does not contain jbrd box")
+	}
+	jd, err := parseJBRD(pc.jbrd, opts.Limits)
+	if err != nil {
+		return nil, err
+	}
+	fh, vd, err := decodeCodestreamForJPEG(ctx, pc.codestream[framesStart:], hdr, opts)
+	if err != nil {
+		return nil, err
+	}
+	if !vd.dequant.hasRaw {
+		return nil, formatErr("jbrd", "missing RAW dequantization matrices")
+	}
+	numComp := jd.numComp
+	hSamp := make([]int, numComp)
+	vSamp := make([]int, numComp)
+	maxHS, maxVS := 1, 1
+	for c := range numComp {
+		hSamp[c], vSamp[c] = jpegSamplingFactors(fh, c, numComp, jd.compIDs)
+		if hSamp[c] > maxHS {
+			maxHS = hSamp[c]
+		}
+		if vSamp[c] > maxVS {
+			maxVS = vSamp[c]
+		}
+	}
+	mcuCols := (int(hdr.width) + 8*maxHS - 1) / (8 * maxHS)
+	mcuRows := (int(hdr.height) + 8*maxVS - 1) / (8 * maxVS)
+	compBlocksW := make([]int, numComp)
+	compBlocksH := make([]int, numComp)
+	compCoeffs := make([][][64]int32, numComp)
+	compQRaw := make([][64]int32, numComp)
+	for c := range numComp {
+		jxlCh := jpegCompToJXLChan(c, numComp, fh.doYCbCr, jd.compIDs)
+		if numComp == 1 && !fh.doYCbCr {
+			if vd.dequant.rawMats[1][0] != 0 {
+				jxlCh = 1
+			} else {
+				jxlCh = 0
+			}
+		}
+		compQRaw[c] = vd.dequant.rawMats[jxlCh]
+		dcQF := compQRaw[c][0]
+		var dcOffset int32
+		if !fh.doYCbCr && dcQF > 0 {
+			dcOffset = 1024 / dcQF
+		}
+		bw := vd.lfBlocksW[jxlCh]
+		bh := vd.lfBlocksH[jxlCh]
+		compBlocksW[c] = bw
+		compBlocksH[c] = bh
+		blks := make([][64]int32, bw*bh)
+		useCfL := numComp == 3 && !vd.anySub && (jxlCh == 0 || jxlCh == 2)
+		const cflFP = 11
+		const cflRound = int32(1 << (cflFP - 1))
+		qRawY := vd.dequant.rawMats[1]
+		var scaledQT [64]int32
+		if useCfL {
+			for i := range 64 {
+				if compQRaw[c][i] > 0 {
+					scaledQT[i] = (int32(1) << cflFP) * qRawY[i] / compQRaw[c][i]
+				}
+			}
+		}
+		for by := range bh {
+			for bx := range bw {
+				bi := by*bw + bx
+				blks[bi][0] = vd.lfQuant[jxlCh][bi] - dcOffset
+				ac := vd.blockCoeffs[jxlCh][bi]
+				var acY []int32
+				var cflFactorVal int32
+				if useCfL {
+					cIdx := (by/8)*vd.corrW + (bx / 8)
+					if jxlCh == 0 {
+						cflFactorVal = vd.xFromY[cIdx]
+					} else {
+						cflFactorVal = vd.bFromY[cIdx]
+					}
+					if cflFactorVal != 0 {
+						acY = vd.blockCoeffs[1][bi]
+					}
+				}
+				if ac != nil || acY != nil {
+					scale := cflFactorVal * (int32(1) << cflFP) / 84
+					for y := range 8 {
+						for x := range 8 {
+							if x == 0 && y == 0 {
+								continue
+							}
+							tPos := x*8 + y
+							var v int32
+							if ac != nil {
+								v = ac[tPos]
+							}
+							if acY != nil && acY[tPos] != 0 {
+								coeffScale := (scaledQT[tPos]*scale + cflRound) >> cflFP
+								v += (acY[tPos]*coeffScale + cflRound) >> cflFP
+							}
+							blks[bi][y*8+x] = v
+						}
+					}
+				}
+			}
+		}
+		compCoeffs[c] = blks
+	}
+	var out bytes.Buffer
+	out.Write([]byte{0xFF, 0xD8})
+	totalICC := 0
+	for _, am := range jd.appMarkers {
+		if am.typ == 1 {
+			totalICC++
+		}
+	}
+	appIdx, appDataIdx, comIdx, interIdx := 0, 0, 0, 0
+	iccIdx, iccOff := 0, 0
+	exifIdx, xmlIdx := 0, 0
+	qtIdx, huffIdx, scanIdx := 0, 0, 0
+	var lastQT [64]int32
+	var dcHuff [4]jpegHuffEncTable
+	var acHuff [4]jpegHuffEncTable
+	isProgressive := false
+	seenDRI := false
+	bw := jpegBitWriter{
+		out:        &out,
+		hasPadding: jd.hasPadding,
+		padBits:    jd.paddingBits,
+	}
+	for _, m := range jd.markers {
+		switch {
+		case m == 0xC0 || m == 0xC1 || m == 0xC2 || m == 0xC9 || m == 0xCA:
+			isProgressive = m == 0xC2 || m == 0xCA
+			segLen := uint16(8 + 3*numComp)
+			out.Write([]byte{0xFF, m, byte(segLen >> 8), byte(segLen), 8})
+			out.Write([]byte{byte(hdr.height >> 8), byte(hdr.height), byte(hdr.width >> 8), byte(hdr.width), byte(numComp)})
+			for c := range numComp {
+				tq := jd.compQIdx[c]
+				if int(tq) < len(jd.quantTables) {
+					tq = jd.quantTables[tq].index
+				}
+				out.Write([]byte{jd.compIDs[c], byte((hSamp[c] << 4) | vSamp[c]), tq})
+			}
+		case m == 0xC4:
+			var seg bytes.Buffer
+			for {
+				if huffIdx >= len(jd.huffCodes) {
+					return nil, formatErr("jbrd", "huffman code iterator exhausted")
+				}
+				hc := jd.huffCodes[huffIdx]
+				huffIdx++
+				if hc.isAC {
+					acHuff[hc.id] = buildJPEGHuffEnc(hc)
+				} else {
+					dcHuff[hc.id] = buildJPEGHuffEnc(hc)
+				}
+				tc := byte(0)
+				if hc.isAC {
+					tc = 1
+				}
+				seg.WriteByte((tc << 4) | hc.id)
+				var counts [17]uint32
+				copy(counts[:], hc.counts[:])
+				lastNZ := -1
+				for i := 1; i <= 16; i++ {
+					if counts[i] > 0 {
+						lastNZ = i
+					}
+				}
+				if lastNZ > 0 {
+					counts[lastNZ]--
+				}
+				var totalSyms int
+				for i := 1; i <= 16; i++ {
+					seg.WriteByte(byte(counts[i]))
+					totalSyms += int(counts[i])
+				}
+				for i := range totalSyms {
+					seg.WriteByte(byte(hc.values[i]))
+				}
+				if hc.isLast {
+					break
+				}
+			}
+			segLen := uint16(seg.Len() + 2)
+			out.Write([]byte{0xFF, 0xC4, byte(segLen >> 8), byte(segLen)})
+			out.Write(seg.Bytes())
+		case m == 0xDB:
+			var seg bytes.Buffer
+			for {
+				if qtIdx >= len(jd.quantTables) {
+					return nil, formatErr("jbrd", "quant table iterator exhausted")
+				}
+				curQTIdx := qtIdx
+				qt := jd.quantTables[qtIdx]
+				qtIdx++
+				var qvals [64]int32
+				found := false
+				for c := range numComp {
+					if int(jd.compQIdx[c]) == curQTIdx {
+						qvals = compQRaw[c]
+						found = true
+						break
+					}
+				}
+				if !found {
+					qvals = lastQT
+				} else {
+					lastQT = qvals
+				}
+				seg.WriteByte((qt.precision << 4) | qt.index)
+				for k := range 64 {
+					p := jpegZigzag[k]
+					y, x := p/8, p%8
+					qv := qvals[x*8+y]
+					if qt.precision == 0 {
+						seg.WriteByte(byte(qv))
+					} else {
+						seg.WriteByte(byte(qv >> 8))
+						seg.WriteByte(byte(qv))
+					}
+				}
+				if qt.isLast {
+					break
+				}
+			}
+			segLen := uint16(seg.Len() + 2)
+			out.Write([]byte{0xFF, 0xDB, byte(segLen >> 8), byte(segLen)})
+			out.Write(seg.Bytes())
+		case m == 0xDD:
+			seenDRI = true
+			out.Write([]byte{0xFF, 0xDD, 0x00, 0x04, byte(jd.restartInterval >> 8), byte(jd.restartInterval)})
+		case m >= 0xD0 && m <= 0xD7:
+			out.Write([]byte{0xFF, m})
+		case m == 0xD9:
+			out.Write([]byte{0xFF, 0xD9})
+			out.Write(jd.tailData)
+		case m >= 0xE0 && m <= 0xEF:
+			if appIdx >= len(jd.appMarkers) {
+				return nil, formatErr("jbrd", "app marker iterator exhausted")
+			}
+			am := jd.appMarkers[appIdx]
+			appIdx++
+			out.WriteByte(0xFF)
+			switch am.typ {
+			case 0:
+				if appDataIdx >= len(jd.appData) {
+					return nil, formatErr("jbrd", "app data iterator exhausted")
+				}
+				out.Write(jd.appData[appDataIdx])
+				appDataIdx++
+			case 1:
+				iccIdx++
+				segLen := uint16(am.length - 1)
+				out.Write([]byte{0xE2, byte(segLen >> 8), byte(segLen)})
+				out.WriteString("ICC_PROFILE\x00")
+				out.WriteByte(byte(iccIdx))
+				out.WriteByte(byte(totalICC))
+				chunkLen := int(am.length) - 17
+				if iccOff+chunkLen > len(hdr.iccProfile) {
+					return nil, formatErr("jbrd", "ICC profile chunk out of bounds")
+				}
+				out.Write(hdr.iccProfile[iccOff : iccOff+chunkLen])
+				iccOff += chunkLen
+			case 2:
+				segLen := uint16(am.length - 1)
+				out.Write([]byte{0xE1, byte(segLen >> 8), byte(segLen)})
+				out.WriteString("Exif\x00\x00")
+				if exifIdx >= len(pc.exifs) {
+					return nil, formatErr("jbrd", "missing Exif box for APP1")
+				}
+				if int(am.length) != 9+len(pc.exifs[exifIdx]) {
+					return nil, formatErr("jbrd", "Exif box length mismatch for APP1")
+				}
+				out.Write(pc.exifs[exifIdx])
+				exifIdx++
+			case 3:
+				segLen := uint16(am.length - 1)
+				out.Write([]byte{0xE1, byte(segLen >> 8), byte(segLen)})
+				out.WriteString("http://ns.adobe.com/xap/1.0/\x00")
+				if xmlIdx >= len(pc.xml) {
+					return nil, formatErr("jbrd", "missing XML box for APP1")
+				}
+				if int(am.length) != 32+len(pc.xml[xmlIdx]) {
+					return nil, formatErr("jbrd", "XML box length mismatch for APP1")
+				}
+				out.Write(pc.xml[xmlIdx])
+				xmlIdx++
+			default:
+				return nil, formatErrf("jbrd", "unsupported app marker type %d", am.typ)
+			}
+		case m == 0xFE:
+			if comIdx >= len(jd.comData) {
+				return nil, formatErr("jbrd", "COM data iterator exhausted")
+			}
+			out.WriteByte(0xFF)
+			out.Write(jd.comData[comIdx])
+			comIdx++
+		case m == 0xFF:
+			if interIdx >= len(jd.intermarkerData) {
+				return nil, formatErr("jbrd", "intermarker data iterator exhausted")
+			}
+			out.Write(jd.intermarkerData[interIdx])
+			interIdx++
+		case m == 0xDA:
+			if scanIdx >= len(jd.scans) {
+				return nil, formatErr("jbrd", "scan iterator exhausted")
+			}
+			si := jd.scans[scanIdx]
+			sm := jd.scanMore[scanIdx]
+			scanIdx++
+			segLen := uint16(6 + 2*int(si.numComps))
+			out.Write([]byte{0xFF, 0xDA, byte(segLen >> 8), byte(segLen), si.numComps})
+			for _, sc := range si.components {
+				out.WriteByte(jd.compIDs[sc.compIdx])
+				out.WriteByte((sc.dcTblIdx << 4) | sc.acTblIdx)
+			}
+			out.Write([]byte{si.ss, si.se, (si.ah << 4) | si.al})
+			curRI := uint16(0)
+			if seenDRI {
+				curRI = jd.restartInterval
+			}
+			if err := encodeJPEGScan(&bw, si, sm, isProgressive, curRI, int(hdr.width), int(hdr.height), mcuCols, mcuRows, maxHS, maxVS, hSamp, vSamp, compBlocksW, compBlocksH, compCoeffs, dcHuff, acHuff); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, formatErrf("jbrd", "unsupported JPEG marker 0x%02x", m)
+		}
+	}
+	return out.Bytes(), nil
+}
+
+// encodeJPEGScan 按Baseline或Progressive扫描参数将DCT量化系数重新熵编码为JPEG扫描数据
+// 入参: bw JPEG位写入器, si 当前扫描头信息, sm 扫描扩展重建信息, isProgressive 是否为渐进式JPEG, restartInterval 重启间隔MCU数, imgW 图像宽度, imgH 图像高度, mcuCols MCU网格列数, mcuRows MCU网格行数, maxHS 最大水平采样因子, maxVS 最大垂直采样因子, hSamp 各分量水平采样因子, vSamp 各分量垂直采样因子, compBlocksW 各分量块网格宽度, compBlocksH 各分量块网格高度, compCoeffs 各分量8x8块量化系数, dcHuff 直流哈夫曼编码表数组, acHuff 交流哈夫曼编码表数组
+// 返回: error 哈夫曼符号缺失或位流写出错误
+func encodeJPEGScan(
+	bw *jpegBitWriter,
+	si jbrdScanInfo,
+	sm jbrdScanMoreInfo,
+	isProgressive bool,
+	restartInterval uint16,
+	imgW, imgH int,
+	mcuCols, mcuRows int,
+	maxHS, maxVS int,
+	hSamp, vSamp []int,
+	compBlocksW, compBlocksH []int,
+	compCoeffs [][][64]int32,
+	dcHuff [4]jpegHuffEncTable,
+	acHuff [4]jpegHuffEncTable,
+) error {
+	var mcuW, mcuH int
+	if si.numComps == 1 {
+		c := int(si.components[0].compIdx)
+		cw := (imgW*hSamp[c] + maxHS - 1) / maxHS
+		ch := (imgH*vSamp[c] + maxVS - 1) / maxVS
+		mcuW = (cw + 7) / 8
+		mcuH = (ch + 7) / 8
+	} else {
+		mcuW = mcuCols
+		mcuH = mcuRows
+	}
+	ri := int(restartInterval)
+	mcuIdx := 0
+	rstCount := 0
+	var lastDC [4]int32
+	rpIdx := 0
+	ezIdx := 0
+	nextReset := func() uint32 {
+		if rpIdx < len(sm.resetPoints) {
+			return sm.resetPoints[rpIdx]
+		}
+		return ^uint32(0)
+	}
+	nextEZR := func(blkIdx uint32) int {
+		if ezIdx < len(sm.extraZeroRuns) && sm.extraZeroRuns[ezIdx].blockIdx == blkIdx {
+			nr := int(sm.extraZeroRuns[ezIdx].numRuns)
+			ezIdx++
+			return nr
+		}
+		return 0
+	}
+	writeHuff := func(ht *jpegHuffEncTable, sym uint8) error {
+		l := ht.lens[sym]
+		if l == 0 {
+			return formatErrf("jbrd", "missing huffman symbol 0x%02x", sym)
+		}
+		bw.writeBits(uint32(ht.codes[sym]), int(l))
+		return nil
+	}
+	if !isProgressive {
+		blockIdx := uint32(0)
+		for my := range mcuH {
+			for mx := range mcuW {
+				for _, sc := range si.components {
+					c := int(sc.compIdx)
+					hs, vs := 1, 1
+					if si.numComps > 1 {
+						hs, vs = hSamp[c], vSamp[c]
+					}
+					dHt := &dcHuff[sc.dcTblIdx]
+					aHt := &acHuff[sc.acTblIdx]
+					cbw := compBlocksW[c]
+					cbh := compBlocksH[c]
+					for dy := range vs {
+						by := my*vs + dy
+						if by >= cbh {
+							by = cbh - 1
+						}
+						for dx := range hs {
+							bx := mx*hs + dx
+							if bx >= cbw {
+								bx = cbw - 1
+							}
+							blk := &compCoeffs[c][by*cbw+bx]
+							diff := blk[0] - lastDC[c]
+							lastDC[c] = blk[0]
+							cat := jpegCategory(diff)
+							if err := writeHuff(dHt, uint8(cat)); err != nil {
+								return err
+							}
+							if cat > 0 {
+								bw.writeBits(jpegEncodeAmp(diff, cat), cat)
+							}
+							r := 0
+							for k := 1; k < 64; k++ {
+								v := blk[jpegZigzag[k]]
+								if v == 0 {
+									r++
+									continue
+								}
+								for r >= 16 {
+									if err := writeHuff(aHt, 0xF0); err != nil {
+										return err
+									}
+									r -= 16
+								}
+								s := jpegCategory(v)
+								if err := writeHuff(aHt, uint8((r<<4)|s)); err != nil {
+									return err
+								}
+								bw.writeBits(jpegEncodeAmp(v, s), s)
+								r = 0
+							}
+							extraRuns := nextEZR(blockIdx)
+							for range extraRuns {
+								if err := writeHuff(aHt, 0xF0); err != nil {
+									return err
+								}
+								r -= 16
+							}
+							if r > 0 {
+								if err := writeHuff(aHt, 0x00); err != nil {
+									return err
+								}
+							}
+							blockIdx++
+						}
+					}
+				}
+				mcuIdx++
+				if ri > 0 && mcuIdx%ri == 0 && mcuIdx < mcuW*mcuH {
+					if err := bw.flushByte(); err != nil {
+						return err
+					}
+					bw.out.Write([]byte{0xFF, byte(0xD0 + (rstCount & 7))})
+					rstCount++
+					lastDC = [4]int32{}
+				}
+			}
+		}
+		return bw.flushByte()
+	}
+	if si.ss == 0 {
+		for my := range mcuH {
+			for mx := range mcuW {
+				for _, sc := range si.components {
+					c := int(sc.compIdx)
+					hs, vs := 1, 1
+					if si.numComps > 1 {
+						hs, vs = hSamp[c], vSamp[c]
+					}
+					dHt := &dcHuff[sc.dcTblIdx]
+					cbw := compBlocksW[c]
+					cbh := compBlocksH[c]
+					for dy := range vs {
+						by := my*vs + dy
+						if by >= cbh {
+							by = cbh - 1
+						}
+						for dx := range hs {
+							bx := mx*hs + dx
+							if bx >= cbw {
+								bx = cbw - 1
+							}
+							v := compCoeffs[c][by*cbw+bx][0]
+							if si.ah == 0 {
+								sv := v >> si.al
+								diff := sv - lastDC[c]
+								lastDC[c] = sv
+								cat := jpegCategory(diff)
+								if err := writeHuff(dHt, uint8(cat)); err != nil {
+									return err
+								}
+								if cat > 0 {
+									bw.writeBits(jpegEncodeAmp(diff, cat), cat)
+								}
+							} else {
+								bw.writeBits(uint32((v>>si.al)&1), 1)
+							}
+						}
+					}
+				}
+				mcuIdx++
+				if ri > 0 && mcuIdx%ri == 0 && mcuIdx < mcuW*mcuH {
+					if err := bw.flushByte(); err != nil {
+						return err
+					}
+					bw.out.Write([]byte{0xFF, byte(0xD0 + (rstCount & 7))})
+					rstCount++
+					lastDC = [4]int32{}
+				}
+			}
+		}
+		return bw.flushByte()
+	}
+	sc := si.components[0]
+	c := int(sc.compIdx)
+	aHt := &acHuff[sc.acTblIdx]
+	cbw := compBlocksW[c]
+	cbh := compBlocksH[c]
+	eobRun := 0
+	var refBuf []uint8
+	flushEOB := func() error {
+		if eobRun == 0 {
+			return nil
+		}
+		s := bits.Len32(uint32(eobRun)) - 1
+		if err := writeHuff(aHt, uint8(s<<4)); err != nil {
+			return err
+		}
+		if s > 0 {
+			bw.writeBits(uint32(eobRun&((1<<s)-1)), s)
+		}
+		for _, b := range refBuf {
+			bw.writeBits(uint32(b), 1)
+		}
+		eobRun = 0
+		refBuf = refBuf[:0]
+		return nil
+	}
+	blockIdx := uint32(0)
+	if si.ah == 0 {
+		for my := range mcuH {
+			for mx := range mcuW {
+				if blockIdx == nextReset() {
+					if err := flushEOB(); err != nil {
+						return err
+					}
+					rpIdx++
+				}
+				by := min(my, cbh-1)
+				bx := min(mx, cbw-1)
+				blk := &compCoeffs[c][by*cbw+bx]
+				extraRuns := nextEZR(blockIdx)
+				r := 0
+				hasAny := false
+				for k := int(si.ss); k <= int(si.se); k++ {
+					rawV := blk[jpegZigzag[k]]
+					var v int32
+					if rawV < 0 {
+						v = -((-rawV) >> si.al)
+					} else {
+						v = rawV >> si.al
+					}
+					if v == 0 {
+						r++
+						continue
+					}
+					if !hasAny {
+						if err := flushEOB(); err != nil {
+							return err
+						}
+						hasAny = true
+					}
+					for r >= 16 {
+						if err := writeHuff(aHt, 0xF0); err != nil {
+							return err
+						}
+						r -= 16
+					}
+					s := jpegCategory(v)
+					if err := writeHuff(aHt, uint8((r<<4)|s)); err != nil {
+						return err
+					}
+					bw.writeBits(jpegEncodeAmp(v, s), s)
+					r = 0
+				}
+				if extraRuns > 0 {
+					if !hasAny {
+						if err := flushEOB(); err != nil {
+							return err
+						}
+					}
+					for range extraRuns {
+						if err := writeHuff(aHt, 0xF0); err != nil {
+							return err
+						}
+						r -= 16
+					}
+				}
+				if r > 0 {
+					eobRun++
+					if eobRun == 0x7FFF {
+						if err := flushEOB(); err != nil {
+							return err
+						}
+					}
+				}
+				blockIdx++
+				mcuIdx++
+				if ri > 0 && mcuIdx%ri == 0 && mcuIdx < mcuW*mcuH {
+					if err := flushEOB(); err != nil {
+						return err
+					}
+					if err := bw.flushByte(); err != nil {
+						return err
+					}
+					bw.out.Write([]byte{0xFF, byte(0xD0 + (rstCount & 7))})
+					rstCount++
+				}
+			}
+		}
+		if err := flushEOB(); err != nil {
+			return err
+		}
+		return bw.flushByte()
+	}
+	var absVals [64]int32
+	var pendingRef [64]uint8
+	for my := range mcuH {
+		for mx := range mcuW {
+			if blockIdx == nextReset() {
+				if err := flushEOB(); err != nil {
+					return err
+				}
+				rpIdx++
+			}
+			by := min(my, cbh-1)
+			bx := min(mx, cbw-1)
+			blk := &compCoeffs[c][by*cbw+bx]
+			extraRuns := nextEZR(blockIdx)
+			eob := int(si.ss) - 1
+			for k := int(si.ss); k <= int(si.se); k++ {
+				v := blk[jpegZigzag[k]]
+				if v < 0 {
+					v = -v
+				}
+				av := v >> si.al
+				absVals[k] = av
+				if av == 1 {
+					eob = k
+				}
+			}
+			if extraRuns > 0 {
+				nz := 0
+				for k := eob + 1; k <= int(si.se); k++ {
+					if absVals[k] == 0 {
+						nz++
+						if nz == extraRuns*16 {
+							eob = k
+							break
+						}
+					}
+				}
+			}
+			r := 0
+			pLen := 0
+			for k := int(si.ss); k <= int(si.se); k++ {
+				av := absVals[k]
+				if av == 0 {
+					r++
+					continue
+				}
+				for r > 15 && k <= eob {
+					if err := flushEOB(); err != nil {
+						return err
+					}
+					if err := writeHuff(aHt, 0xF0); err != nil {
+						return err
+					}
+					for i := range pLen {
+						bw.writeBits(uint32(pendingRef[i]), 1)
+					}
+					pLen = 0
+					r -= 16
+				}
+				if av > 1 {
+					pendingRef[pLen] = uint8(av & 1)
+					pLen++
+					continue
+				}
+				if err := flushEOB(); err != nil {
+					return err
+				}
+				signBit := uint32(1)
+				if blk[jpegZigzag[k]] < 0 {
+					signBit = 0
+				}
+				if err := writeHuff(aHt, uint8((r<<4)|1)); err != nil {
+					return err
+				}
+				bw.writeBits(signBit, 1)
+				for i := range pLen {
+					bw.writeBits(uint32(pendingRef[i]), 1)
+				}
+				pLen = 0
+				r = 0
+			}
+			if extraRuns > 0 {
+				for r > 15 {
+					if err := flushEOB(); err != nil {
+						return err
+					}
+					if err := writeHuff(aHt, 0xF0); err != nil {
+						return err
+					}
+					for i := range pLen {
+						bw.writeBits(uint32(pendingRef[i]), 1)
+					}
+					pLen = 0
+					r -= 16
+				}
+			}
+			if r > 0 || pLen > 0 {
+				eobRun++
+				refBuf = append(refBuf, pendingRef[:pLen]...)
+				if eobRun == 0x7FFF {
+					if err := flushEOB(); err != nil {
+						return err
+					}
+				}
+			}
+			blockIdx++
+			mcuIdx++
+			if ri > 0 && mcuIdx%ri == 0 && mcuIdx < mcuW*mcuH {
+				if err := flushEOB(); err != nil {
+					return err
+				}
+				if err := bw.flushByte(); err != nil {
+					return err
+				}
+				bw.out.Write([]byte{0xFF, byte(0xD0 + (rstCount & 7))})
+				rstCount++
+			}
+		}
+	}
+	if err := flushEOB(); err != nil {
+		return err
+	}
+	return bw.flushByte()
+}
+
+// buildJPEGHuffDec 根据JPEG标准DHT段的码长计数与符号列表构建规范哈夫曼解码表
+// 入参: counts 1至16位各码长的符号数量, values 按码长顺序排列的符号值切片
+// 返回: jpegHuffDecTable 构建完成的哈夫曼解码表
+func buildJPEGHuffDec(counts [16]uint8, values []uint8) jpegHuffDecTable {
+	var t jpegHuffDecTable
+	t.valid = true
+	t.values = values
+	code := int32(0)
+	vIdx := int32(0)
+	for l := 1; l <= 16; l++ {
+		cnt := int32(counts[l-1])
+		if cnt == 0 {
+			t.maxCode[l] = -1
+		} else {
+			t.valPtr[l] = vIdx
+			t.minCode[l] = code
+			vIdx += cnt
+			code += cnt
+			t.maxCode[l] = code - 1
+		}
+		code <<= 1
+	}
+	return t
+}
+
+// nextByte 读取下一个JPEG熵编码数据字节并处理0xFF00转义与标记终止
+// 返回: byte 读取到的有效数据字节, bool 是否成功读取到数据字节
+func (r *jpegBitReader) nextByte() (byte, bool) {
+	if r.hitMark != 0 || r.pos >= len(r.data) {
+		return 0, false
+	}
+	b := r.data[r.pos]
+	r.pos++
+	if b != 0xFF {
+		return b, true
+	}
+	for r.pos < len(r.data) && r.data[r.pos] == 0xFF {
+		r.pos++
+	}
+	if r.pos >= len(r.data) {
+		r.hitMark = 0xD9
+		return 0, false
+	}
+	nb := r.data[r.pos]
+	r.pos++
+	if nb == 0x00 {
+		return 0xFF, true
+	}
+	r.hitMark = nb
+	return 0, false
+}
+
+// fill 向位缓冲补充字节直至可用位数不少于指定值
+// 入参: n 所需的最小可用比特位数
+func (r *jpegBitReader) fill(n int) {
+	for r.nbits < n {
+		b, ok := r.nextByte()
+		if !ok {
+			r.buf = (r.buf << 8) | 0xFF
+			r.nbits += 8
+			continue
+		}
+		r.buf = (r.buf << 8) | uint64(b)
+		r.nbits += 8
+	}
+}
+
+// readBits 按高位优先从JPEG熵编码位流读取指定位宽的无符号整数
+// 入参: n 读取的比特位数
+// 返回: uint32 读取到的无符号整数值
+func (r *jpegBitReader) readBits(n int) uint32 {
+	if n == 0 {
+		return 0
+	}
+	r.fill(n)
+	r.nbits -= n
+	return uint32((r.buf >> r.nbits) & ((uint64(1) << n) - 1))
+}
+
+// decodeHuff 使用指定规范哈夫曼解码表从JPEG位流解码单个符号
+// 入参: t 哈夫曼解码表指针
+// 返回: uint8 解码得到的符号值, error 查表或无效码字错误
+func (r *jpegBitReader) decodeHuff(t *jpegHuffDecTable) (uint8, error) {
+	if !t.valid {
+		return 0, formatErr("jpeg", "undefined huffman table")
+	}
+	code := int32(0)
+	for l := 1; l <= 16; l++ {
+		code = (code << 1) | int32(r.readBits(1))
+		if code <= t.maxCode[l] {
+			idx := t.valPtr[l] + (code - t.minCode[l])
+			if int(idx) >= len(t.values) {
+				return 0, formatErr("jpeg", "huffman symbol index out of bounds")
+			}
+			return t.values[idx], nil
+		}
+	}
+	return 0, formatErr("jpeg", "invalid huffman code")
+}
+
+// consumePadBits 取出当前位缓冲中剩余的字节对齐填充比特用于比特级重建记录
+// 返回: []bool 按高位到低位排列的填充比特切片
+func (r *jpegBitReader) consumePadBits() []bool {
+	var bitsOut []bool
+	for r.nbits > 0 {
+		r.nbits--
+		bitsOut = append(bitsOut, ((r.buf>>r.nbits)&1) != 0)
+	}
+	return bitsOut
+}
+
+// jpegExtend 按JPEG标准幅值扩展规则将无符号附加比特还原为有符号系数值
+// 入参: v 读取的无符号附加比特值, cat 幅值类别位宽
+// 返回: int32 还原后的有符号系数值
+func jpegExtend(v uint32, cat int) int32 {
+	if cat == 0 {
+		return 0
+	}
+	half := uint32(1) << (cat - 1)
+	if v < half {
+		return int32(v) - int32((1<<cat)-1)
+	}
+	return int32(v)
+}
+
+// parseJPEGForTranscode 解析Baseline或Progressive JPEG字节流并提取重建元数据与全部DCT量化系数
+// 入参: raw 原始JPEG文件字节切片, limits 像素与内存资源上限配置
+// 返回: *parsedJPEG 解析结果及jbrd重建数据, error 格式、能力或限额错误
+func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
+	if len(raw) < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
+		return nil, formatErr("jpeg", "missing SOI marker")
+	}
+	jd := &jbrdData{}
+	pj := &parsedJPEG{jd: jd, iccChunks: make(map[int][]byte)}
+	var dcDec [4]jpegHuffDecTable
+	var acDec [4]jpegHuffDecTable
+	var allPadBits []bool
+	anyZeroPad := false
+	pos := 2
+	sofSeen := false
+	mcuCols, mcuRows := 0, 0
+	maxHS, maxVS := 1, 1
+	for pos < len(raw) {
+		if raw[pos] != 0xFF {
+			start := pos
+			for pos < len(raw) && raw[pos] != 0xFF {
+				pos++
+			}
+			chunk := raw[start:pos]
+			for len(chunk) > 0 {
+				n := min(len(chunk), 65535)
+				jd.markers = append(jd.markers, 0xFF)
+				jd.intermarkerLens = append(jd.intermarkerLens, uint32(n))
+				jd.intermarkerData = append(jd.intermarkerData, chunk[:n])
+				chunk = chunk[n:]
+			}
+			continue
+		}
+		ffStart := pos
+		for pos < len(raw) && raw[pos] == 0xFF {
+			pos++
+		}
+		if pos >= len(raw) {
+			break
+		}
+		if pos-ffStart > 1 {
+			extraFF := raw[ffStart : pos-1]
+			jd.markers = append(jd.markers, 0xFF)
+			jd.intermarkerLens = append(jd.intermarkerLens, uint32(len(extraFF)))
+			jd.intermarkerData = append(jd.intermarkerData, extraFF)
+		}
+		m := raw[pos]
+		pos++
+		if m == 0xD9 {
+			jd.markers = append(jd.markers, 0xD9)
+			if pos < len(raw) {
+				jd.tailData = raw[pos:]
+				jd.tailDataLen = uint32(len(jd.tailData))
+			}
+			break
+		}
+		if m == 0x00 || m < 0xC0 {
+			return nil, formatErrf("jpeg", "unexpected marker 0x%02x", m)
+		}
+		if m >= 0xD0 && m <= 0xD7 {
+			jd.markers = append(jd.markers, m)
+			continue
+		}
+		if pos+2 > len(raw) {
+			return nil, formatErr("jpeg", "truncated segment length")
+		}
+		segLen := int(binary.BigEndian.Uint16(raw[pos : pos+2]))
+		if segLen < 2 || pos+segLen > len(raw) {
+			return nil, formatErr("jpeg", "invalid segment length")
+		}
+		segBody := raw[pos+2 : pos+segLen]
+		switch {
+		case m == 0xC0 || m == 0xC1 || m == 0xC2:
+			if sofSeen {
+				return nil, formatErr("jpeg", "multiple SOF markers")
+			}
+			if len(segBody) < 6 {
+				return nil, formatErr("jpeg", "truncated SOF")
+			}
+			if segBody[0] != 8 {
+				return nil, unsupportedErr("jpeg", "only 8-bit sample precision is supported")
+			}
+			pj.height = int(binary.BigEndian.Uint16(segBody[1:3]))
+			pj.width = int(binary.BigEndian.Uint16(segBody[3:5]))
+			if pj.width <= 0 || pj.height <= 0 {
+				return nil, formatErr("jpeg", "zero SOF dimensions")
+			}
+			if err := checkLimitsPixels(limits, uint64(pj.width), uint64(pj.height)); err != nil {
+				return nil, err
+			}
+			nc := int(segBody[5])
+			if nc != 1 && nc != 3 {
+				return nil, unsupportedErr("jpeg", "only 1 or 3 component JPEG is supported")
+			}
+			if len(segBody) != 6+3*nc {
+				return nil, formatErr("jpeg", "invalid SOF length")
+			}
+			pj.isProgressive = m == 0xC2
+			jd.markers = append(jd.markers, m)
+			jd.numComp = nc
+			jd.isGrey = nc == 1
+			jd.compIDs = make([]uint8, nc)
+			jd.compQIdx = make([]uint8, nc)
+			pj.hSamp = make([]int, nc)
+			pj.vSamp = make([]int, nc)
+			for i := range nc {
+				cid := segBody[6+i*3]
+				hv := segBody[6+i*3+1]
+				qi := segBody[6+i*3+2]
+				hs := int(hv >> 4)
+				vs := int(hv & 0x0F)
+				if (hs != 1 && hs != 2) || (vs != 1 && vs != 2) || qi > 3 {
+					return nil, unsupportedErr("jpeg", "unsupported sampling factor or quant table index")
+				}
+				jd.compIDs[i] = cid
+				jd.compQIdx[i] = qi
+				pj.hSamp[i] = hs
+				pj.vSamp[i] = vs
+				if hs > maxHS {
+					maxHS = hs
+				}
+				if vs > maxVS {
+					maxVS = vs
+				}
+			}
+			switch {
+			case nc == 1 && jd.compIDs[0] == 1:
+				jd.compType = 0
+			case nc == 3 && jd.compIDs[0] == 1 && jd.compIDs[1] == 2 && jd.compIDs[2] == 3:
+				jd.compType = 1
+			case nc == 3 && jd.compIDs[0] == 'R' && jd.compIDs[1] == 'G' && jd.compIDs[2] == 'B':
+				jd.compType = 2
+			default:
+				jd.compType = 3
+			}
+			mcuCols = (pj.width + 8*maxHS - 1) / (8 * maxHS)
+			mcuRows = (pj.height + 8*maxVS - 1) / (8 * maxVS)
+			var totalBlocks uint64
+			for i := range nc {
+				totalBlocks += uint64(mcuCols*pj.hSamp[i]) * uint64(mcuRows*pj.vSamp[i])
+			}
+			if err := checkLimitsMemory(limits, totalBlocks*256, "JPEG DCT coefficients"); err != nil {
+				return nil, err
+			}
+			pj.compBlocksW = make([]int, nc)
+			pj.compBlocksH = make([]int, nc)
+			pj.compCoeffs = make([][][64]int32, nc)
+			for i := range nc {
+				bw := mcuCols * pj.hSamp[i]
+				bh := mcuRows * pj.vSamp[i]
+				pj.compBlocksW[i] = bw
+				pj.compBlocksH[i] = bh
+				pj.compCoeffs[i] = make([][64]int32, bw*bh)
+			}
+			sofSeen = true
+			pos += segLen
+		case m == 0xDB:
+			jd.markers = append(jd.markers, 0xDB)
+			off := 0
+			for off < len(segBody) {
+				pq := segBody[off] >> 4
+				tq := segBody[off] & 0x0F
+				off++
+				if pq > 1 || tq > 3 {
+					return nil, formatErr("jpeg", "invalid DQT header")
+				}
+				step := 1
+				if pq == 1 {
+					step = 2
+				}
+				if off+64*step > len(segBody) {
+					return nil, formatErr("jpeg", "truncated DQT table")
+				}
+				for k := range 64 {
+					var v int32
+					if pq == 0 {
+						v = int32(segBody[off+k])
+					} else {
+						v = int32(binary.BigEndian.Uint16(segBody[off+k*2 : off+k*2+2]))
+					}
+					p := jpegZigzag[k]
+					y, x := p/8, p%8
+					pj.quantVals[tq][x*8+y] = v
+				}
+				off += 64 * step
+				jd.quantTables = append(jd.quantTables, jbrdQuantTable{
+					precision: pq,
+					index:     tq,
+					isLast:    off == len(segBody),
+				})
+			}
+			pos += segLen
+		case m == 0xC4:
+			jd.markers = append(jd.markers, 0xC4)
+			off := 0
+			for off < len(segBody) {
+				if off+17 > len(segBody) {
+					return nil, formatErr("jpeg", "truncated DHT table")
+				}
+				tc := segBody[off] >> 4
+				th := segBody[off] & 0x0F
+				off++
+				if tc > 1 || th > 3 {
+					return nil, formatErr("jpeg", "invalid DHT header")
+				}
+				var rawCounts [16]uint8
+				var hc jbrdHuffmanCode
+				hc.isAC = tc == 1
+				hc.id = th
+				sum := 0
+				lastNZ := 1
+				for i := range 16 {
+					c := segBody[off+i]
+					rawCounts[i] = c
+					hc.counts[i+1] = uint32(c)
+					sum += int(c)
+					if c > 0 {
+						lastNZ = i + 1
+					}
+				}
+				off += 16
+				if sum > 256 || off+sum > len(segBody) {
+					return nil, formatErr("jpeg", "invalid or truncated DHT symbols")
+				}
+				vals := append([]uint8(nil), segBody[off:off+sum]...)
+				off += sum
+				hc.counts[lastNZ]++
+				hc.values = make([]uint32, sum+1)
+				for i, v := range vals {
+					hc.values[i] = uint32(v)
+				}
+				hc.values[sum] = 256
+				hc.isLast = off == len(segBody)
+				jd.huffCodes = append(jd.huffCodes, hc)
+				if tc == 0 {
+					dcDec[th] = buildJPEGHuffDec(rawCounts, vals)
+				} else {
+					acDec[th] = buildJPEGHuffDec(rawCounts, vals)
+				}
+			}
+			pos += segLen
+		case m == 0xDD:
+			if len(segBody) != 2 {
+				return nil, formatErr("jpeg", "invalid DRI length")
+			}
+			riVal := binary.BigEndian.Uint16(segBody)
+			if jd.hasDRI && jd.restartInterval != riVal {
+				return nil, unsupportedErr("jpeg", "JPEG changes restart interval across scans")
+			}
+			jd.markers = append(jd.markers, 0xDD)
+			jd.hasDRI = true
+			jd.restartInterval = riVal
+			pos += segLen
+		case m >= 0xE0 && m <= 0xEF:
+			jd.markers = append(jd.markers, m)
+			fullApp := make([]byte, 1+segLen)
+			fullApp[0] = m
+			copy(fullApp[1:], raw[pos:pos+segLen])
+			appIdx := len(jd.appMarkers)
+			jd.appMarkers = append(jd.appMarkers, jbrdAppMarker{typ: 0, length: uint32(len(fullApp))})
+			jd.appData = append(jd.appData, fullApp)
+			if m == 0xE2 && len(segBody) >= 14 && string(segBody[:12]) == "ICC_PROFILE\x00" {
+				seq := int(segBody[12])
+				tot := int(segBody[13])
+				pj.iccSeqOrder = append(pj.iccSeqOrder, seq)
+				pj.iccAppIdxs = append(pj.iccAppIdxs, appIdx)
+				if seq >= 1 && tot >= 1 {
+					pj.iccChunks[seq] = append([]byte(nil), segBody[14:]...)
+					pj.iccTotal = tot
+				}
+			} else if m == 0xE1 && len(segBody) > 6 && string(segBody[:6]) == "Exif\x00\x00" {
+				pj.exifAppIdxs = append(pj.exifAppIdxs, appIdx)
+				pj.exifs = append(pj.exifs, append([]byte(nil), segBody[6:]...))
+			} else if m == 0xE1 && len(segBody) > 29 && string(segBody[:29]) == "http://ns.adobe.com/xap/1.0/\x00" {
+				pj.xmpAppIdxs = append(pj.xmpAppIdxs, appIdx)
+				pj.xmls = append(pj.xmls, append([]byte(nil), segBody[29:]...))
+			}
+			pos += segLen
+		case m == 0xFE:
+			jd.markers = append(jd.markers, 0xFE)
+			comBytes := make([]byte, 1+segLen)
+			comBytes[0] = 0xFE
+			copy(comBytes[1:], raw[pos:pos+segLen])
+			jd.comLengths = append(jd.comLengths, uint32(len(comBytes)))
+			jd.comData = append(jd.comData, comBytes)
+			pos += segLen
+		case m == 0xDA:
+			if !sofSeen {
+				return nil, formatErr("jpeg", "SOS before SOF")
+			}
+			if len(segBody) < 4 {
+				return nil, formatErr("jpeg", "truncated SOS")
+			}
+			ns := int(segBody[0])
+			if ns < 1 || ns > jd.numComp || len(segBody) != 1+2*ns+3 {
+				return nil, formatErr("jpeg", "invalid SOS length or component count")
+			}
+			si := jbrdScanInfo{
+				numComps:   uint8(ns),
+				components: make([]jbrdScanComp, ns),
+			}
+			for i := range ns {
+				cid := segBody[1+2*i]
+				tdta := segBody[1+2*i+1]
+				td := tdta >> 4
+				ta := tdta & 0x0F
+				if td > 3 || ta > 3 {
+					return nil, formatErr("jpeg", "invalid SOS huffman table index")
+				}
+				cIdx := -1
+				for j, id := range jd.compIDs {
+					if id == cid {
+						cIdx = j
+						break
+					}
+				}
+				if cIdx < 0 {
+					return nil, formatErrf("jpeg", "unknown scan component id %d", cid)
+				}
+				si.components[i] = jbrdScanComp{
+					compIdx:  uint8(cIdx),
+					dcTblIdx: td,
+					acTblIdx: ta,
+				}
+			}
+			si.ss = segBody[1+2*ns]
+			si.se = segBody[1+2*ns+1]
+			ahal := segBody[1+2*ns+2]
+			si.ah = ahal >> 4
+			si.al = ahal & 0x0F
+			if si.ss > si.se || si.se >= 64 || si.al > 13 || si.ah > 14 {
+				return nil, formatErr("jpeg", "invalid SOS spectral or approximation parameters")
+			}
+			if pj.isProgressive {
+				if si.ss == 0 && si.se != 0 {
+					return nil, formatErr("jpeg", "invalid progressive DC scan Se")
+				}
+				if si.ss > 0 && si.numComps != 1 {
+					return nil, formatErr("jpeg", "progressive AC scan must have 1 component")
+				}
+			} else if si.ss != 0 || si.se != 63 || si.ah != 0 || si.al != 0 {
+				return nil, formatErr("jpeg", "invalid baseline SOS spectral parameters")
+			}
+			jd.markers = append(jd.markers, 0xDA)
+			jd.scans = append(jd.scans, si)
+			pos += segLen
+			sm, pads, nextPos, err := decodeJPEGScan(raw, pos, si, pj, jd.restartInterval, mcuCols, mcuRows, maxHS, maxVS, dcDec, acDec)
+			if err != nil {
+				return nil, err
+			}
+			if nextPos < pos {
+				return nil, formatErr("jpeg", "scan cursor moved backward")
+			}
+			jd.scanMore = append(jd.scanMore, sm)
+			for _, b := range pads {
+				if !b {
+					anyZeroPad = true
+				}
+			}
+			allPadBits = append(allPadBits, pads...)
+			pos = nextPos
+		default:
+			rawSeg := make([]byte, 2+segLen)
+			rawSeg[0] = 0xFF
+			rawSeg[1] = m
+			copy(rawSeg[2:], raw[pos:pos+segLen])
+			jd.markers = append(jd.markers, 0xFF)
+			jd.intermarkerLens = append(jd.intermarkerLens, uint32(len(rawSeg)))
+			jd.intermarkerData = append(jd.intermarkerData, rawSeg)
+			pos += segLen
+		}
+	}
+	if !sofSeen || len(jd.markers) == 0 || jd.markers[len(jd.markers)-1] != 0xD9 || len(jd.quantTables) == 0 || len(jd.quantTables) > 4 {
+		return nil, formatErr("jpeg", "incomplete or unsupported JPEG stream")
+	}
+	if anyZeroPad {
+		jd.hasPadding = true
+		jd.paddingBits = allPadBits
+	}
+	return pj, nil
+}
+
+// decodeJPEGScan 解码单次JPEG扫描段的熵编码数据并记录重建所需的重置点、额外零游程与填充比特
+// 入参: raw 原始JPEG字节切片, startPos 扫描熵编码数据起始字节偏移, si 当前扫描头信息, pj 目标JPEG解析结果, restartInterval 重启间隔MCU数, mcuCols MCU网格列数, mcuRows MCU网格行数, maxHS 最大水平采样因子, maxVS 最大垂直采样因子, dcDec 直流哈夫曼解码表数组, acDec 交流哈夫曼解码表数组
+// 返回: jbrdScanMoreInfo 当前扫描的扩展重建信息, []bool 扫描内收集的填充比特切片, int 扫描结束后的下一个标记字节偏移, error 解码错误
+func decodeJPEGScan(
+	raw []byte,
+	startPos int,
+	si jbrdScanInfo,
+	pj *parsedJPEG,
+	restartInterval uint16,
+	mcuCols, mcuRows int,
+	maxHS, maxVS int,
+	dcDec [4]jpegHuffDecTable,
+	acDec [4]jpegHuffDecTable,
+) (jbrdScanMoreInfo, []bool, int, error) {
+	var sm jbrdScanMoreInfo
+	var padBits []bool
+	br := &jpegBitReader{data: raw, pos: startPos}
+	var mcuW, mcuH int
+	if si.numComps == 1 {
+		c := int(si.components[0].compIdx)
+		cw := (pj.width*pj.hSamp[c] + maxHS - 1) / maxHS
+		ch := (pj.height*pj.vSamp[c] + maxVS - 1) / maxVS
+		mcuW = (cw + 7) / 8
+		mcuH = (ch + 7) / 8
+	} else {
+		mcuW = mcuCols
+		mcuH = mcuRows
+	}
+	ri := int(restartInterval)
+	mcuIdx := 0
+	var lastDC [4]int32
+	consumeRestart := func() error {
+		padBits = append(padBits, br.consumePadBits()...)
+		if br.hitMark != 0 {
+			br.hitMark = 0
+		} else {
+			for br.pos < len(raw) && raw[br.pos] == 0xFF {
+				br.pos++
+			}
+			if br.pos < len(raw) && raw[br.pos] >= 0xD0 && raw[br.pos] <= 0xD7 {
+				br.pos++
+			}
+		}
+		lastDC = [4]int32{}
+		return nil
+	}
+	if !pj.isProgressive {
+		blockIdx := uint32(0)
+		for my := range mcuH {
+			for mx := range mcuW {
+				for _, sc := range si.components {
+					c := int(sc.compIdx)
+					hs, vs := 1, 1
+					if si.numComps > 1 {
+						hs, vs = pj.hSamp[c], pj.vSamp[c]
+					}
+					dHt := &dcDec[sc.dcTblIdx]
+					aHt := &acDec[sc.acTblIdx]
+					cbw := pj.compBlocksW[c]
+					cbh := pj.compBlocksH[c]
+					for dy := range vs {
+						by := min(my*vs+dy, cbh-1)
+						for dx := range hs {
+							bx := min(mx*hs+dx, cbw-1)
+							blk := &pj.compCoeffs[c][by*cbw+bx]
+							cat, err := br.decodeHuff(dHt)
+							if err != nil {
+								return sm, nil, 0, err
+							}
+							if cat > 11 {
+								return sm, nil, 0, formatErr("jpeg", "invalid DC category")
+							}
+							diff := jpegExtend(br.readBits(int(cat)), int(cat))
+							lastDC[c] += diff
+							blk[0] = lastDC[c]
+							k := 1
+							trailingZRL := uint32(0)
+							for k < 64 {
+								rs, err := br.decodeHuff(aHt)
+								if err != nil {
+									return sm, nil, 0, err
+								}
+								if rs == 0x00 {
+									break
+								}
+								if rs == 0xF0 {
+									k += 16
+									trailingZRL++
+									continue
+								}
+								trailingZRL = 0
+								r := int(rs >> 4)
+								s := int(rs & 0x0F)
+								k += r
+								if k >= 64 || s > 10 {
+									return sm, nil, 0, formatErr("jpeg", "AC coefficient index out of range")
+								}
+								blk[jpegZigzag[k]] = jpegExtend(br.readBits(s), s)
+								k++
+							}
+							if trailingZRL > 0 {
+								sm.extraZeroRuns = append(sm.extraZeroRuns, jbrdExtraZeroRun{numRuns: trailingZRL, blockIdx: blockIdx})
+							}
+							blockIdx++
+						}
+					}
+				}
+				mcuIdx++
+				if ri > 0 && mcuIdx%ri == 0 && mcuIdx < mcuW*mcuH {
+					if err := consumeRestart(); err != nil {
+						return sm, nil, 0, err
+					}
+				}
+			}
+		}
+	} else if si.ss == 0 {
+		for my := range mcuH {
+			for mx := range mcuW {
+				for _, sc := range si.components {
+					c := int(sc.compIdx)
+					hs, vs := 1, 1
+					if si.numComps > 1 {
+						hs, vs = pj.hSamp[c], pj.vSamp[c]
+					}
+					dHt := &dcDec[sc.dcTblIdx]
+					cbw := pj.compBlocksW[c]
+					cbh := pj.compBlocksH[c]
+					for dy := range vs {
+						by := min(my*vs+dy, cbh-1)
+						for dx := range hs {
+							bx := min(mx*hs+dx, cbw-1)
+							blk := &pj.compCoeffs[c][by*cbw+bx]
+							if si.ah == 0 {
+								cat, err := br.decodeHuff(dHt)
+								if err != nil {
+									return sm, nil, 0, err
+								}
+								if cat > 11 {
+									return sm, nil, 0, formatErr("jpeg", "invalid progressive DC category")
+								}
+								diff := jpegExtend(br.readBits(int(cat)), int(cat))
+								lastDC[c] += diff
+								blk[0] = lastDC[c] << si.al
+							} else {
+								if br.readBits(1) != 0 {
+									blk[0] |= 1 << si.al
+								}
+							}
+						}
+					}
+				}
+				mcuIdx++
+				if ri > 0 && mcuIdx%ri == 0 && mcuIdx < mcuW*mcuH {
+					if err := consumeRestart(); err != nil {
+						return sm, nil, 0, err
+					}
+				}
+			}
+		}
+	} else {
+		sc := si.components[0]
+		c := int(sc.compIdx)
+		aHt := &acDec[sc.acTblIdx]
+		cbw := pj.compBlocksW[c]
+		cbh := pj.compBlocksH[c]
+		eobRun := 0
+		blockIdx := uint32(0)
+		eobEndedPrev := false
+		for my := range mcuH {
+			for mx := range mcuW {
+				by := min(my, cbh-1)
+				bx := min(mx, cbw-1)
+				blk := &pj.compCoeffs[c][by*cbw+bx]
+				if si.ah == 0 {
+					if eobRun > 0 {
+						eobRun--
+						if eobRun == 0 {
+							eobEndedPrev = true
+						}
+					} else {
+						k := int(si.ss)
+						trailingZRL := uint32(0)
+						emittedNZ := false
+						startedEOB := false
+						for k <= int(si.se) {
+							rs, err := br.decodeHuff(aHt)
+							if err != nil {
+								return sm, nil, 0, err
+							}
+							r := int(rs >> 4)
+							s := int(rs & 0x0F)
+							if s == 0 {
+								if r == 15 {
+									k += 16
+									trailingZRL++
+									continue
+								}
+								runLen := (1 << r) + int(br.readBits(r))
+								eobRun = runLen - 1
+								startedEOB = true
+								if !emittedNZ && trailingZRL == 0 && eobEndedPrev {
+									sm.resetPoints = append(sm.resetPoints, blockIdx)
+								}
+								eobEndedPrev = runLen < 0x7FFF && eobRun == 0
+								break
+							}
+							emittedNZ = true
+							trailingZRL = 0
+							k += r
+							if k > int(si.se) {
+								return sm, nil, 0, formatErr("jpeg", "progressive AC index out of range")
+							}
+							blk[jpegZigzag[k]] = jpegExtend(br.readBits(s), s) << si.al
+							k++
+						}
+						if trailingZRL > 0 {
+							sm.extraZeroRuns = append(sm.extraZeroRuns, jbrdExtraZeroRun{numRuns: trailingZRL, blockIdx: blockIdx})
+						}
+						if !startedEOB {
+							eobEndedPrev = false
+						}
+					}
+				} else {
+					p1 := int32(1) << si.al
+					m1 := -p1
+					k := int(si.ss)
+					if eobRun == 0 {
+						trailingZRL := uint32(0)
+						emittedNZ := false
+						startedEOB := false
+						for k <= int(si.se) {
+							rs, err := br.decodeHuff(aHt)
+							if err != nil {
+								return sm, nil, 0, err
+							}
+							r := int(rs >> 4)
+							s := int(rs & 0x0F)
+							var newVal int32
+							if s != 0 {
+								if s != 1 {
+									return sm, nil, 0, formatErr("jpeg", "invalid progressive refine symbol")
+								}
+								if br.readBits(1) != 0 {
+									newVal = p1
+								} else {
+									newVal = m1
+								}
+								emittedNZ = true
+								trailingZRL = 0
+							} else if r != 15 {
+								runLen := (1 << r) + int(br.readBits(r))
+								eobRun = runLen
+								startedEOB = true
+								if !emittedNZ && trailingZRL == 0 && eobEndedPrev {
+									sm.resetPoints = append(sm.resetPoints, blockIdx)
+								}
+								eobEndedPrev = false
+								break
+							} else {
+								trailingZRL++
+							}
+							for k <= int(si.se) {
+								p := jpegZigzag[k]
+								if blk[p] != 0 {
+									if br.readBits(1) != 0 {
+										if blk[p] > 0 {
+											blk[p] += p1
+										} else {
+											blk[p] += m1
+										}
+									}
+								} else {
+									if r == 0 {
+										if s != 0 {
+											blk[p] = newVal
+										}
+										k++
+										break
+									}
+									r--
+								}
+								k++
+							}
+						}
+						if trailingZRL > 0 {
+							sm.extraZeroRuns = append(sm.extraZeroRuns, jbrdExtraZeroRun{numRuns: trailingZRL, blockIdx: blockIdx})
+						}
+						if !startedEOB {
+							eobEndedPrev = false
+						}
+					}
+					if eobRun > 0 {
+						for ; k <= int(si.se); k++ {
+							p := jpegZigzag[k]
+							if blk[p] != 0 {
+								if br.readBits(1) != 0 {
+									if blk[p] > 0 {
+										blk[p] += p1
+									} else {
+										blk[p] += m1
+									}
+								}
+							}
+						}
+						eobRun--
+						if eobRun == 0 {
+							eobEndedPrev = true
+						}
+					}
+				}
+				blockIdx++
+				mcuIdx++
+				if ri > 0 && mcuIdx%ri == 0 && mcuIdx < mcuW*mcuH {
+					eobRun = 0
+					eobEndedPrev = false
+					if err := consumeRestart(); err != nil {
+						return sm, nil, 0, err
+					}
+				}
+			}
+		}
+	}
+	padBits = append(padBits, br.consumePadBits()...)
+	endPos := br.pos
+	if br.hitMark != 0 && endPos >= startPos+2 {
+		endPos -= 2
+	}
+	return sm, padBits, endPos, nil
+}
+
+// readAllWithLimit 从输入读取器读取全部字节并在超出上限时返回限额错误
+// 入参: r 输入数据读取器, maxBytes 允许读取的最大字节数（0表示不限制）
+// 返回: []byte 读取到的字节切片, error 读取或超限错误
+func readAllWithLimit(r io.Reader, maxBytes uint64) ([]byte, error) {
+	if maxBytes > 0 {
+		lr := io.LimitReader(r, int64(maxBytes)+1)
+		data, err := io.ReadAll(lr)
+		if err != nil {
+			return nil, err
+		}
+		if uint64(len(data)) > maxBytes {
+			return nil, limitErr("input", maxBytes, uint64(len(data)), "input stream exceeds limit")
+		}
+		return data, nil
+	}
+	return io.ReadAll(r)
+}

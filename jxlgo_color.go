@@ -1,0 +1,730 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package jxlgo
+
+import "math"
+
+// forwardOpsinMatrix 保存默认Opsin逆矩阵求逆得到的正向线性sRGB到LMS矩阵
+var forwardOpsinMatrix = func() mat3 {
+	var m mat3
+	for i := range 9 {
+		m[i] = float64(defaultOpsinInverseMatrix.Matrix[i])
+	}
+	inv, _ := mat3Inv(m)
+	return inv
+}()
+
+// mat3 表示按行优先存储的3x3双精度浮点矩阵
+type mat3 [9]float64
+
+// mat3Mul 计算两个3x3矩阵的乘积
+// 入参: a 左操作数矩阵, b 右操作数矩阵
+// 返回: mat3 矩阵乘积结果
+func mat3Mul(a, b mat3) mat3 {
+	var c mat3
+	for r := range 3 {
+		for col := range 3 {
+			c[r*3+col] = a[r*3]*b[col] + a[r*3+1]*b[3+col] + a[r*3+2]*b[6+col]
+		}
+	}
+	return c
+}
+
+// mat3Vec 计算3x3矩阵与三维列向量的乘积
+// 入参: m 3x3变换矩阵, x 向量第一分量, y 向量第二分量, z 向量第三分量
+// 返回: float64 变换后第一分量, float64 变换后第二分量, float64 变换后第三分量
+func mat3Vec(m mat3, x, y, z float64) (float64, float64, float64) {
+	return m[0]*x + m[1]*y + m[2]*z,
+		m[3]*x + m[4]*y + m[5]*z,
+		m[6]*x + m[7]*y + m[8]*z
+}
+
+// mat3Inv 计算3x3矩阵的逆矩阵，奇异矩阵返回false
+// 入参: m 待求逆的3x3矩阵
+// 返回: mat3 逆矩阵, bool 矩阵是否可逆
+func mat3Inv(m mat3) (mat3, bool) {
+	c00 := m[4]*m[8] - m[5]*m[7]
+	c01 := -(m[3]*m[8] - m[5]*m[6])
+	c02 := m[3]*m[7] - m[4]*m[6]
+	c10 := -(m[1]*m[8] - m[2]*m[7])
+	c11 := m[0]*m[8] - m[2]*m[6]
+	c12 := -(m[0]*m[7] - m[1]*m[6])
+	c20 := m[1]*m[5] - m[2]*m[4]
+	c21 := -(m[0]*m[5] - m[2]*m[3])
+	c22 := m[0]*m[4] - m[1]*m[3]
+	det := m[0]*c00 + m[1]*c01 + m[2]*c02
+	if math.Abs(det) < 1e-18 {
+		return mat3{}, false
+	}
+	invDet := 1.0 / det
+	return mat3{
+		c00 * invDet, c10 * invDet, c20 * invDet,
+		c01 * invDet, c11 * invDet, c21 * invDet,
+		c02 * invDet, c12 * invDet, c22 * invDet,
+	}, true
+}
+
+// whitePointXY 根据色彩编码配置返回对应的CIE xy白点色度坐标
+// 入参: ce 色彩编码配置
+// 返回: XYChromaticity 白点色度坐标
+func whitePointXY(ce ColorEncoding) XYChromaticity {
+	switch ce.WhitePoint {
+	case WhitePointD65:
+		return XYChromaticity{X: 0.3127, Y: 0.3290}
+	case WhitePointE:
+		return XYChromaticity{X: 1.0 / 3.0, Y: 1.0 / 3.0}
+	case WhitePointDCI:
+		return XYChromaticity{X: 0.314, Y: 0.351}
+	case WhitePointCustom:
+		return ce.CustomWhite
+	default:
+		return XYChromaticity{X: 0.3127, Y: 0.3290}
+	}
+}
+
+// primariesXY 根据色彩编码配置返回红绿蓝三原色的CIE xy色度坐标
+// 入参: ce 色彩编码配置
+// 返回: XYChromaticity 红色原色坐标, XYChromaticity 绿色原色坐标, XYChromaticity 蓝色原色坐标
+func primariesXY(ce ColorEncoding) (r, g, b XYChromaticity) {
+	switch ce.Primaries {
+	case PrimariesBT2100:
+		return XYChromaticity{0.708, 0.292}, XYChromaticity{0.170, 0.797}, XYChromaticity{0.131, 0.046}
+	case PrimariesP3:
+		return XYChromaticity{0.680, 0.320}, XYChromaticity{0.265, 0.690}, XYChromaticity{0.150, 0.060}
+	case PrimariesCustom:
+		return ce.CustomRed, ce.CustomGreen, ce.CustomBlue
+	default:
+		return XYChromaticity{0.639998686, 0.330010138}, XYChromaticity{0.300003784, 0.600003357}, XYChromaticity{0.150002046, 0.059997204}
+	}
+}
+
+// xyToXYZ 将归一化亮度Y=1的CIE xy色度坐标转换为CIE XYZ三刺激值
+// 入参: p CIE xy色度坐标
+// 返回: float64 X分量, float64 Y分量, float64 Z分量
+func xyToXYZ(p XYChromaticity) (float64, float64, float64) {
+	if math.Abs(p.Y) < 1e-12 {
+		return 0, 1, 0
+	}
+	return p.X / p.Y, 1.0, (1.0 - p.X - p.Y) / p.Y
+}
+
+// rgbToXYZMatrix 根据三原色与白点构建从线性RGB到CIE XYZ的3x3转换矩阵
+// 入参: ce 色彩编码配置
+// 返回: mat3 RGB到XYZ转换矩阵, bool 矩阵是否成功构建
+func rgbToXYZMatrix(ce ColorEncoding) (mat3, bool) {
+	r, g, b := primariesXY(ce)
+	w := whitePointXY(ce)
+	rx, ry, rz := xyToXYZ(r)
+	gx, gy, gz := xyToXYZ(g)
+	bx, by, bz := xyToXYZ(b)
+	wx, wy, wz := xyToXYZ(w)
+	prim := mat3{
+		rx, gx, bx,
+		ry, gy, by,
+		rz, gz, bz,
+	}
+	invPrim, ok := mat3Inv(prim)
+	if !ok {
+		return mat3{}, false
+	}
+	sr, sg, sb := mat3Vec(invPrim, wx, wy, wz)
+	return mat3{
+		sr * rx, sg * gx, sb * bx,
+		sr * ry, sg * gy, sb * by,
+		sr * rz, sg * gz, sb * bz,
+	}, true
+}
+
+// bradfordAdaptMatrix 计算从源白点到目标白点的Bradford色度适应3x3矩阵
+// 入参: srcW 源白点色度坐标, dstW 目标白点色度坐标
+// 返回: mat3 Bradford色度适应矩阵
+func bradfordAdaptMatrix(srcW, dstW XYChromaticity) mat3 {
+	if math.Abs(srcW.X-dstW.X) < 1e-7 && math.Abs(srcW.Y-dstW.Y) < 1e-7 {
+		return mat3{1, 0, 0, 0, 1, 0, 0, 0, 1}
+	}
+	bradford := mat3{
+		0.8951, 0.2664, -0.1614,
+		-0.7502, 1.7135, 0.0367,
+		0.0389, -0.0685, 1.0296,
+	}
+	invBradford, _ := mat3Inv(bradford)
+	sx, sy, sz := xyToXYZ(srcW)
+	dx, dy, dz := xyToXYZ(dstW)
+	sl, sm, ss := mat3Vec(bradford, sx, sy, sz)
+	dl, dm, ds := mat3Vec(bradford, dx, dy, dz)
+	scale := mat3{
+		dl / sl, 0, 0,
+		0, dm / sm, 0,
+		0, 0, ds / ss,
+	}
+	return mat3Mul(invBradford, mat3Mul(scale, bradford))
+}
+
+// linearSRGBToTargetMatrix 计算从线性sRGB到目标色彩编码线性RGB空间的3x3转换矩阵
+// 入参: ce 目标色彩编码配置
+// 返回: mat3 线性sRGB到目标RGB转换矩阵, bool 是否需要执行色域矩阵变换
+func linearSRGBToTargetMatrix(ce ColorEncoding) (mat3, bool) {
+	if ce.ColorSpace == ColorSpaceGray || ce.ColorSpace == ColorSpaceUnknown || ce.ColorSpace == ColorSpaceXYB {
+		return mat3{1, 0, 0, 0, 1, 0, 0, 0, 1}, false
+	}
+	if ce.Primaries == PrimariesSRGB && ce.WhitePoint == WhitePointD65 {
+		return mat3{1, 0, 0, 0, 1, 0, 0, 0, 1}, false
+	}
+	srgbCE := defaultColorEncoding(false)
+	mSRGB, ok1 := rgbToXYZMatrix(srgbCE)
+	mDst, ok2 := rgbToXYZMatrix(ce)
+	if !ok1 || !ok2 {
+		return mat3{1, 0, 0, 0, 1, 0, 0, 0, 1}, false
+	}
+	invDst, ok3 := mat3Inv(mDst)
+	if !ok3 {
+		return mat3{1, 0, 0, 0, 1, 0, 0, 0, 1}, false
+	}
+	adapt := bradfordAdaptMatrix(whitePointXY(srgbCE), whitePointXY(ce))
+	return mat3Mul(invDst, mat3Mul(adapt, mSRGB)), true
+}
+
+// linearToSRGB 将线性光值经IEC 61966-2-1 sRGB光电传递函数转换，负值按奇对称处理
+// 入参: x 线性光样本值
+// 返回: float64 sRGB非线性样本值
+func linearToSRGB(x float64) float64 {
+	if x < 0 {
+		return -linearToSRGB(-x)
+	}
+	if x <= 0.0031308 {
+		return 12.92 * x
+	}
+	return 1.055*math.Pow(x, 1.0/2.4) - 0.055
+}
+
+// srgbToLinear 将sRGB非线性样本值经电光传递函数转换为线性光值，负值按奇对称处理
+// 入参: x sRGB非线性样本值
+// 返回: float64 线性光样本值
+func srgbToLinear(x float64) float64 {
+	if x < 0 {
+		return -srgbToLinear(-x)
+	}
+	if x <= 0.04045 {
+		return x / 12.92
+	}
+	return math.Pow((x+0.055)/1.055, 2.4)
+}
+
+// linearTo709 将线性光值经ITU-R BT.709光电传递函数转换为非线性值
+// 入参: x 线性光样本值
+// 返回: float64 BT.709非线性样本值
+func linearTo709(x float64) float64 {
+	if x < 0.018 {
+		return 4.5 * x
+	}
+	return 1.099*math.Pow(x, 0.45) - 0.099
+}
+
+// linearToPQ 将相对线性光值按目标亮度经ITU-R BT.2100 PQ逆电光函数转换
+// 入参: x 相对线性光样本值, intensityTarget 目标峰值亮度（尼特）
+// 返回: float64 PQ非线性样本值
+func linearToPQ(x, intensityTarget float64) float64 {
+	if x <= 0 {
+		return 0
+	}
+	l := x * intensityTarget / 10000.0
+	if l <= 0 {
+		return 0
+	}
+	const (
+		m1 = 2610.0 / 16384.0
+		m2 = 2523.0 / 32.0
+		c1 = 3424.0 / 4096.0
+		c2 = 2413.0 / 128.0
+		c3 = 2392.0 / 128.0
+	)
+	lm1 := math.Pow(l, m1)
+	return math.Pow((c1+c2*lm1)/(1.0+c3*lm1), m2)
+}
+
+// linearToHLGChannel 对单通道场景线性光值执行ITU-R BT.2100 HLG光电传递函数
+// 入参: x 场景线性光样本值
+// 返回: float64 HLG非线性样本值
+func linearToHLGChannel(x float64) float64 {
+	if x <= 0 {
+		return 0
+	}
+	const (
+		a = 0.17883277
+		b = 1.0 - 4.0*a
+		c = 0.5 - a*0.3358777710018007
+	)
+	if x <= 1.0/12.0 {
+		return math.Sqrt(3.0 * x)
+	}
+	return a*math.Log(12.0*x-b) + c
+}
+
+// applyTransferOETF 按色彩编码配置对线性光平面就地应用目标光电传递函数或伽马编码
+// 入参: rPlane 红色或灰度通道平面, gPlane 绿色通道平面（灰度时可为nil）, bPlane 蓝色通道平面（灰度时可为nil）, ce 目标色彩编码配置, intensityTarget 目标峰值亮度（尼特）
+func applyTransferOETF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, intensityTarget float32) {
+	if ce.WantICC || ce.ColorSpace == ColorSpaceXYB || ce.ColorSpace == ColorSpaceUnknown {
+		return
+	}
+	if !ce.HaveGamma && (ce.TransferFunction == TransferLinear || ce.TransferFunction == TransferUnknown) {
+		return
+	}
+	it := float64(intensityTarget)
+	if it <= 0 {
+		it = 255.0
+	}
+	n := len(rPlane)
+	if !ce.HaveGamma && ce.TransferFunction == TransferHLG {
+		gamma := 1.2 * math.Pow(1.111, math.Log2(it/1000.0))
+		invGamma := 1.0 / gamma
+		if gPlane != nil && bPlane != nil {
+			for i := range n {
+				r := float64(rPlane[i])
+				g := float64(gPlane[i])
+				b := float64(bPlane[i])
+				y := 0.2627*r + 0.6780*g + 0.0593*b
+				if y > 0 {
+					s := math.Pow(y, invGamma-1.0)
+					r *= s
+					g *= s
+					b *= s
+				}
+				rPlane[i] = float32(linearToHLGChannel(r))
+				gPlane[i] = float32(linearToHLGChannel(g))
+				bPlane[i] = float32(linearToHLGChannel(b))
+			}
+			return
+		}
+		for i := range n {
+			v := float64(rPlane[i])
+			if v > 0 {
+				v = math.Pow(v, invGamma)
+			}
+			rPlane[i] = float32(linearToHLGChannel(v))
+		}
+		return
+	}
+	applyCh := func(plane []float32) {
+		if plane == nil {
+			return
+		}
+		if ce.HaveGamma {
+			gExp := ce.Gamma
+			for i, v := range plane {
+				fv := float64(v)
+				if fv < 0 {
+					plane[i] = float32(-math.Pow(-fv, gExp))
+				} else {
+					plane[i] = float32(math.Pow(fv, gExp))
+				}
+			}
+			return
+		}
+		switch ce.TransferFunction {
+		case TransferSRGB:
+			for i, v := range plane {
+				plane[i] = float32(linearToSRGB(float64(v)))
+			}
+		case Transfer709:
+			for i, v := range plane {
+				plane[i] = float32(linearTo709(float64(v)))
+			}
+		case TransferPQ:
+			for i, v := range plane {
+				plane[i] = float32(linearToPQ(float64(v), it))
+			}
+		case TransferDCI:
+			const inv26 = 1.0 / 2.6
+			for i, v := range plane {
+				fv := float64(v)
+				if fv < 0 {
+					plane[i] = float32(-math.Pow(-fv, inv26))
+				} else {
+					plane[i] = float32(math.Pow(fv, inv26))
+				}
+			}
+		}
+	}
+	applyCh(rPlane)
+	applyCh(gPlane)
+	applyCh(bPlane)
+}
+
+// xybToLinearSRGB 使用Opsin逆矩阵将XYB三通道平面就地转换为线性sRGB平面
+// 入参: xPlane 输入X及输出R平面, yPlane 输入Y及输出G平面, bPlane 输入B及输出B平面, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）
+func xybToLinearSRGB(xPlane, yPlane, bPlane []float32, oim OpsinInverseMatrix, intensityTarget float32) {
+	it := float64(intensityTarget)
+	if it <= 0 {
+		it = 255.0
+	}
+	itScale := 255.0 / it
+	b0 := float64(oim.OpsinBias[0])
+	b1 := float64(oim.OpsinBias[1])
+	b2 := float64(oim.OpsinBias[2])
+	cb0 := math.Cbrt(b0)
+	cb1 := math.Cbrt(b1)
+	cb2 := math.Cbrt(b2)
+	m00, m01, m02 := float64(oim.Matrix[0]), float64(oim.Matrix[1]), float64(oim.Matrix[2])
+	m10, m11, m12 := float64(oim.Matrix[3]), float64(oim.Matrix[4]), float64(oim.Matrix[5])
+	m20, m21, m22 := float64(oim.Matrix[6]), float64(oim.Matrix[7]), float64(oim.Matrix[8])
+	n := len(xPlane)
+	for i := range n {
+		x := float64(xPlane[i])
+		y := float64(yPlane[i])
+		b := float64(bPlane[i])
+		lg := (y + x) - cb0
+		mg := (y - x) - cb1
+		sg := b - cb2
+		lm := (lg*lg*lg + b0) * itScale
+		mm := (mg*mg*mg + b1) * itScale
+		sm := (sg*sg*sg + b2) * itScale
+		xPlane[i] = float32(m00*lm + m01*mm + m02*sm)
+		yPlane[i] = float32(m10*lm + m11*mm + m12*sm)
+		bPlane[i] = float32(m20*lm + m21*mm + m22*sm)
+	}
+}
+
+// linearSRGBToXYB 将线性sRGB三通道平面正向转换为XYB色彩空间平面
+// 入参: rPlane 线性红色平面, gPlane 线性绿色平面, bPlane 线性蓝色平面, intensityTarget 目标峰值亮度（尼特）
+// 返回: []float32 X通道平面, []float32 Y通道平面, []float32 B通道平面
+func linearSRGBToXYB(rPlane, gPlane, bPlane []float32, intensityTarget float32) (xPlane, yPlane, bOut []float32) {
+	it := float64(intensityTarget)
+	if it <= 0 {
+		it = 255.0
+	}
+	scale := it / 255.0
+	b0 := float64(defaultOpsinInverseMatrix.OpsinBias[0])
+	b1 := float64(defaultOpsinInverseMatrix.OpsinBias[1])
+	b2 := float64(defaultOpsinInverseMatrix.OpsinBias[2])
+	cb0 := math.Cbrt(b0)
+	cb1 := math.Cbrt(b1)
+	cb2 := math.Cbrt(b2)
+	m := forwardOpsinMatrix
+	n := len(rPlane)
+	xPlane = make([]float32, n)
+	yPlane = make([]float32, n)
+	bOut = make([]float32, n)
+	for i := range n {
+		r := float64(rPlane[i]) * scale
+		g := float64(gPlane[i]) * scale
+		b := float64(bPlane[i]) * scale
+		lm := m[0]*r + m[1]*g + m[2]*b - b0
+		mm := m[3]*r + m[4]*g + m[5]*b - b1
+		sm := m[6]*r + m[7]*g + m[8]*b - b2
+		lg := math.Cbrt(lm) + cb0
+		mg := math.Cbrt(mm) + cb1
+		sg := math.Cbrt(sm) + cb2
+		xPlane[i] = float32(0.5 * (lg - mg))
+		yPlane[i] = float32(0.5 * (lg + mg))
+		bOut[i] = float32(sg)
+	}
+	return xPlane, yPlane, bOut
+}
+
+// ycbcrToRGB 将JXL内部Cb、Y、Cr平面就地转换为R、G、B平面
+// 入参: cbPlane 输入Cb及输出R平面, yPlane 输入Y及输出G平面, crPlane 输入Cr及输出B平面
+func ycbcrToRGB(cbPlane, yPlane, crPlane []float32) {
+	const bias = 128.0 / 255.0
+	n := len(yPlane)
+	for i := range n {
+		cb := float64(cbPlane[i])
+		y := float64(yPlane[i]) + bias
+		cr := float64(crPlane[i])
+		r := y + 1.402*cr
+		g := y - 0.344136*cb - 0.714136*cr
+		b := y + 1.772*cb
+		cbPlane[i] = float32(r)
+		yPlane[i] = float32(g)
+		crPlane[i] = float32(b)
+	}
+}
+
+// bt709ToLinear 将ITU-R BT.709非线性样本值转换为线性光值
+// 入参: x BT.709非线性样本值
+// 返回: float64 线性光样本值
+func bt709ToLinear(x float64) float64 {
+	if x < 0.081 {
+		return x / 4.5
+	}
+	return math.Pow((x+0.099)/1.099, 1.0/0.45)
+}
+
+// pqToLinear 将ITU-R BT.2100 PQ非线性样本值按目标亮度转换为相对线性光值
+// 入参: x PQ非线性样本值, intensityTarget 目标峰值亮度（尼特）
+// 返回: float64 相对线性光样本值
+func pqToLinear(x, intensityTarget float64) float64 {
+	if x <= 0 {
+		return 0
+	}
+	const (
+		m1 = 2610.0 / 16384.0
+		m2 = 2523.0 / 32.0
+		c1 = 3424.0 / 4096.0
+		c2 = 2413.0 / 128.0
+		c3 = 2392.0 / 128.0
+	)
+	xp := math.Pow(x, 1.0/m2)
+	num := xp - c1
+	if num <= 0 {
+		return 0
+	}
+	den := c2 - c3*xp
+	if den <= 0 {
+		return 10000.0 / intensityTarget
+	}
+	return math.Pow(num/den, 1.0/m1) * 10000.0 / intensityTarget
+}
+
+// hlgChannelToScene 将单通道HLG非线性样本值经逆OETF转换为场景线性光值
+// 入参: x HLG非线性样本值
+// 返回: float64 场景线性光样本值
+func hlgChannelToScene(x float64) float64 {
+	if x <= 0 {
+		return 0
+	}
+	const (
+		a = 0.17883277
+		b = 1.0 - 4.0*a
+		c = 0.5 - a*0.3358777710018007
+	)
+	if x <= 0.5 {
+		return x * x / 3.0
+	}
+	return (math.Exp((x-c)/a) + b) / 12.0
+}
+
+// applyTransferEOTF 按色彩编码配置对非线性RGB平面就地应用电光传递函数转换为线性光
+// 入参: rPlane 红色通道平面, gPlane 绿色通道平面, bPlane 蓝色通道平面, ce 源色彩编码配置, intensityTarget 目标峰值亮度（尼特）
+func applyTransferEOTF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, intensityTarget float32) {
+	if ce.ColorSpace == ColorSpaceXYB || ce.ColorSpace == ColorSpaceUnknown {
+		return
+	}
+	if !ce.WantICC && !ce.HaveGamma && (ce.TransferFunction == TransferLinear || ce.TransferFunction == TransferUnknown) {
+		return
+	}
+	it := float64(intensityTarget)
+	if it <= 0 {
+		it = 255.0
+	}
+	n := len(rPlane)
+	if !ce.WantICC && !ce.HaveGamma && ce.TransferFunction == TransferHLG {
+		gamma := 1.2 * math.Pow(1.111, math.Log2(it/1000.0))
+		for i := range n {
+			r := hlgChannelToScene(float64(rPlane[i]))
+			g := hlgChannelToScene(float64(gPlane[i]))
+			b := hlgChannelToScene(float64(bPlane[i]))
+			y := 0.2627*r + 0.6780*g + 0.0593*b
+			if y > 0 {
+				s := math.Pow(y, gamma-1.0)
+				r *= s
+				g *= s
+				b *= s
+			}
+			rPlane[i] = float32(r)
+			gPlane[i] = float32(g)
+			bPlane[i] = float32(b)
+		}
+		return
+	}
+	applyCh := func(plane []float32) {
+		if ce.WantICC {
+			for i, v := range plane {
+				plane[i] = float32(srgbToLinear(float64(v)))
+			}
+			return
+		}
+		if ce.HaveGamma && ce.Gamma > 0 {
+			invG := 1.0 / ce.Gamma
+			for i, v := range plane {
+				fv := float64(v)
+				if fv < 0 {
+					plane[i] = float32(-math.Pow(-fv, invG))
+				} else {
+					plane[i] = float32(math.Pow(fv, invG))
+				}
+			}
+			return
+		}
+		switch ce.TransferFunction {
+		case TransferSRGB:
+			for i, v := range plane {
+				plane[i] = float32(srgbToLinear(float64(v)))
+			}
+		case Transfer709:
+			for i, v := range plane {
+				plane[i] = float32(bt709ToLinear(float64(v)))
+			}
+		case TransferPQ:
+			for i, v := range plane {
+				plane[i] = float32(pqToLinear(float64(v), it))
+			}
+		case TransferDCI:
+			for i, v := range plane {
+				fv := float64(v)
+				if fv < 0 {
+					plane[i] = float32(-math.Pow(-fv, 2.6))
+				} else {
+					plane[i] = float32(math.Pow(fv, 2.6))
+				}
+			}
+		}
+	}
+	applyCh(rPlane)
+	applyCh(gPlane)
+	applyCh(bPlane)
+}
+
+// rasterToXYBPlanes 将Raster颜色通道经线性化与色域适配转换为XYB三通道平面
+// 入参: raster 源光栅图像, ce 源色彩编码配置, intensityTarget 目标峰值亮度（尼特）
+// 返回: []float32 X通道平面, []float32 Y通道平面, []float32 B通道平面
+func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, intensityTarget float32) (xPlane, yPlane, bPlane []float32) {
+	n := raster.Width * raster.Height
+	r := make([]float32, n)
+	g := make([]float32, n)
+	b := make([]float32, n)
+	if raster.ColorChannels == 1 {
+		copy(r, raster.Planes[0])
+		copy(g, raster.Planes[0])
+		copy(b, raster.Planes[0])
+	} else {
+		copy(r, raster.Planes[0])
+		copy(g, raster.Planes[1])
+		copy(b, raster.Planes[2])
+	}
+	if ce.ColorSpace == ColorSpaceXYB {
+		return r, g, b
+	}
+	applyTransferEOTF(r, g, b, ce, intensityTarget)
+	if !ce.WantICC && raster.ColorChannels >= 3 {
+		if m, need := linearSRGBToTargetMatrix(ce); need {
+			if invM, ok := mat3Inv(m); ok {
+				for i := range n {
+					lr, lg, lb := mat3Vec(invM, float64(r[i]), float64(g[i]), float64(b[i]))
+					r[i] = float32(lr)
+					g[i] = float32(lg)
+					b[i] = float32(lb)
+				}
+			}
+		}
+	}
+	return linearSRGBToXYB(r, g, b, intensityTarget)
+}
+
+// applyXYBToTargetColor 将解码得到的XYB平面就地转换至码流头指定的目标色彩空间与传递特性
+// 入参: planes 通道平面切片, hdr 码流头配置
+func applyXYBToTargetColor(planes [][]float32, hdr *codestreamHeader) {
+	if len(planes) < 3 {
+		return
+	}
+	ce := hdr.colorEncoding
+	if !ce.WantICC && ce.ColorSpace == ColorSpaceXYB {
+		return
+	}
+	xybToLinearSRGB(planes[0], planes[1], planes[2], hdr.opsinMatrix, hdr.toneMapping.IntensityTarget)
+	if ce.WantICC {
+		return
+	}
+	if ce.ColorSpace == ColorSpaceGray {
+		applyTransferOETF(planes[1], nil, nil, ce, hdr.toneMapping.IntensityTarget)
+		copy(planes[0], planes[1])
+		return
+	}
+	if m, need := linearSRGBToTargetMatrix(ce); need {
+		n := len(planes[0])
+		for i := range n {
+			r, g, b := mat3Vec(m, float64(planes[0][i]), float64(planes[1][i]), float64(planes[2][i]))
+			planes[0][i] = float32(r)
+			planes[1][i] = float32(g)
+			planes[2][i] = float32(b)
+		}
+	}
+	applyTransferOETF(planes[0], planes[1], planes[2], ce, hdr.toneMapping.IntensityTarget)
+}
+
+// applyOrientationPlane 按EXIF方向对浮点通道平面执行翻转或旋转变换
+// 入参: src 源浮点通道平面, w 源平面宽度, h 源平面高度, ori 目标方向枚举
+// 返回: []float32 变换后的浮点平面, int 变换后宽度, int 变换后高度
+func applyOrientationPlane(src []float32, w, h int, ori Orientation) ([]float32, int, int) {
+	if ori <= OrientationIdentity || ori > OrientationRotate90CCW {
+		return src, w, h
+	}
+	dstW, dstH := w, h
+	if ori >= OrientationTranspose {
+		dstW, dstH = h, w
+	}
+	dst := make([]float32, dstW*dstH)
+	for y := range h {
+		rowOff := y * w
+		for x := range w {
+			var dx, dy int
+			switch ori {
+			case OrientationFlipHorizontal:
+				dx, dy = w-1-x, y
+			case OrientationRotate180:
+				dx, dy = w-1-x, h-1-y
+			case OrientationFlipVertical:
+				dx, dy = x, h-1-y
+			case OrientationTranspose:
+				dx, dy = y, x
+			case OrientationRotate90CW:
+				dx, dy = h-1-y, x
+			case OrientationAntiTranspose:
+				dx, dy = h-1-y, w-1-x
+			case OrientationRotate90CCW:
+				dx, dy = y, w-1-x
+			}
+			dst[dy*dstW+dx] = src[rowOff+x]
+		}
+	}
+	return dst, dstW, dstH
+}
+
+// applyOrientationIntPlane 按EXIF方向对整型通道平面执行翻转或旋转变换
+// 入参: src 源整型通道平面, w 源平面宽度, h 源平面高度, ori 目标方向枚举
+// 返回: []int32 变换后的整型平面, int 变换后宽度, int 变换后高度
+func applyOrientationIntPlane(src []int32, w, h int, ori Orientation) ([]int32, int, int) {
+	if ori <= OrientationIdentity || ori > OrientationRotate90CCW {
+		return src, w, h
+	}
+	dstW, dstH := w, h
+	if ori >= OrientationTranspose {
+		dstW, dstH = h, w
+	}
+	dst := make([]int32, dstW*dstH)
+	for y := range h {
+		rowOff := y * w
+		for x := range w {
+			var dx, dy int
+			switch ori {
+			case OrientationFlipHorizontal:
+				dx, dy = w-1-x, y
+			case OrientationRotate180:
+				dx, dy = w-1-x, h-1-y
+			case OrientationFlipVertical:
+				dx, dy = x, h-1-y
+			case OrientationTranspose:
+				dx, dy = y, x
+			case OrientationRotate90CW:
+				dx, dy = h-1-y, x
+			case OrientationAntiTranspose:
+				dx, dy = h-1-y, w-1-x
+			case OrientationRotate90CCW:
+				dx, dy = y, w-1-x
+			}
+			dst[dy*dstW+dx] = src[rowOff+x]
+		}
+	}
+	return dst, dstW, dstH
+}

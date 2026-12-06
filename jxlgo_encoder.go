@@ -1,0 +1,1115 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package jxlgo
+
+import (
+	"context"
+	"image"
+	"io"
+	"math"
+)
+
+// Encode 将标准库image.Image编码为JXL并写入w
+// 入参: w 输出写入器, m 标准库图像, opts 编码选项
+// 返回: error 编码或写入错误
+func Encode(w io.Writer, m image.Image, opts *EncodeOptions) error {
+	return EncodeContext(context.Background(), w, m, opts)
+}
+
+// EncodeContext 使用Context将标准库image.Image编码为JXL并写入w
+// 入参: ctx 取消与超时控制Context, w 输出写入器, m 标准库图像, opts 编码选项
+// 返回: error 编码或写入错误
+func EncodeContext(ctx context.Context, w io.Writer, m image.Image, opts *EncodeOptions) error {
+	r, err := RasterFromImage(m)
+	if err != nil {
+		return err
+	}
+	return EncodeRaster(ctx, w, r, opts)
+}
+
+// EncodeRaster 将高精度Raster编码为JXL裸码流或容器并写入w
+// 入参: ctx 取消与超时控制Context, w 输出写入器, raster 待编码光栅图像, opts 编码选项
+// 返回: error 编码或写入错误
+func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *EncodeOptions) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || raster == nil {
+		return formatErr("encoder", "nil writer or raster")
+	}
+	if raster.Width <= 0 || raster.Height <= 0 {
+		return formatErr("encoder", "invalid raster dimensions")
+	}
+	var o EncodeOptions
+	if opts != nil {
+		o = *opts
+	}
+	if err := checkLimitsPixels(o.Limits, uint64(raster.Width), uint64(raster.Height)); err != nil {
+		return err
+	}
+	useModular := shouldUseModular(raster, o)
+	var cs []byte
+	var err error
+	if useModular {
+		cs, err = encodeModularCodestream(ctx, raster, o)
+	} else {
+		cs, err = encodeVarDCTCodestream(ctx, raster, o)
+	}
+	if err != nil {
+		return err
+	}
+	return writeEncodedOutput(w, cs, nil, o)
+}
+
+// EncodeAnimation 将多帧动画或图层序列编码为JXL裸码流或容器并写入w
+// 入参: ctx 取消与超时控制Context, w 输出写入器, anim 待编码动画序列, opts 编码选项
+// 返回: error 编码或写入错误
+func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *EncodeOptions) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || anim == nil || len(anim.Frames) == 0 {
+		return formatErr("encoder", "nil writer or empty animation")
+	}
+	var o EncodeOptions
+	if opts != nil {
+		o = *opts
+	}
+	rasters := make([]*Raster, len(anim.Frames))
+	for i, f := range anim.Frames {
+		if f.Raster != nil {
+			rasters[i] = f.Raster
+		} else if f.Image != nil {
+			r, err := RasterFromImage(f.Image)
+			if err != nil {
+				return err
+			}
+			rasters[i] = r
+		} else {
+			return formatErrf("encoder", "frame %d has neither Raster nor Image", i)
+		}
+	}
+	canvasW := anim.Info.Width
+	canvasH := anim.Info.Height
+	if canvasW <= 0 || canvasH <= 0 {
+		canvasW = rasters[0].Width
+		canvasH = rasters[0].Height
+	}
+	if err := checkLimitsPixels(o.Limits, uint64(canvasW), uint64(canvasH)); err != nil {
+		return err
+	}
+	useModular := shouldUseModular(rasters[0], o)
+	hdr := buildCodestreamHeaderFromRaster(rasters[0], o, !useModular)
+	hdr.width = uint32(canvasW)
+	hdr.height = uint32(canvasH)
+	if len(anim.Frames) > 1 || anim.Info.HaveAnimation {
+		hdr.haveAnimation = true
+		hdr.animation = anim.Info.Animation
+		if hdr.animation.TPSNumerator == 0 {
+			hdr.animation.TPSNumerator = 100
+		}
+		if hdr.animation.TPSDenominator == 0 {
+			hdr.animation.TPSDenominator = 1
+		}
+	}
+	bw := newBitWriter(canvasW*canvasH + 512)
+	if err := writeCodestreamHeader(bw, hdr); err != nil {
+		return err
+	}
+	if hdr.havePreview && o.Preview != nil {
+		if err := writePreviewFrame(ctx, bw, o.Preview, hdr, useModular, o); err != nil {
+			return err
+		}
+	}
+	var idxEntries []FrameIndexEntry
+	var prevOffset uint64
+	for i, f := range anim.Frames {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		bw.zeroPadToByte()
+		frameOffset := uint64(len(bw.data))
+		r := rasters[i]
+		isLast := i == len(anim.Frames)-1
+		haveCrop := f.X0 != 0 || f.Y0 != 0 || r.Width != canvasW || r.Height != canvasH
+		blend := f.Blend
+		nextNeedsRef := false
+		if !isLast {
+			nf := anim.Frames[i+1]
+			nr := rasters[i+1]
+			nCrop := nf.X0 != 0 || nf.Y0 != 0 || nr.Width != canvasW || nr.Height != canvasH
+			if nCrop || nf.Blend.Mode != BlendReplace {
+				nextNeedsRef = true
+			}
+		}
+		if (haveCrop || blend.Mode != BlendReplace) && blend.Source == 0 && i > 0 {
+			blend.Source = 1
+		}
+		saveRef := uint8(0)
+		if nextNeedsRef {
+			saveRef = 1
+		}
+		fh := buildFrameHeaderForRaster(r, hdr, o, useModular, isLast, f.Duration, f.Timecode, f.Name, blend, haveCrop, int32(f.X0), int32(f.Y0), saveRef)
+		var sections [][]byte
+		var err error
+		if useModular {
+			encRaster := r
+			if fh.upsampling > 1 {
+				encRaster = downsampleRaster(r, int(fh.upsampling))
+			}
+			chans := rasterToModularChannels(encRaster, hdr.bitDepth)
+			mcfg := buildModularEncodeConfig(encRaster, hdr, o)
+			sections, err = encodeModularFrameSections(ctx, chans, encRaster.Width, encRaster.Height, fh.groupSizeShift, mcfg, fh, hdr, nil, o.Workers)
+		} else {
+			encRaster := r
+			if fh.upsampling > 1 {
+				encRaster = downsampleRaster(r, int(fh.upsampling))
+			}
+			sections, _, err = encodeVarDCTFrameData(ctx, encRaster, hdr, fh, o, nil)
+		}
+		if err != nil {
+			return err
+		}
+		if err := writeFrameWithSections(bw, fh, hdr, sections, o.CenterFirst); err != nil {
+			return err
+		}
+		if o.IncludeIndex && hdr.haveAnimation {
+			delta := frameOffset - prevOffset
+			idxEntries = append(idxEntries, FrameIndexEntry{
+				OffsetDelta: delta,
+				Duration:    uint64(f.Duration),
+				FrameCount:  1,
+			})
+			prevOffset = frameOffset
+		}
+	}
+	var fi *FrameIndex
+	if o.IncludeIndex && hdr.haveAnimation && len(idxEntries) > 0 {
+		fi = &FrameIndex{
+			TNum:    hdr.animation.TPSNumerator,
+			TDen:    hdr.animation.TPSDenominator,
+			Entries: idxEntries,
+		}
+	}
+	return writeEncodedOutput(w, bw.bytes(), fi, o)
+}
+
+// shouldUseModular 根据光栅图像属性与编码选项判断是否应选用Modular编码模式
+// 入参: raster 待编码光栅图像, opts 编码选项
+// 返回: bool 是否使用Modular模式
+func shouldUseModular(raster *Raster, opts EncodeOptions) bool {
+	if opts.Lossless || opts.Modular {
+		return true
+	}
+	if opts.Quality >= 100 && opts.Distance == 0 {
+		return true
+	}
+	if raster.ColorChannels != 1 && raster.ColorChannels != 3 {
+		return true
+	}
+	ce := raster.ColorEncoding
+	if opts.ColorEncoding != nil {
+		ce = *opts.ColorEncoding
+	}
+	if ce.ColorSpace == ColorSpaceUnknown || ce.ColorSpace == ColorSpaceXYB {
+		return true
+	}
+	for _, ec := range raster.ExtraChannels {
+		if ec.Type == ExtraChannelBlack {
+			return true
+		}
+	}
+	return false
+}
+
+// writeEncodedOutput 按选项决定输出JXL裸码流或ISOBMFF容器并写入目标写入器
+// 入参: w 输出写入器, cs 编码后的JXL裸码流, frameIdx 动画帧索引表, o 编码选项
+// 返回: error 封装或写入错误
+func writeEncodedOutput(w io.Writer, cs []byte, frameIdx *FrameIndex, o EncodeOptions) error {
+	out := cs
+	needContainer := o.Format == FormatContainer ||
+		len(o.Exif) > 0 ||
+		len(o.Exifs) > 0 ||
+		len(o.XML) > 0 ||
+		len(o.JUMBF) > 0 ||
+		frameIdx != nil ||
+		o.GainMap != nil ||
+		len(o.ExtraBoxes) > 0 ||
+		o.PartialCodestreamSize > 0 ||
+		(o.Level != 0 && o.Level != 5)
+	if needContainer {
+		var err error
+		out, err = buildContainer(cs, o.Level, o.Exif, o.ExifTIFFOffset, o.Exifs, o.XML, o.JUMBF, frameIdx, o.GainMap, nil, o.ExtraBoxes, o.CompressMeta, o.PartialCodestreamSize, 0)
+		if err != nil {
+			return err
+		}
+	}
+	_, err := w.Write(out)
+	return err
+}
+
+// writeBlendingInfo 将帧或扩展通道的混合信息按JXL码流语法写入位写入器
+// 入参: bw 目标位写入器, bi 混合配置信息, numExtra 扩展通道数量, fullFrame 是否覆盖完整画布, isMain 是否为主色彩通道混合信息, resetsCanvas 是否重置画布
+// 返回: error 编码写入错误
+func writeBlendingInfo(bw *bitWriter, bi BlendingInfo, numExtra int, fullFrame, isMain, resetsCanvas bool) error {
+	if err := bw.writeU32(uint32(bi.Mode), 0, 0, 1, 0, 2, 0, 3, 2); err != nil {
+		return err
+	}
+	if isMain {
+		resetsCanvas = fullFrame && bi.Mode == BlendReplace
+	}
+	extra := numExtra > 0
+	if extra && (bi.Mode == BlendBlend || bi.Mode == BlendMulAdd) {
+		if err := bw.writeU32(bi.AlphaChannel, 0, 0, 1, 0, 2, 0, 3, 3); err != nil {
+			return err
+		}
+	}
+	if (extra && (bi.Mode == BlendBlend || bi.Mode == BlendMulAdd)) || bi.Mode == BlendMul {
+		bw.writeBool(bi.Clamp)
+	}
+	if !resetsCanvas {
+		bw.writeBits(uint64(bi.Source), 2)
+	}
+	return nil
+}
+
+// resolveGroupSizeShift 根据编码选项解析帧分组尺寸位移值
+// 入参: opts 编码选项
+// 返回: uint8 分组尺寸位移值
+func resolveGroupSizeShift(opts EncodeOptions) uint8 {
+	if opts.GroupSize > 0 {
+		switch {
+		case opts.GroupSize <= 128:
+			return 0
+		case opts.GroupSize <= 256:
+			return 1
+		case opts.GroupSize <= 512:
+			return 2
+		default:
+			return 3
+		}
+	}
+	if opts.GroupSizeShift > 0 && opts.GroupSizeShift <= 3 {
+		return uint8(opts.GroupSizeShift)
+	}
+	return 1
+}
+
+// resolveUpsampling 将上采样倍率规范化为JXL支持的1、2、4或8倍
+// 入参: u 原始上采样倍率
+// 返回: uint32 规范化后的上采样倍率
+func resolveUpsampling(u uint32) uint32 {
+	switch u {
+	case 2, 4, 8:
+		return u
+	default:
+		return 1
+	}
+}
+
+// buildCodestreamHeaderFromRaster 根据光栅图像与编码选项构建JXL码流头
+// 入参: raster 源光栅图像, opts 编码选项, xyb 是否采用XYB内部色彩编码
+// 返回: *codestreamHeader 构建好的码流头
+func buildCodestreamHeaderFromRaster(raster *Raster, opts EncodeOptions, xyb bool) *codestreamHeader {
+	bd := raster.BitDepth
+	if opts.BitDepth.BitsPerSample > 0 {
+		bd = opts.BitDepth
+	}
+	if bd.BitsPerSample == 0 {
+		bd.BitsPerSample = 8
+	}
+	ce := raster.ColorEncoding
+	if opts.ColorEncoding != nil {
+		ce = *opts.ColorEncoding
+	}
+	if raster.ColorChannels == 1 {
+		ce.ColorSpace = ColorSpaceGray
+	}
+	icc := raster.ICCProfile
+	if len(opts.ICCProfile) > 0 {
+		icc = opts.ICCProfile
+	}
+	if len(icc) > 0 {
+		ce.WantICC = true
+	}
+	tm := ToneMapping{IntensityTarget: 255.0}
+	if opts.ToneMapping != nil {
+		tm = *opts.ToneMapping
+	}
+	ori := opts.Orientation
+	if ori == 0 {
+		ori = OrientationIdentity
+	}
+	om := defaultOpsinInverseMatrix
+	if opts.OpsinInverseMatrix != nil {
+		om = *opts.OpsinInverseMatrix
+	}
+	mod16 := !bd.FloatSample && bd.BitsPerSample <= 12
+	for _, ec := range raster.ExtraChannels {
+		if ec.BitDepth.FloatSample || ec.BitDepth.BitsPerSample > 12 {
+			mod16 = false
+		}
+	}
+	hdr := &codestreamHeader{
+		width:         uint32(raster.Width),
+		height:        uint32(raster.Height),
+		orientation:   ori,
+		bitDepth:      bd,
+		modular16Bit:  mod16,
+		extraChannels: append([]ExtraChannelInfo(nil), raster.ExtraChannels...),
+		xybEncoded:    xyb,
+		colorEncoding: ce,
+		toneMapping:   tm,
+		opsinMatrix:   om,
+		up2Weights:    defaultUp2Weights,
+		up4Weights:    defaultUp4Weights,
+		up8Weights:    defaultUp8Weights,
+		iccProfile:    icc,
+	}
+	if opts.IntrinsicWidth > 0 && opts.IntrinsicHeight > 0 {
+		hdr.haveIntrSize = true
+		hdr.intrWidth = uint32(opts.IntrinsicWidth)
+		hdr.intrHeight = uint32(opts.IntrinsicHeight)
+	}
+	if opts.Preview != nil && opts.Preview.Width > 0 && opts.Preview.Height > 0 {
+		hdr.havePreview = true
+		hdr.preview = PreviewHeader{
+			Width:  uint32(opts.Preview.Width),
+			Height: uint32(opts.Preview.Height),
+		}
+	}
+	return hdr
+}
+
+// buildFrameHeaderForRaster 根据光栅图像、码流头与编码参数构建JXL帧头
+// 入参: raster 当前帧光栅图像, hdr 码流头, opts 编码选项, useModular 是否采用Modular模式, isLast 是否为最后一帧, duration 帧持续时间, timecode 帧时间码, name 帧名称, blend 混合信息, haveCrop 是否启用裁剪偏移, x0 水平偏移坐标, y0 垂直偏移坐标, saveRef 保存为参考帧槽位索引
+// 返回: *frameHeader 构建好的帧头
+func buildFrameHeaderForRaster(
+	raster *Raster,
+	hdr *codestreamHeader,
+	opts EncodeOptions,
+	useModular bool,
+	isLast bool,
+	duration, timecode uint32,
+	name string,
+	blend BlendingInfo,
+	haveCrop bool,
+	x0, y0 int32,
+	saveRef uint8,
+) *frameHeader {
+	up := resolveUpsampling(opts.Upsampling)
+	numExtra := len(hdr.extraChannels)
+	ecUp := make([]uint32, numExtra)
+	ecBlend := make([]BlendingInfo, numExtra)
+	for i := range numExtra {
+		ecUp[i] = up
+		ecBlend[i] = blend
+	}
+	gsShift := uint8(1)
+	if useModular {
+		gsShift = resolveGroupSizeShift(opts)
+	}
+	fh := &frameHeader{
+		frameType:       FrameRegular,
+		encoding:        EncodingVarDCT,
+		upsampling:      up,
+		ecUpsampling:    ecUp,
+		groupSizeShift:  gsShift,
+		xQMScale:        3,
+		bQMScale:        2,
+		passes:          PassesInfo{NumPasses: 1},
+		haveCrop:        haveCrop,
+		x0:              x0,
+		y0:              y0,
+		width:           uint32(raster.Width),
+		height:          uint32(raster.Height),
+		blendingInfo:    blend,
+		ecBlendingInfo:  ecBlend,
+		duration:        duration,
+		timecode:        timecode,
+		isLast:          isLast,
+		saveAsReference: saveRef,
+		name:            name,
+		restoration:     defaultRestorationFilter(),
+	}
+	if useModular {
+		fh.encoding = EncodingModular
+		fh.xQMScale = 2
+		fh.restoration.Gaborish = false
+		fh.restoration.EPFIters = 0
+		if opts.RestorationFilter != nil {
+			fh.restoration = *opts.RestorationFilter
+		}
+		return fh
+	}
+	if opts.RestorationFilter != nil {
+		fh.restoration = *opts.RestorationFilter
+	} else {
+		dist := distanceFromOptions(opts)
+		if dist < 0.5 {
+			fh.flags |= FlagSkipAdaptiveLFSmoothing
+			fh.restoration.Gaborish = false
+			fh.restoration.EPFIters = 0
+		} else if dist < 0.8 {
+			fh.restoration.Gaborish = true
+			fh.restoration.EPFIters = 0
+		} else {
+			fh.restoration.Gaborish = true
+			fh.restoration.EPFIters = 2
+		}
+	}
+	if opts.Progressive {
+		fh.passes = PassesInfo{
+			NumPasses:  3,
+			NumDS:      1,
+			Shift:      []uint8{2, 1, 0},
+			Downsample: []uint32{2},
+			LastPass:   []uint32{0},
+		}
+	}
+	return fh
+}
+
+// downsampleRaster 使用块均值法对光栅图像各平面进行整数倍下采样
+// 入参: src 源光栅图像, factor 下采样倍率
+// 返回: *Raster 下采样后的光栅图像
+func downsampleRaster(src *Raster, factor int) *Raster {
+	if factor <= 1 {
+		return src
+	}
+	dw := (src.Width + factor - 1) / factor
+	dh := (src.Height + factor - 1) / factor
+	total := len(src.Planes)
+	planes := make([][]float32, total)
+	for c := range total {
+		sp := src.Planes[c]
+		dp := make([]float32, dw*dh)
+		for y := range dh {
+			sy0 := y * factor
+			sy1 := min(sy0+factor, src.Height)
+			for x := range dw {
+				sx0 := x * factor
+				sx1 := min(sx0+factor, src.Width)
+				var sum float64
+				cnt := 0
+				for sy := sy0; sy < sy1; sy++ {
+					row := sp[sy*src.Width:]
+					for sx := sx0; sx < sx1; sx++ {
+						sum += float64(row[sx])
+						cnt++
+					}
+				}
+				if cnt > 0 {
+					dp[y*dw+x] = float32(sum / float64(cnt))
+				}
+			}
+		}
+		planes[c] = dp
+	}
+	return &Raster{
+		Width:         dw,
+		Height:        dh,
+		ColorChannels: src.ColorChannels,
+		BitDepth:      src.BitDepth,
+		ColorEncoding: src.ColorEncoding,
+		ICCProfile:    src.ICCProfile,
+		ExtraChannels: src.ExtraChannels,
+		Planes:        planes,
+	}
+}
+
+// rasterToModularChannels 将光栅图像的色彩通道与扩展通道转换为Modular整数通道列表
+// 入参: raster 源光栅图像, bd 主色彩通道位深
+// 返回: []modularChannel 转换后的Modular通道切片
+func rasterToModularChannels(raster *Raster, bd BitDepth) []modularChannel {
+	w, h := raster.Width, raster.Height
+	totalCh := raster.ColorChannels + len(raster.ExtraChannels)
+	chans := make([]modularChannel, totalCh)
+	for c := range totalCh {
+		chBD := bd
+		ds := 0
+		if c >= raster.ColorChannels {
+			ec := raster.ExtraChannels[c-raster.ColorChannels]
+			chBD = ec.BitDepth
+			if chBD.BitsPerSample == 0 {
+				chBD = bd
+			}
+			ds = int(ec.DimShift)
+		}
+		cw := (w + (1 << ds) - 1) >> ds
+		chh := (h + (1 << ds) - 1) >> ds
+		data := make([]int32, cw*chh)
+		if ds == 0 {
+			if !chBD.FloatSample && c < len(raster.IntPlanes) && len(raster.IntPlanes[c]) == w*h && chBD.BitsPerSample == raster.BitDepth.BitsPerSample {
+				copy(data, raster.IntPlanes[c])
+			} else if c < len(raster.Planes) && len(raster.Planes[c]) == w*h {
+				for i, v := range raster.Planes[c] {
+					data[i] = floatToModularInt(v, chBD)
+				}
+			}
+		} else if c < len(raster.Planes) && len(raster.Planes[c]) == w*h {
+			step := 1 << ds
+			sp := raster.Planes[c]
+			for y := range chh {
+				sy0 := y * step
+				sy1 := min(sy0+step, h)
+				for x := range cw {
+					sx0 := x * step
+					sx1 := min(sx0+step, w)
+					var sum float64
+					cnt := 0
+					for sy := sy0; sy < sy1; sy++ {
+						for sx := sx0; sx < sx1; sx++ {
+							sum += float64(sp[sy*w+sx])
+							cnt++
+						}
+					}
+					if cnt > 0 {
+						data[y*cw+x] = floatToModularInt(float32(sum/float64(cnt)), chBD)
+					}
+				}
+			}
+		}
+		chans[c] = modularChannel{w: cw, h: chh, hshift: ds, vshift: ds, data: data}
+	}
+	return chans
+}
+
+// quantStepFromDistance 根据Butteraugli距离与位深计算Modular整数通道的量化步长
+// 入参: dist 目标视觉距离, bd 通道位深
+// 返回: int32 计算得到的量化步长
+func quantStepFromDistance(dist float64, bd BitDepth) int32 {
+	if dist <= 0 || bd.FloatSample {
+		return 1
+	}
+	bps := bd.BitsPerSample
+	if bps == 0 {
+		bps = 8
+	}
+	scale := float64((uint64(1)<<bps)-1) / 255.0
+	step := int32(math.Round(dist * 3.0 * scale))
+	if step < 1 {
+		step = 1
+	}
+	return step
+}
+
+// computeExtraQuantSteps 为各扩展通道计算对应的Modular量化步长列表
+// 入参: extra 扩展通道信息列表, opts 编码选项
+// 返回: []int32 与扩展通道一一对应的量化步长切片
+func computeExtraQuantSteps(extra []ExtraChannelInfo, opts EncodeOptions) []int32 {
+	if len(extra) == 0 {
+		return nil
+	}
+	steps := make([]int32, len(extra))
+	for i, ec := range extra {
+		steps[i] = 1
+		if ec.Type == ExtraChannelAlpha && opts.AlphaDistance > 0 && !ec.BitDepth.FloatSample {
+			steps[i] = quantStepFromDistance(float64(opts.AlphaDistance), ec.BitDepth)
+		}
+	}
+	return steps
+}
+
+// buildModularEncodeConfig 根据光栅图像特征、码流头与编码选项构建Modular编码配置
+// 入参: raster 源光栅图像, hdr 码流头, opts 编码选项
+// 返回: modularEncodeConfig 构建好的Modular编码配置
+func buildModularEncodeConfig(raster *Raster, hdr *codestreamHeader, opts EncodeOptions) modularEncodeConfig {
+	effort := opts.Effort
+	if effort <= 0 {
+		effort = 7
+	}
+	isFloat := hdr.bitDepth.FloatSample
+	lossy := !opts.Lossless && (opts.Distance > 0 || (opts.Quality > 0 && opts.Quality < 100))
+	totalCh := raster.ColorChannels + len(raster.ExtraChannels)
+	qSteps := make([]int32, totalCh)
+	for i := range totalCh {
+		qSteps[i] = 1
+	}
+	if lossy && !isFloat {
+		mainStep := quantStepFromDistance(distanceFromOptions(opts), hdr.bitDepth)
+		for c := range raster.ColorChannels {
+			qSteps[c] = mainStep
+		}
+	}
+	extraQ := computeExtraQuantSteps(raster.ExtraChannels, opts)
+	for i, q := range extraQ {
+		qSteps[raster.ColorChannels+i] = q
+	}
+	cfg := modularEncodeConfig{
+		useRCT:         raster.ColorChannels == 3 && !isFloat,
+		usePalette:     !lossy && !isFloat && !opts.Progressive && effort >= 5,
+		useSqueeze:     opts.Progressive && !isFloat,
+		useWP:          !isFloat && !opts.Progressive && effort >= 6,
+		useMultiLeafMA: !isFloat && effort >= 5,
+		useLZ77:        effort >= 6,
+		predictor:      5,
+		quantSteps:     qSteps,
+		useANS:         true,
+	}
+	if isFloat {
+		cfg.predictor = 0
+	}
+	return cfg
+}
+
+// encodeModularFrameSections 将Modular帧通道按单组或多组结构切分并编码为各TOC段数据
+// 入参: ctx 取消与超时控制Context, channels 待编码Modular通道列表, w 帧编码宽度, h 帧编码高度, groupSizeShift 分组尺寸位移, cfg Modular编码配置, fh 帧头, hdr 码流头, feat 帧附加特征编码数据, workers 并发工作Goroutine数量
+// 返回: [][]byte 编码后的各段字节切片列表, error 编码错误
+func encodeModularFrameSections(
+	ctx context.Context,
+	channels []modularChannel,
+	w, h int,
+	groupSizeShift uint8,
+	cfg modularEncodeConfig,
+	fh *frameHeader,
+	hdr *codestreamHeader,
+	feat *frameFeaturesEncode,
+	workers int,
+) ([][]byte, error) {
+	gd := 128 << groupSizeShift
+	gxCount := (w + gd - 1) / gd
+	gyCount := (h + gd - 1) / gd
+	numGroups := gxCount * gyCount
+	lfgd := gd * 8
+	lfx := (w + lfgd - 1) / lfgd
+	lfy := (h + lfgd - 1) / lfgd
+	numLFGroups := lfx * lfy
+	if numGroups == 1 {
+		bw := newBitWriter(w * h)
+		if err := writeFrameGlobalFeatures(bw, fh, hdr, feat, 0.0, 1.0); err != nil {
+			return nil, err
+		}
+		bw.writeBool(true)
+		bw.writeBool(false)
+		if err := encodeModularSubstreamEx(bw, channels, cfg); err != nil {
+			return nil, err
+		}
+		return [][]byte{bw.bytes()}, nil
+	}
+	numSections := 2 + numLFGroups + numGroups
+	sections := make([][]byte, numSections)
+	lfgBW := newBitWriter(64)
+	if err := writeFrameGlobalFeatures(lfgBW, fh, hdr, feat, 0.0, 1.0); err != nil {
+		return nil, err
+	}
+	lfgBW.writeBool(true)
+	lfgBW.writeBool(false)
+	lfgBW.writeBool(false)
+	lfgBW.writeBool(true)
+	if err := lfgBW.writeU32(0, 0, 0, 1, 0, 2, 4, 18, 8); err != nil {
+		return nil, err
+	}
+	encodeModularSingleTree(lfgBW, cfg.predictor)
+	encodeEntropyStreamPrefix(lfgBW, 1, nil, []uint8{0}, nil)
+	sections[0] = lfgBW.bytes()
+	hasLFChans := false
+	for _, ch := range channels {
+		if ch.hshift >= 3 && ch.vshift >= 3 {
+			hasLFChans = true
+			break
+		}
+	}
+	if hasLFChans {
+		if err := runWorkers(ctx, workers, numLFGroups, func(_ context.Context, lfg int) error {
+			gx := lfg % lfx
+			gy := lfg / lfx
+			x0 := gx * lfgd
+			y0 := gy * lfgd
+			gw := min(lfgd, w-x0)
+			gh := min(lfgd, h-y0)
+			var sub []modularChannel
+			var subQ []int32
+			for ci, ch := range channels {
+				if ch.hshift < 3 || ch.vshift < 3 {
+					continue
+				}
+				cx := x0 >> ch.hshift
+				cy := y0 >> ch.vshift
+				cw := min((gw+(1<<ch.hshift)-1)>>ch.hshift, ch.w-cx)
+				chh := min((gh+(1<<ch.vshift)-1)>>ch.vshift, ch.h-cy)
+				if cw <= 0 || chh <= 0 {
+					continue
+				}
+				d := make([]int32, cw*chh)
+				for ry := range chh {
+					copy(d[ry*cw:(ry+1)*cw], ch.data[(cy+ry)*ch.w+cx:(cy+ry)*ch.w+cx+cw])
+				}
+				sub = append(sub, modularChannel{w: cw, h: chh, hshift: ch.hshift, vshift: ch.vshift, data: d})
+				if ci < len(cfg.quantSteps) {
+					subQ = append(subQ, cfg.quantSteps[ci])
+				} else {
+					subQ = append(subQ, 1)
+				}
+			}
+			if len(sub) == 0 {
+				return nil
+			}
+			subCfg := cfg
+			subCfg.useRCT = false
+			subCfg.usePalette = false
+			subCfg.useSqueeze = false
+			subCfg.quantSteps = subQ
+			lbw := newBitWriter(256)
+			if err := encodeModularSubstreamEx(lbw, sub, subCfg); err != nil {
+				return err
+			}
+			sections[1+lfg] = lbw.bytes()
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	passBase := 2 + numLFGroups
+	if err := runWorkers(ctx, workers, numGroups, func(_ context.Context, g int) error {
+		gx := g % gxCount
+		gy := g / gxCount
+		x0 := gx * gd
+		y0 := gy * gd
+		gw := min(gd, w-x0)
+		gh := min(gd, h-y0)
+		var sub []modularChannel
+		var subQ []int32
+		for ci, ch := range channels {
+			if ch.hshift >= 3 && ch.vshift >= 3 {
+				continue
+			}
+			cx := x0 >> ch.hshift
+			cy := y0 >> ch.vshift
+			cw := min((gw+(1<<ch.hshift)-1)>>ch.hshift, ch.w-cx)
+			chh := min((gh+(1<<ch.vshift)-1)>>ch.vshift, ch.h-cy)
+			if cw <= 0 || chh <= 0 {
+				continue
+			}
+			d := make([]int32, cw*chh)
+			for ry := range chh {
+				copy(d[ry*cw:(ry+1)*cw], ch.data[(cy+ry)*ch.w+cx:(cy+ry)*ch.w+cx+cw])
+			}
+			sub = append(sub, modularChannel{w: cw, h: chh, hshift: ch.hshift, vshift: ch.vshift, data: d})
+			if ci < len(cfg.quantSteps) {
+				subQ = append(subQ, cfg.quantSteps[ci])
+			} else {
+				subQ = append(subQ, 1)
+			}
+		}
+		if len(sub) == 0 {
+			return nil
+		}
+		subCfg := cfg
+		subCfg.quantSteps = subQ
+		gbw := newBitWriter(gw * gh)
+		if err := encodeModularSubstreamEx(gbw, sub, subCfg); err != nil {
+			return err
+		}
+		sections[passBase+g] = gbw.bytes()
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return sections, nil
+}
+
+// writeFrameWithSections 向位写入器写入帧头、TOC表及字节对齐的各分段载荷
+// 入参: bw 目标位写入器, fh 帧头, hdr 码流头, sections 各逻辑段字节数据, centerFirst 是否按中心优先顺序重排分段
+// 返回: error 写入错误
+func writeFrameWithSections(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader, sections [][]byte, centerFirst bool) error {
+	if err := writeFrameHeader(bw, fh, hdr); err != nil {
+		return err
+	}
+	numGroups, numLFGroups, numSections := fh.groupCounts()
+	if centerFirst && numSections > 1 && numGroups > 1 {
+		codedW, codedH := fh.codedSize()
+		gd := fh.groupDim()
+		gxCount := (codedW + gd - 1) / gd
+		gyCount := (codedH + gd - 1) / gd
+		np := int(fh.passes.NumPasses)
+		if np < 1 {
+			np = 1
+		}
+		perm, secByStream := buildCenterFirstOrder(numGroups, numLFGroups, np, gxCount, gyCount)
+		if len(perm) == len(sections) {
+			sizes := make([]uint32, len(sections))
+			for i, logicalIdx := range secByStream {
+				sizes[i] = uint32(len(sections[logicalIdx]))
+			}
+			if err := writeFrameTOCWithPerm(bw, sizes, perm); err != nil {
+				return err
+			}
+			for _, logicalIdx := range secByStream {
+				bw.writeBytesAligned(sections[logicalIdx])
+			}
+			return nil
+		}
+	}
+	sizes := make([]uint32, len(sections))
+	for i, s := range sections {
+		sizes[i] = uint32(len(s))
+	}
+	if err := writeFrameTOC(bw, sizes); err != nil {
+		return err
+	}
+	for _, s := range sections {
+		bw.writeBytesAligned(s)
+	}
+	return nil
+}
+
+// writePreviewFrame 将预览光栅图像编码为预览帧并写入位写入器
+// 入参: ctx 取消与超时控制Context, bw 目标位写入器, preview 预览光栅图像, hdr 主码流头, useModular 是否采用Modular模式, opts 编码选项
+// 返回: error 编码或写入错误
+func writePreviewFrame(ctx context.Context, bw *bitWriter, preview *Raster, hdr *codestreamHeader, useModular bool, opts EncodeOptions) error {
+	prevHdr := *hdr
+	prevHdr.width = uint32(preview.Width)
+	prevHdr.height = uint32(preview.Height)
+	prevOpts := opts
+	prevOpts.Upsampling = 1
+	prevOpts.Progressive = false
+	prevOpts.CenterFirst = false
+	prevOpts.Preview = nil
+	prevOpts.Patches = nil
+	prevOpts.Splines = nil
+	prevOpts.PhotonNoiseISO = 0
+	prevOpts.NoiseLUT = nil
+	prevOpts.UseLFFrame = false
+	pfh := buildFrameHeaderForRaster(preview, &prevHdr, prevOpts, useModular, true, 0, 0, "", BlendingInfo{Mode: BlendReplace}, false, 0, 0, 0)
+	var sections [][]byte
+	var err error
+	if useModular {
+		chans := rasterToModularChannels(preview, prevHdr.bitDepth)
+		mcfg := buildModularEncodeConfig(preview, &prevHdr, prevOpts)
+		sections, err = encodeModularFrameSections(ctx, chans, preview.Width, preview.Height, pfh.groupSizeShift, mcfg, pfh, &prevHdr, nil, opts.Workers)
+	} else {
+		sections, _, err = encodeVarDCTFrameData(ctx, preview, &prevHdr, pfh, prevOpts, nil)
+	}
+	if err != nil {
+		return err
+	}
+	return writeFrameWithSections(bw, pfh, &prevHdr, sections, false)
+}
+
+// buildFeaturesForMainFrame 根据编码选项构建主帧的补丁图集、样条及噪声等附加特征
+// 入参: opts 编码选项, hdr 码流头, fh 待更新标志位的主帧头
+// 返回: *Raster 补丁参考图集光栅图像, *frameFeaturesEncode 主帧附加特征结构, error 构建错误
+func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *frameHeader) (*Raster, *frameFeaturesEncode, error) {
+	var feat frameFeaturesEncode
+	hasFeat := false
+	var patchAtlas *Raster
+	if len(opts.Patches) > 0 {
+		totalW := 0
+		maxH := 0
+		for _, ps := range opts.Patches {
+			if ps.Source == nil || ps.Source.Width <= 0 || ps.Source.Height <= 0 || len(ps.Placements) == 0 {
+				return nil, nil, formatErr("patches", "invalid patch specification")
+			}
+			totalW += ps.Source.Width
+			if ps.Source.Height > maxH {
+				maxH = ps.Source.Height
+			}
+		}
+		numColor := hdr.colorChannels()
+		numExtra := len(hdr.extraChannels)
+		atlas, err := NewRaster(totalW, maxH, numColor, hdr.extraChannels)
+		if err != nil {
+			return nil, nil, err
+		}
+		atlas.BitDepth = hdr.bitDepth
+		atlas.ColorEncoding = hdr.colorEncoding
+		xOff := 0
+		for _, ps := range opts.Patches {
+			src := ps.Source
+			for c := range min(len(atlas.Planes), len(src.Planes)) {
+				for y := range src.Height {
+					copy(atlas.Planes[c][y*totalW+xOff:y*totalW+xOff+src.Width], src.Planes[c][y*src.Width:(y+1)*src.Width])
+				}
+			}
+			positions := make([]patchPosition, len(ps.Placements))
+			for j, pl := range ps.Placements {
+				pmode := uint32(1)
+				switch pl.Blend {
+				case BlendReplace:
+					pmode = 1
+				case BlendAdd:
+					pmode = 2
+				case BlendMul:
+					pmode = 3
+				case BlendBlend:
+					pmode = 4
+				case BlendMulAdd:
+					pmode = 6
+				}
+				blends := make([]patchBlend, numExtra+1)
+				for k := range blends {
+					blends[k] = patchBlend{mode: pmode, clamp: pl.Clamp}
+				}
+				positions[j] = patchPosition{x: int32(pl.X), y: int32(pl.Y), blending: blends}
+			}
+			feat.patches = append(feat.patches, patchEntry{
+				ref:       0,
+				x0:        uint32(xOff),
+				y0:        0,
+				width:     uint32(src.Width),
+				height:    uint32(src.Height),
+				positions: positions,
+			})
+			xOff += src.Width
+		}
+		patchAtlas = atlas
+		fh.flags |= FlagPatches
+		hasFeat = true
+	}
+	if len(opts.Splines) > 0 {
+		feat.splines = opts.Splines
+		fh.flags |= FlagSplines
+		hasFeat = true
+	}
+	if opts.NoiseLUT != nil {
+		np := noiseParams{lut: *opts.NoiseLUT}
+		feat.noise = &np
+		fh.flags |= FlagNoise
+		hasFeat = true
+	} else if opts.PhotonNoiseISO > 0 {
+		np := noiseParams{lut: noiseLUTFromISO(opts.PhotonNoiseISO)}
+		feat.noise = &np
+		fh.flags |= FlagNoise
+		hasFeat = true
+	}
+	if !hasFeat {
+		return nil, nil, nil
+	}
+	return patchAtlas, &feat, nil
+}
+
+// writePatchRefFrame 将补丁参考图集编码为仅参考帧并写入位写入器
+// 入参: ctx 取消与超时控制Context, bw 目标位写入器, atlas 补丁参考图集, hdr 码流头, useModular 是否采用Modular模式, opts 编码选项
+// 返回: error 编码或写入错误
+func writePatchRefFrame(ctx context.Context, bw *bitWriter, atlas *Raster, hdr *codestreamHeader, useModular bool, opts EncodeOptions) error {
+	refOpts := opts
+	refOpts.Upsampling = 1
+	refOpts.Progressive = false
+	refOpts.CenterFirst = false
+	refOpts.Patches = nil
+	refOpts.Splines = nil
+	refOpts.PhotonNoiseISO = 0
+	refOpts.NoiseLUT = nil
+	refOpts.UseLFFrame = false
+	rfh := buildFrameHeaderForRaster(atlas, hdr, refOpts, useModular, false, 0, 0, "", BlendingInfo{Mode: BlendReplace}, true, 0, 0, 0)
+	rfh.frameType = FrameReferenceOnly
+	rfh.isLast = false
+	rfh.saveAsReference = 0
+	rfh.saveBeforeCT = true
+	var sections [][]byte
+	var err error
+	if useModular {
+		chans := rasterToModularChannels(atlas, hdr.bitDepth)
+		mcfg := buildModularEncodeConfig(atlas, hdr, refOpts)
+		sections, err = encodeModularFrameSections(ctx, chans, atlas.Width, atlas.Height, rfh.groupSizeShift, mcfg, rfh, hdr, nil, opts.Workers)
+	} else {
+		sections, _, err = encodeVarDCTFrameData(ctx, atlas, hdr, rfh, refOpts, nil)
+	}
+	if err != nil {
+		return err
+	}
+	return writeFrameWithSections(bw, rfh, hdr, sections, false)
+}
+
+// encodeModularCodestream 将光栅图像按Modular模式编码为完整JXL裸码流
+// 入参: ctx 取消与超时控制Context, raster 待编码光栅图像, opts 编码选项
+// 返回: []byte 完整JXL裸码流字节, error 编码错误
+func encodeModularCodestream(ctx context.Context, raster *Raster, opts EncodeOptions) ([]byte, error) {
+	hdr := buildCodestreamHeaderFromRaster(raster, opts, false)
+	bw := newBitWriter(raster.Width*raster.Height + 256)
+	if err := writeCodestreamHeader(bw, hdr); err != nil {
+		return nil, err
+	}
+	if hdr.havePreview && opts.Preview != nil {
+		if err := writePreviewFrame(ctx, bw, opts.Preview, hdr, true, opts); err != nil {
+			return nil, err
+		}
+	}
+	fh := buildFrameHeaderForRaster(raster, hdr, opts, true, true, 0, 0, "", BlendingInfo{Mode: BlendReplace}, false, 0, 0, 0)
+	atlas, feat, err := buildFeaturesForMainFrame(opts, hdr, fh)
+	if err != nil {
+		return nil, err
+	}
+	if atlas != nil {
+		if err := writePatchRefFrame(ctx, bw, atlas, hdr, true, opts); err != nil {
+			return nil, err
+		}
+	}
+	encRaster := raster
+	if fh.upsampling > 1 {
+		encRaster = downsampleRaster(raster, int(fh.upsampling))
+	}
+	chans := rasterToModularChannels(encRaster, hdr.bitDepth)
+	mcfg := buildModularEncodeConfig(encRaster, hdr, opts)
+	sections, err := encodeModularFrameSections(ctx, chans, encRaster.Width, encRaster.Height, fh.groupSizeShift, mcfg, fh, hdr, feat, opts.Workers)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFrameWithSections(bw, fh, hdr, sections, opts.CenterFirst); err != nil {
+		return nil, err
+	}
+	return bw.bytes(), nil
+}
+
+// encodeVarDCTCodestream 将光栅图像按VarDCT模式编码为完整JXL裸码流
+// 入参: ctx 取消与超时控制Context, raster 待编码光栅图像, opts 编码选项
+// 返回: []byte 完整JXL裸码流字节, error 编码错误
+func encodeVarDCTCodestream(ctx context.Context, raster *Raster, opts EncodeOptions) ([]byte, error) {
+	hdr := buildCodestreamHeaderFromRaster(raster, opts, true)
+	bw := newBitWriter(raster.Width*raster.Height/2 + 512)
+	if err := writeCodestreamHeader(bw, hdr); err != nil {
+		return nil, err
+	}
+	if hdr.havePreview && opts.Preview != nil {
+		if err := writePreviewFrame(ctx, bw, opts.Preview, hdr, false, opts); err != nil {
+			return nil, err
+		}
+	}
+	fh := buildFrameHeaderForRaster(raster, hdr, opts, false, true, 0, 0, "", BlendingInfo{Mode: BlendReplace}, false, 0, 0, 0)
+	if opts.UseLFFrame && fh.upsampling == 1 {
+		fh.flags |= FlagUseLFFrame | FlagSkipAdaptiveLFSmoothing
+	}
+	atlas, feat, err := buildFeaturesForMainFrame(opts, hdr, fh)
+	if err != nil {
+		return nil, err
+	}
+	if atlas != nil {
+		if err := writePatchRefFrame(ctx, bw, atlas, hdr, false, opts); err != nil {
+			return nil, err
+		}
+	}
+	encRaster := raster
+	if fh.upsampling > 1 {
+		encRaster = downsampleRaster(raster, int(fh.upsampling))
+	}
+	sections, vd, err := encodeVarDCTFrameData(ctx, encRaster, hdr, fh, opts, feat)
+	if err != nil {
+		return nil, err
+	}
+	if fh.flags&FlagUseLFFrame != 0 {
+		lfBytes, err := encodeLFFrameFromVarDCT(ctx, vd, hdr, fh, opts.Workers)
+		if err != nil {
+			return nil, err
+		}
+		bw.writeBytesAligned(lfBytes)
+	}
+	if err := writeFrameWithSections(bw, fh, hdr, sections, opts.CenterFirst); err != nil {
+		return nil, err
+	}
+	return bw.bytes(), nil
+}

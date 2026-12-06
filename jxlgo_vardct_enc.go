@@ -1,0 +1,1555 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package jxlgo
+
+import (
+	"context"
+	"math"
+)
+
+// rawDequant8x8 保存自定义8x8原始整数反量化矩阵及其浮点缩放分母
+type rawDequant8x8 struct {
+	denom float32
+	mats  [3][64]int32
+}
+
+// frameFeaturesEncode 汇总编码帧需写入全局段的补丁、样条曲线与噪声合成特征
+type frameFeaturesEncode struct {
+	patches []patchEntry
+	splines []Spline
+	noise   *noiseParams
+}
+
+// writeRestorationFilter 将Gaborish与EPF恢复滤波配置写入帧头位流
+// 入参: bw 位流写入器, rf 恢复滤波器配置, encoding 当前帧编码模式
+// 返回: error 位流写入错误
+func writeRestorationFilter(bw *bitWriter, rf RestorationFilter, encoding Encoding) error {
+	def := defaultRestorationFilter()
+	isDefault := rf.Gaborish == def.Gaborish && !rf.GabCustom &&
+		rf.EPFIters == def.EPFIters && !rf.EPFSharpCustom && !rf.EPFWeightCustom && !rf.EPFSigmaCustom &&
+		(encoding == EncodingVarDCT || rf.EPFSigmaModular == def.EPFSigmaModular)
+	bw.writeBool(isDefault)
+	if isDefault {
+		return nil
+	}
+	bw.writeBool(rf.Gaborish)
+	if rf.Gaborish {
+		bw.writeBool(rf.GabCustom)
+		if rf.GabCustom {
+			for c := range 3 {
+				bw.writeF16(rf.GabWeights[c][0])
+				bw.writeF16(rf.GabWeights[c][1])
+			}
+		}
+	}
+	bw.writeBits(uint64(rf.EPFIters), 2)
+	if rf.EPFIters > 0 {
+		if encoding == EncodingVarDCT {
+			bw.writeBool(rf.EPFSharpCustom)
+			if rf.EPFSharpCustom {
+				for i := range 8 {
+					bw.writeF16(rf.EPFSharpLUT[i])
+				}
+			}
+		}
+		bw.writeBool(rf.EPFWeightCustom)
+		if rf.EPFWeightCustom {
+			for i := range 3 {
+				bw.writeF16(rf.EPFChannelScale[i])
+			}
+			bw.writeBits(0, 32)
+		}
+		bw.writeBool(rf.EPFSigmaCustom)
+		if rf.EPFSigmaCustom {
+			if encoding == EncodingVarDCT {
+				bw.writeF16(rf.EPFQuantMul)
+			}
+			bw.writeF16(rf.EPFPass0Scale)
+			bw.writeF16(rf.EPFPass2Scale)
+			bw.writeF16(rf.EPFBorderSADMul)
+		}
+		if encoding == EncodingModular {
+			bw.writeF16(rf.EPFSigmaModular)
+		}
+	}
+	bw.writeU64(0)
+	return nil
+}
+
+// writePassesInfo 将帧的多Pass渐进移位与降采样配置写入帧头位流
+// 入参: bw 位流写入器, p 多Pass配置结构
+// 返回: error 位流写入错误
+func writePassesInfo(bw *bitWriter, p PassesInfo) error {
+	np := p.NumPasses
+	if np == 0 {
+		np = 1
+	}
+	if err := bw.writeU32(np, 1, 0, 2, 0, 3, 0, 4, 3); err != nil {
+		return err
+	}
+	if np == 1 {
+		return nil
+	}
+	if err := bw.writeU32(p.NumDS, 0, 0, 1, 0, 2, 0, 3, 1); err != nil {
+		return err
+	}
+	for i := range np - 1 {
+		var s uint8
+		if int(i) < len(p.Shift) {
+			s = p.Shift[i]
+		}
+		bw.writeBits(uint64(s), 2)
+	}
+	for i := range p.NumDS {
+		if err := bw.writeU32(p.Downsample[i], 1, 0, 2, 0, 4, 0, 8, 0); err != nil {
+			return err
+		}
+	}
+	for i := range p.NumDS {
+		if err := bw.writeU32(p.LastPass[i], 0, 0, 1, 0, 2, 0, 0, 3); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// writeFrameHeader 按JXL标准顺序将完整帧头结构编码写入位流
+// 入参: bw 位流写入器, fh 待编码的帧头, hdr 所属码流头
+// 返回: error 位流写入错误
+func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) error {
+	bw.zeroPadToByte()
+	bw.writeBool(false)
+	bw.writeBits(uint64(fh.frameType), 2)
+	bw.writeBits(uint64(fh.encoding), 1)
+	bw.writeU64(uint64(fh.flags))
+	if !hdr.xybEncoded {
+		bw.writeBool(fh.doYCbCr)
+	}
+	if fh.doYCbCr && (fh.flags&FlagUseLFFrame) == 0 {
+		for i := range 3 {
+			bw.writeBits(uint64(fh.jpegUpsampling[i]), 2)
+		}
+	}
+	if (fh.flags & FlagUseLFFrame) == 0 {
+		up := fh.upsampling
+		if up == 0 {
+			up = 1
+		}
+		if err := bw.writeU32(up, 1, 0, 2, 0, 4, 0, 8, 0); err != nil {
+			return err
+		}
+		for i := range hdr.extraChannels {
+			eu := uint32(1)
+			if i < len(fh.ecUpsampling) && fh.ecUpsampling[i] > 0 {
+				eu = fh.ecUpsampling[i]
+			}
+			if err := bw.writeU32(eu, 1, 0, 2, 0, 4, 0, 8, 0); err != nil {
+				return err
+			}
+		}
+	}
+	if fh.encoding == EncodingModular {
+		bw.writeBits(uint64(fh.groupSizeShift), 2)
+	}
+	if hdr.xybEncoded && fh.encoding == EncodingVarDCT {
+		bw.writeBits(uint64(fh.xQMScale), 3)
+		bw.writeBits(uint64(fh.bQMScale), 3)
+	}
+	if fh.frameType != FrameReferenceOnly {
+		if err := writePassesInfo(bw, fh.passes); err != nil {
+			return err
+		}
+	}
+	if fh.frameType == FrameLF {
+		bw.writeBits(uint64(fh.lfLevel-1), 2)
+	}
+	if fh.frameType != FrameLF {
+		bw.writeBool(fh.haveCrop)
+	}
+	if fh.haveCrop {
+		if fh.frameType != FrameReferenceOnly {
+			if err := bw.writeU32(packSigned(fh.x0), 0, 8, 256, 11, 2304, 14, 18688, 30); err != nil {
+				return err
+			}
+			if err := bw.writeU32(packSigned(fh.y0), 0, 8, 256, 11, 2304, 14, 18688, 30); err != nil {
+				return err
+			}
+		}
+		if err := bw.writeU32(fh.width, 0, 8, 256, 11, 2304, 14, 18688, 30); err != nil {
+			return err
+		}
+		if err := bw.writeU32(fh.height, 0, 8, 256, 11, 2304, 14, 18688, 30); err != nil {
+			return err
+		}
+	}
+	normalFrame := fh.frameType == FrameRegular || fh.frameType == FrameSkipProgressive
+	fullFrame := !fh.haveCrop || (fh.x0 <= 0 && fh.y0 <= 0 && int64(fh.x0)+int64(fh.width) >= int64(hdr.width) && int64(fh.y0)+int64(fh.height) >= int64(hdr.height))
+	resetsCanvas := fullFrame && fh.blendingInfo.Mode == BlendReplace
+	numExtra := len(hdr.extraChannels)
+	if normalFrame {
+		if err := writeBlendingInfo(bw, fh.blendingInfo, numExtra, fullFrame, true, false); err != nil {
+			return err
+		}
+		for i := range numExtra {
+			ebi := fh.blendingInfo
+			if i < len(fh.ecBlendingInfo) {
+				ebi = fh.ecBlendingInfo[i]
+			}
+			if err := writeBlendingInfo(bw, ebi, numExtra, fullFrame, false, resetsCanvas); err != nil {
+				return err
+			}
+		}
+		if hdr.haveAnimation {
+			if err := bw.writeU32(fh.duration, 0, 0, 1, 0, 0, 8, 0, 32); err != nil {
+				return err
+			}
+			if hdr.animation.HaveTimecodes {
+				bw.writeBits(uint64(fh.timecode), 32)
+			}
+		}
+		bw.writeBool(fh.isLast)
+	}
+	if fh.frameType != FrameLF && !fh.isLast {
+		bw.writeBits(uint64(fh.saveAsReference), 2)
+	}
+	canRef := !fh.isLast && (fh.duration == 0 || fh.saveAsReference != 0) && fh.frameType != FrameLF
+	if fh.frameType == FrameReferenceOnly || (resetsCanvas && canRef) {
+		bw.writeBool(fh.saveBeforeCT)
+	}
+	if err := bw.writeU32(uint32(len(fh.name)), 0, 0, 0, 4, 16, 5, 48, 10); err != nil {
+		return err
+	}
+	for i := range len(fh.name) {
+		bw.writeBits(uint64(fh.name[i]), 8)
+	}
+	if err := writeRestorationFilter(bw, fh.restoration, fh.encoding); err != nil {
+		return err
+	}
+	bw.writeU64(0)
+	return nil
+}
+
+// writeLFChannelDequant 将VarDCT三通道低频反量化乘数写入位流
+// 入参: bw 位流写入器, lfDequant 三通道低频反量化乘数, allDefault 是否采用标准默认值
+// 返回: error 位流写入错误
+func writeLFChannelDequant(bw *bitWriter, lfDequant [3]float32, allDefault bool) error {
+	bw.writeBool(allDefault)
+	if allDefault {
+		return nil
+	}
+	for c := range 3 {
+		bw.writeF16(lfDequant[c] * 128.0)
+	}
+	return nil
+}
+
+// writeQuantizer 将VarDCT帧全局量化缩放因子与低频量化因子写入位流
+// 入参: bw 位流写入器, q 帧量化器参数
+// 返回: error 位流写入错误
+func writeQuantizer(bw *bitWriter, q vardctQuantizer) error {
+	if err := bw.writeU32(q.globalScale, 1, 11, 2049, 11, 4097, 12, 8193, 16); err != nil {
+		return err
+	}
+	return bw.writeU32(q.quantLF, 16, 0, 1, 5, 1, 8, 1, 16)
+}
+
+// writeLFChannelCorr 将VarDCT通道间色彩相关性参数写入位流
+// 入参: bw 位流写入器, corr 通道相关性参数, allDefault 是否采用标准默认值
+// 返回: error 位流写入错误
+func writeLFChannelCorr(bw *bitWriter, corr lfChannelCorr, allDefault bool) error {
+	bw.writeBool(allDefault)
+	if allDefault {
+		return nil
+	}
+	if err := bw.writeU32(corr.colourFactor, 84, 0, 256, 0, 2, 8, 258, 16); err != nil {
+		return err
+	}
+	bw.writeF16(corr.baseCorrX)
+	bw.writeF16(corr.baseCorrB)
+	bw.writeBits(uint64(corr.xFactorLF), 8)
+	bw.writeBits(uint64(corr.bFactorLF), 8)
+	return nil
+}
+
+// writeDequantMatrices 将默认或含自定义8x8原始表的VarDCT反量化矩阵定义写入位流
+// 入参: bw 位流写入器, raw8 可选自定义8x8原始反量化矩阵（nil表示全部默认）
+// 返回: error 位流写入或Modular编码错误
+func writeDequantMatrices(bw *bitWriter, raw8 *rawDequant8x8) error {
+	if raw8 == nil {
+		bw.writeBool(true)
+		return nil
+	}
+	bw.writeBool(false)
+	bw.writeBits(7, 3)
+	bw.writeF16(raw8.denom)
+	chans := make([]modularChannel, 3)
+	for c := range 3 {
+		d := make([]int32, 64)
+		copy(d, raw8.mats[c][:])
+		chans[c] = modularChannel{w: 8, h: 8, data: d}
+	}
+	if err := encodeModularSubstream(bw, chans, false, 0, false); err != nil {
+		return err
+	}
+	for range 16 {
+		bw.writeBits(0, 3)
+	}
+	return nil
+}
+
+// buildHFPassClusterMap 为VarDCT高频系数分布构建按亮度/色度与非零计数分组的初始上下文聚类映射
+// 入参: numPresets 高频预设数量, numBlockCtx 块上下文数量
+// 返回: []uint8 从分布索引到聚类编号的映射表
+func buildHFPassClusterMap(numPresets, numBlockCtx int) []uint8 {
+	numDist := 495 * numPresets * numBlockCtx
+	clusters := make([]uint8, numDist)
+	for p := range numPresets {
+		off := 495 * numBlockCtx * p
+		for bc := range numBlockCtx {
+			isChroma := 0
+			if bc >= 7 {
+				isChroma = 1
+			}
+			for nzBin := range 37 {
+				var g uint8
+				switch {
+				case nzBin == 0:
+					g = 0
+				case nzBin <= 2:
+					g = 1
+				case nzBin <= 5:
+					g = 2
+				case nzBin <= 11:
+					g = 3
+				case nzBin <= 21:
+					g = 4
+				default:
+					g = 5
+				}
+				clusters[off+bc+numBlockCtx*nzBin] = uint8(isChroma*6) + g
+			}
+			base := off + 37*numBlockCtx + bc*458
+			for k := range 458 {
+				pair := k / 2
+				prev := k & 1
+				var g uint8
+				switch {
+				case pair < 31:
+					if pair < 6 {
+						g = 0
+					} else if pair < 15 {
+						g = 1
+					} else {
+						g = 2
+					}
+				case pair < 93:
+					if pair < 50 {
+						g = 3
+					} else {
+						g = 4
+					}
+				case pair < 152:
+					g = 5
+				default:
+					g = 6
+				}
+				clusters[base+k] = 12 + uint8(isChroma*14) + g*2 + uint8(prev)
+			}
+		}
+	}
+	return clusters
+}
+
+// remapActiveClusters 根据实际出现的熵令牌压缩重编号活跃上下文聚类以减小直方图开销
+// 入参: clusters 初始聚类映射表, streams 各分组的熵令牌切片列表
+// 返回: []uint8 重编号后的紧凑聚类映射表, int 活跃聚类总数
+func remapActiveClusters(clusters []uint8, streams [][]entropyToken) ([]uint8, int) {
+	used := make([]bool, 256)
+	for _, st := range streams {
+		for _, t := range st {
+			used[clusters[t.ctx]] = true
+		}
+	}
+	var remap [256]uint8
+	nextID := 0
+	for c := range 256 {
+		if used[c] {
+			remap[c] = uint8(nextID)
+			nextID++
+		}
+	}
+	if nextID == 0 {
+		out := make([]uint8, len(clusters))
+		return out, 1
+	}
+	out := make([]uint8, len(clusters))
+	for i, c := range clusters {
+		if used[c] {
+			out[i] = remap[c]
+		}
+	}
+	return out, nextID
+}
+
+// writeFrameGlobalFeatures 按帧标志位依次将补丁、样条曲线与噪声合成参数写入帧全局位流
+// 入参: bw 位流写入器, fh 当前帧头, hdr 码流头, feat 待编码的帧特征集合, baseCorrX X通道基础相关性系数, baseCorrB B通道基础相关性系数
+// 返回: error 特征编码错误
+func writeFrameGlobalFeatures(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader, feat *frameFeaturesEncode, baseCorrX, baseCorrB float64) error {
+	if feat == nil {
+		return nil
+	}
+	if fh.flags&FlagPatches != 0 {
+		if err := encodePatches(bw, feat.patches, hdr); err != nil {
+			return err
+		}
+	}
+	if fh.flags&FlagSplines != 0 {
+		if err := encodeSplines(bw, feat.splines, baseCorrX, baseCorrB); err != nil {
+			return err
+		}
+	}
+	if fh.flags&FlagNoise != 0 && feat.noise != nil {
+		encodeNoiseParams(bw, *feat.noise)
+	}
+	return nil
+}
+
+// extractLF 从变长DCT块的变换系数中反缩放并提取8x8网格级别的低频直流值
+// 入参: coeffs 正向变换系数切片, dctType 变长DCT类型编号
+// 返回: []float64 对应覆盖网格的低频直流系数切片
+func extractLF(coeffs []float64, dctType int) []float64 {
+	info := dctTypes[dctType]
+	if !info.isLargeDCT || (info.coveredX == 1 && info.coveredY == 1) {
+		return []float64{coeffs[0]}
+	}
+	cx := info.coeffCols / 8
+	cy := info.coeffRows / 8
+	scaled := make([]float64, cx*cy)
+	for y := range cy {
+		sy := scaleF(y, info.coeffRows)
+		for x := range cx {
+			scaled[y*cx+x] = coeffs[y*info.coeffCols+x] / (scaleF(x, info.coeffCols) * sy)
+		}
+	}
+	return idct2D(scaled, info.coveredY, info.coveredX)
+}
+
+// applyInverseGaborish 在VarDCT编码前对三通道平面执行两次迭代逆Gaborish锐化以抵消解码滤波平滑
+// 入参: planes 待原地锐化的三通道浮点平面, w 填充后平面宽度, h 填充后平面高度, rf 恢复滤波配置
+func applyInverseGaborish(planes [3][]float32, w, h int, rf RestorationFilter) {
+	if !rf.Gaborish || w == 0 || h == 0 {
+		return
+	}
+	tmp := make([]float32, w*h)
+	cur := make([]float32, w*h)
+	for c := range 3 {
+		w1 := float64(rf.GabWeights[c][0])
+		w2 := float64(rf.GabWeights[c][1])
+		invSum := 1.0 / (1.0 + 4.0*w1 + 4.0*w2)
+		wc := invSum
+		wa := w1 * invSum
+		wd := w2 * invSum
+		orig := planes[c]
+		copy(cur, orig)
+		for range 2 {
+			for y := range h {
+				ym := mirrorCoord(y-1, h) * w
+				y0 := y * w
+				yp := mirrorCoord(y+1, h) * w
+				for x := range w {
+					xm := mirrorCoord(x-1, w)
+					xp := mirrorCoord(x+1, w)
+					val := wc*float64(cur[y0+x]) +
+						wa*(float64(cur[y0+xm])+float64(cur[y0+xp])+float64(cur[ym+x])+float64(cur[yp+x])) +
+						wd*(float64(cur[ym+xm])+float64(cur[ym+xp])+float64(cur[yp+xm])+float64(cur[yp+xp]))
+					tmp[y0+x] = float32(float64(cur[y0+x]) + (float64(orig[y0+x]) - val))
+				}
+			}
+			copy(cur, tmp)
+		}
+		copy(orig, cur)
+	}
+}
+
+// distanceFromOptions 根据编码选项中的Butteraugli距离或质量分计算目标失真距离
+// 入参: opts 编码选项配置
+// 返回: float64 计算得到的目标Butteraugli距离
+func distanceFromOptions(opts EncodeOptions) float64 {
+	if opts.Distance > 0 {
+		return float64(opts.Distance)
+	}
+	if opts.Quality > 0 {
+		q := float64(opts.Quality)
+		if q >= 100 {
+			return 0
+		}
+		if q >= 30 {
+			return 0.1 + (100.0-q)*0.09
+		}
+		return 53.0/3000.0*q*q - 23.0/20.0*q + 25.0
+	}
+	return 1.0
+}
+
+// blockRectVariance 计算浮点图像平面指定矩形区域内的像素方差用于变长块划分决策
+// 入参: plane 浮点像素平面, stride 平面行跨度, px0 区域左上角X坐标, py0 区域左上角Y坐标, w 区域宽度, h 区域高度
+// 返回: float64 区域内像素的总体方差
+func blockRectVariance(plane []float32, stride, px0, py0, w, h int) float64 {
+	var sum, sumSq float64
+	n := float64(w * h)
+	for dy := range h {
+		row := plane[(py0+dy)*stride+px0 : (py0+dy)*stride+px0+w]
+		for _, v := range row {
+			fv := float64(v)
+			sum += fv
+			sumSq += fv * fv
+		}
+	}
+	mean := sum / n
+	v := sumSq/n - mean*mean
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+// quantizeACCoeff 结合死区阈值与反量化偏置模型对单个VarDCT交流系数执行最小误差量化
+// 入参: val 原始浮点交流系数, step 反量化步长, qb 绝对值为1时的偏置因子, qbn 高幅值偏置分子
+// 返回: int32 量化后的有符号整数系数
+func quantizeACCoeff(val, step, qb, qbn float64) int32 {
+	if step <= 0 {
+		return 0
+	}
+	raw := val / step
+	absRaw := math.Abs(raw)
+	if absRaw < 0.56 {
+		return 0
+	}
+	sign := 1.0
+	if raw < 0 {
+		sign = -1.0
+	}
+	if absRaw < 1.5 {
+		e0 := absRaw
+		e1 := math.Abs(absRaw - qb)
+		e2 := math.Abs(absRaw - (2.0 - qbn/2.0))
+		if e0 <= e1 && e0 <= e2 {
+			return 0
+		}
+		if e1 <= e2 {
+			return int32(sign)
+		}
+		return int32(2 * sign)
+	}
+	est := math.Round(absRaw + qbn/absRaw)
+	if est < 1 {
+		est = 1
+	}
+	bestQ := int32(est)
+	bestErr := math.MaxFloat64
+	for cand := max(int32(1), bestQ-1); cand <= bestQ+1; cand++ {
+		var qf float64
+		if cand == 1 {
+			qf = qb
+		} else {
+			qf = float64(cand) - qbn/float64(cand)
+		}
+		e := math.Abs(absRaw - qf)
+		if e < bestErr {
+			bestErr = e
+			bestQ = cand
+		}
+	}
+	if sign < 0 {
+		return -bestQ
+	}
+	return bestQ
+}
+
+// dequantizeACCoeff 按JXL量化偏置公式将单个量化整数交流系数还原为浮点值
+// 入参: qv 量化整数交流系数, step 反量化步长, qb 绝对值为1时的偏置因子, qbn 高幅值偏置分子
+// 返回: float64 反量化后的浮点交流系数
+func dequantizeACCoeff(qv int32, step, qb, qbn float64) float64 {
+	if qv == 0 {
+		return 0
+	}
+	qf := float64(qv)
+	if qv == 1 || qv == -1 {
+		qf *= qb
+	} else {
+		qf -= qbn / qf
+	}
+	return qf * step
+}
+
+// collectPassGroupTokens 收集单个VarDCT高频分组在某一Pass内的非零计数与交流系数熵编码令牌
+// 入参: vd VarDCT帧数据结构, fh 当前帧头, groupIdx 当前分组索引, passCoeffs 当前Pass各通道块量化系数
+// 返回: []entropyToken 收集得到的有序熵令牌切片
+func collectPassGroupTokens(vd *vardctFrameData, fh *frameHeader, groupIdx int, passCoeffs [3][][]int32) []entropyToken {
+	codedW, codedH := fh.codedSize()
+	gd := fh.groupDim()
+	gxCount := (codedW + gd - 1) / gd
+	gx := groupIdx % gxCount
+	gy := groupIdx / gxCount
+	x0 := gx * gd
+	y0 := gy * gd
+	gw := min(gd, codedW-x0)
+	gh := min(gd, codedH-y0)
+	bx0 := x0 / 8
+	by0 := y0 / 8
+	gbw := (gw + 7) / 8
+	gbh := (gh + 7) / 8
+	maxHS := max(vd.chanHShift[0], max(vd.chanHShift[1], vd.chanHShift[2]))
+	maxVS := max(vd.chanVShift[0], max(vd.chanVShift[1], vd.chanVShift[2]))
+	if vd.anySub {
+		gbw = ((gbw + (1 << maxHS) - 1) >> maxHS) << maxHS
+		gbh = ((gbh + (1 << maxVS) - 1) >> maxVS) << maxVS
+	}
+	nbBlockCtx := vd.bctx.numBlockCtx
+	useLF := fh.flags&FlagUseLFFrame != 0
+	var nzGrid [3][]int
+	var nzW [3]int
+	for c := range 3 {
+		nw := (gbw + (1 << vd.chanHShift[c]) - 1) >> vd.chanHShift[c]
+		nh := (gbh + (1 << vd.chanVShift[c]) - 1) >> vd.chanVShift[c]
+		nzW[c] = nw
+		nzGrid[c] = make([]int, nw*nh)
+	}
+	tokens := make([]entropyToken, 0, gbw*gbh*24)
+	chanOrder := [3]int{1, 0, 2}
+	for by := range gbh {
+		for bx := range gbw {
+			meta := vd.blockMeta[(by0+by)*vd.blocksW+(bx0+bx)]
+			if !meta.isStart {
+				continue
+			}
+			info := dctTypes[meta.dctType]
+			numBlocks := info.coveredX * info.coveredY
+			size := numBlocks * 64
+			order := naturalCoeffOrders[info.orderID]
+			for _, c := range chanOrder {
+				hs := vd.chanHShift[c]
+				vs := vd.chanVShift[c]
+				if (bx&((1<<hs)-1)) != 0 || (by&((1<<vs)-1)) != 0 {
+					continue
+				}
+				cbx := bx >> hs
+				cby := by >> vs
+				gcx := (bx0 + bx) >> hs
+				gcy := (by0 + by) >> vs
+				var qdc [3]int32
+				if !useLF {
+					for cc := range 3 {
+						qcx := (bx0 + bx) >> vd.chanHShift[cc]
+						qcy := (by0 + by) >> vd.chanVShift[cc]
+						qdc[cc] = vd.lfQuant[cc][qcy*vd.lfBlocksW[cc]+qcx]
+					}
+				}
+				bCtx := vd.bctx.blockContext(c, info.orderID, meta.hfMul, qdc, useLF)
+				nw := nzW[c]
+				var predNZ int
+				if cbx == 0 && cby == 0 {
+					predNZ = 32
+				} else if cbx == 0 {
+					predNZ = nzGrid[c][(cby-1)*nw+cbx]
+				} else if cby == 0 {
+					predNZ = nzGrid[c][cby*nw+cbx-1]
+				} else {
+					predNZ = (nzGrid[c][(cby-1)*nw+cbx] + nzGrid[c][cby*nw+cbx-1] + 1) >> 1
+				}
+				if predNZ > 64 {
+					predNZ = 64
+				}
+				var nzCtx int
+				if predNZ < 8 {
+					nzCtx = bCtx + nbBlockCtx*predNZ
+				} else {
+					nzCtx = bCtx + nbBlockCtx*(4+predNZ/2)
+				}
+				blkIdx := gcy*vd.lfBlocksW[c] + gcx
+				qArr := passCoeffs[c][blkIdx]
+				nz := 0
+				if qArr != nil {
+					for k := numBlocks; k < size; k++ {
+						if qArr[order[k]] != 0 {
+							nz++
+						}
+					}
+				}
+				tokens = append(tokens, entropyToken{ctx: uint16(nzCtx), val: uint32(nz)})
+				avgNZ := (nz + numBlocks - 1) / numBlocks
+				for dy := range info.coveredY {
+					for dx := range info.coveredX {
+						if cby+dy < len(nzGrid[c])/nw && cbx+dx < nw {
+							nzGrid[c][(cby+dy)*nw+(cbx+dx)] = avgNZ
+						}
+					}
+				}
+				if nz == 0 {
+					continue
+				}
+				baseCtx := bCtx*458 + 37*nbBlockCtx
+				remNZ := nz
+				prev := 1
+				if remNZ > size/16 {
+					prev = 0
+				}
+				for k := numBlocks; k < size && remNZ > 0; k++ {
+					nzIdx := (remNZ + numBlocks - 1) / numBlocks
+					kIdx := k / numBlocks
+					cCtx := (coeffNumNonzeroContext[nzIdx]+coeffFreqContext[kIdx])*2 + prev + baseCtx
+					v := qArr[order[k]]
+					if v != 0 {
+						tokens = append(tokens, entropyToken{ctx: uint16(cCtx), val: packSigned(v)})
+						remNZ--
+						prev = 1
+					} else {
+						tokens = append(tokens, entropyToken{ctx: uint16(cCtx), val: 0})
+						prev = 0
+					}
+				}
+			}
+		}
+	}
+	return tokens
+}
+
+// splitVarDCTPasses 按多Pass移位配置将VarDCT块量化系数拆分为各渐进Pass的残差系数
+// 入参: vd VarDCT帧数据结构, passes 多Pass渐进配置
+// 返回: [][3][][]int32 按Pass索引与通道组织的量化系数切片
+func splitVarDCTPasses(vd *vardctFrameData, passes PassesInfo) [][3][][]int32 {
+	np := int(passes.NumPasses)
+	if np <= 1 {
+		return [][3][][]int32{vd.blockCoeffs}
+	}
+	res := make([][3][][]int32, np)
+	for p := range np {
+		for c := range 3 {
+			res[p][c] = make([][]int32, len(vd.blockCoeffs[c]))
+		}
+	}
+	for c := range 3 {
+		for idx, qArr := range vd.blockCoeffs[c] {
+			if qArr == nil {
+				continue
+			}
+			rem := make([]int32, len(qArr))
+			copy(rem, qArr)
+			for p := range np {
+				var sh uint
+				if p < len(passes.Shift) {
+					sh = uint(passes.Shift[p])
+				}
+				out := make([]int32, len(qArr))
+				anyNZ := false
+				for i, v := range rem {
+					if v == 0 {
+						continue
+					}
+					var part int32
+					if sh == 0 {
+						part = v
+					} else {
+						part = v / int32(1<<sh)
+					}
+					if part != 0 {
+						out[i] = part
+						rem[i] -= part << sh
+						anyNZ = true
+					}
+				}
+				if anyNZ {
+					res[p][c][idx] = out
+				}
+			}
+		}
+	}
+	return res
+}
+
+// encodeVarDCTLFGroupStream 编码单个VarDCT低频组的直流通道、低频扩展通道与高频块元数据流
+// 入参: bw 位流写入器, vd VarDCT帧数据结构, fh 当前帧头, lfGroupIdx 当前低频组索引, extraChans 待随帧编码的扩展Modular通道列表, extraQuant 各扩展通道量化步长
+// 返回: error 编码错误
+func encodeVarDCTLFGroupStream(bw *bitWriter, vd *vardctFrameData, fh *frameHeader, lfGroupIdx int, extraChans []modularChannel, extraQuant []int32) error {
+	codedW, codedH := fh.codedSize()
+	lfgd := fh.groupDim() * 8
+	lfx := (codedW + lfgd - 1) / lfgd
+	gx := lfGroupIdx % lfx
+	gy := lfGroupIdx / lfx
+	x0 := gx * lfgd
+	y0 := gy * lfgd
+	lfw := min(lfgd, codedW-x0)
+	lfh := min(lfgd, codedH-y0)
+	bx0 := x0 / 8
+	by0 := y0 / 8
+	maxHS := max(vd.chanHShift[0], max(vd.chanHShift[1], vd.chanHShift[2]))
+	maxVS := max(vd.chanVShift[0], max(vd.chanVShift[1], vd.chanVShift[2]))
+	lfbw := (lfw + 7) / 8
+	lfbh := (lfh + 7) / 8
+	if vd.anySub {
+		lfbw = ((lfbw + (1 << maxHS) - 1) >> maxHS) << maxHS
+		lfbh = ((lfbh + (1 << maxVS) - 1) >> maxVS) << maxVS
+	}
+	if fh.flags&FlagUseLFFrame == 0 {
+		bw.writeBits(0, 2)
+		modOrder := [3]int{1, 0, 2}
+		dcChans := make([]modularChannel, 3)
+		for k := range 3 {
+			c := modOrder[k]
+			cw := lfbw >> vd.chanHShift[c]
+			ch := lfbh >> vd.chanVShift[c]
+			data := make([]int32, cw*ch)
+			srcW := vd.lfBlocksW[c]
+			cbx0 := bx0 >> vd.chanHShift[c]
+			cby0 := by0 >> vd.chanVShift[c]
+			for y := range ch {
+				for x := range cw {
+					data[y*cw+x] = vd.lfQuant[c][(cby0+y)*srcW+(cbx0+x)]
+				}
+			}
+			dcChans[k] = modularChannel{w: cw, h: ch, data: data}
+		}
+		if err := encodeModularSubstream(bw, dcChans, false, 5, true); err != nil {
+			return err
+		}
+	}
+	if len(extraChans) > 0 {
+		var lfSub []modularChannel
+		var lfQ []int32
+		for ci, ch := range extraChans {
+			if ch.hshift < 3 || ch.vshift < 3 {
+				continue
+			}
+			cx := x0 >> ch.hshift
+			cy := y0 >> ch.vshift
+			cw := min((lfw+(1<<ch.hshift)-1)>>ch.hshift, ch.w-cx)
+			chh := min((lfh+(1<<ch.vshift)-1)>>ch.vshift, ch.h-cy)
+			if cw <= 0 || chh <= 0 {
+				continue
+			}
+			d := make([]int32, cw*chh)
+			for ry := range chh {
+				copy(d[ry*cw:(ry+1)*cw], ch.data[(cy+ry)*ch.w+cx:(cy+ry)*ch.w+cx+cw])
+			}
+			lfSub = append(lfSub, modularChannel{w: cw, h: chh, hshift: ch.hshift, vshift: ch.vshift, data: d})
+			if ci < len(extraQuant) {
+				lfQ = append(lfQ, extraQuant[ci])
+			} else {
+				lfQ = append(lfQ, 1)
+			}
+		}
+		if len(lfSub) > 0 {
+			if err := encodeModularSubstreamEx(bw, lfSub, modularEncodeConfig{predictor: 5, quantSteps: lfQ, useANS: true}); err != nil {
+				return err
+			}
+		}
+	}
+	bwRaw := lfbw
+	bhRaw := lfbh
+	var dctList []int32
+	var mulList []int32
+	for y := range bhRaw {
+		for x := range bwRaw {
+			meta := vd.blockMeta[(by0+y)*vd.blocksW+(bx0+x)]
+			if meta.isStart {
+				dctList = append(dctList, int32(meta.dctType))
+				mulList = append(mulList, meta.hfMul-1)
+			}
+		}
+	}
+	nbBlocks := len(dctList)
+	nbBits := int(ceilLog2(uint32(bwRaw * bhRaw)))
+	bw.writeBits(uint64(nbBlocks-1), nbBits)
+	cw64 := (bwRaw + 7) / 8
+	ch64 := (bhRaw + 7) / 8
+	cx0 := x0 / 64
+	cy0 := y0 / 64
+	xFromY := make([]int32, cw64*ch64)
+	bFromY := make([]int32, cw64*ch64)
+	for y := range ch64 {
+		for x := range cw64 {
+			si := (cy0+y)*vd.corrW + (cx0 + x)
+			xFromY[y*cw64+x] = vd.xFromY[si]
+			bFromY[y*cw64+x] = vd.bFromY[si]
+		}
+	}
+	blkInfo := make([]int32, nbBlocks*2)
+	copy(blkInfo[:nbBlocks], dctList)
+	copy(blkInfo[nbBlocks:], mulList)
+	sharp := make([]int32, bwRaw*bhRaw)
+	for y := range bhRaw {
+		for x := range bwRaw {
+			sharp[y*bwRaw+x] = vd.sharpness[(by0+y)*vd.blocksW+(bx0+x)]
+		}
+	}
+	hfChans := []modularChannel{
+		{w: cw64, h: ch64, data: xFromY},
+		{w: cw64, h: ch64, data: bFromY},
+		{w: nbBlocks, h: 2, data: blkInfo},
+		{w: bwRaw, h: bhRaw, data: sharp},
+	}
+	return encodeModularSubstream(bw, hfChans, false, 0, true)
+}
+
+// encodeVarDCTCore 将已量化的VarDCT帧数据、特征与扩展通道编码为帧TOC所需的全部分段字节切片
+// 入参: ctx 控制取消的Context, fh 当前帧头, hdr 码流头, vd 已填充量化系数的VarDCT帧数据, lfDef 低频反量化乘数是否采用默认值, corrDef 通道相关性是否采用默认值, raw8 可选自定义8x8反量化矩阵, extraChans 扩展Modular通道列表, extraQuant 扩展通道量化步长列表, feat 帧全局特征配置, workers 并发工作Goroutine数量
+// 返回: [][]byte 按JXL分段顺序排列的字节切片列表, error 编码或取消错误
+func encodeVarDCTCore(
+	ctx context.Context,
+	fh *frameHeader,
+	hdr *codestreamHeader,
+	vd *vardctFrameData,
+	lfDef bool,
+	corrDef bool,
+	raw8 *rawDequant8x8,
+	extraChans []modularChannel,
+	extraQuant []int32,
+	feat *frameFeaturesEncode,
+	workers int,
+) ([][]byte, error) {
+	numGroups, numLFGroups, numSections := fh.groupCounts()
+	codedW, codedH := fh.codedSize()
+	gd := fh.groupDim()
+	gxCount := (codedW + gd - 1) / gd
+	np := int(fh.passes.NumPasses)
+	if np < 1 {
+		np = 1
+	}
+	passData := splitVarDCTPasses(vd, fh.passes)
+	passTokens := make([][][]entropyToken, np)
+	for p := range np {
+		passTokens[p] = make([][]entropyToken, numGroups)
+		if err := runWorkers(ctx, workers, numGroups, func(_ context.Context, g int) error {
+			passTokens[p][g] = collectPassGroupTokens(vd, fh, g, passData[p])
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	globalExtraCount := 0
+	if numSections == 1 {
+		globalExtraCount = len(extraChans)
+	} else {
+		for _, ch := range extraChans {
+			if ch.w > gd || ch.h > gd {
+				break
+			}
+			globalExtraCount++
+		}
+	}
+	globalExtra := extraChans[:globalExtraCount]
+	remExtra := extraChans[globalExtraCount:]
+	var globalQuant, remQuant []int32
+	if len(extraQuant) >= globalExtraCount {
+		globalQuant = extraQuant[:globalExtraCount]
+		remQuant = extraQuant[globalExtraCount:]
+	} else if len(extraQuant) > 0 {
+		globalQuant = extraQuant
+	}
+	baseClusters := buildHFPassClusterMap(1, vd.bctx.numBlockCtx)
+	numDist := len(baseClusters)
+	if numSections == 1 {
+		bw := newBitWriter(codedW * codedH)
+		if err := writeFrameGlobalFeatures(bw, fh, hdr, feat, float64(vd.corr.baseCorrX), float64(vd.corr.baseCorrB)); err != nil {
+			return nil, err
+		}
+		if err := writeLFChannelDequant(bw, vd.lfDequant, lfDef); err != nil {
+			return nil, err
+		}
+		if err := writeQuantizer(bw, vd.quantizer); err != nil {
+			return nil, err
+		}
+		bw.writeBool(true)
+		if err := writeLFChannelCorr(bw, vd.corr, corrDef); err != nil {
+			return nil, err
+		}
+		bw.writeBool(false)
+		if len(globalExtra) > 0 {
+			if err := encodeModularSubstreamEx(bw, globalExtra, modularEncodeConfig{predictor: 5, quantSteps: globalQuant, useANS: true}); err != nil {
+				return nil, err
+			}
+		}
+		if err := encodeVarDCTLFGroupStream(bw, vd, fh, 0, nil, nil); err != nil {
+			return nil, err
+		}
+		if err := writeDequantMatrices(bw, raw8); err != nil {
+			return nil, err
+		}
+		if err := bw.writeU32(0, 0x5f, 0, 0x13, 0, 0x00, 0, 0, 13); err != nil {
+			return nil, err
+		}
+		cl, _ := remapActiveClusters(baseClusters, passTokens[0])
+		ee, err := buildAndWriteEntropyEncoder(bw, numDist, cl, passTokens[0], nil, true)
+		if err != nil {
+			return nil, err
+		}
+		ee.encodeStream(bw, passTokens[0][0])
+		return [][]byte{bw.bytes()}, nil
+	}
+	sections := make([][]byte, numSections)
+	lfgBW := newBitWriter(256)
+	if err := writeFrameGlobalFeatures(lfgBW, fh, hdr, feat, float64(vd.corr.baseCorrX), float64(vd.corr.baseCorrB)); err != nil {
+		return nil, err
+	}
+	if err := writeLFChannelDequant(lfgBW, vd.lfDequant, lfDef); err != nil {
+		return nil, err
+	}
+	if err := writeQuantizer(lfgBW, vd.quantizer); err != nil {
+		return nil, err
+	}
+	lfgBW.writeBool(true)
+	if err := writeLFChannelCorr(lfgBW, vd.corr, corrDef); err != nil {
+		return nil, err
+	}
+	lfgBW.writeBool(false)
+	if len(globalExtra) > 0 {
+		if err := encodeModularSubstreamEx(lfgBW, globalExtra, modularEncodeConfig{predictor: 5, quantSteps: globalQuant, useANS: true}); err != nil {
+			return nil, err
+		}
+	} else if len(extraChans) > 0 {
+		lfgBW.writeBool(false)
+		lfgBW.writeBool(true)
+		if err := lfgBW.writeU32(0, 0, 0, 1, 0, 2, 4, 18, 8); err != nil {
+			return nil, err
+		}
+		encodeModularSingleTree(lfgBW, 5)
+		encodeEntropyStreamPrefix(lfgBW, 1, nil, []uint8{0}, nil)
+	}
+	sections[0] = lfgBW.bytes()
+	if err := runWorkers(ctx, workers, numLFGroups, func(_ context.Context, lfg int) error {
+		bw := newBitWriter(1024)
+		if err := encodeVarDCTLFGroupStream(bw, vd, fh, lfg, remExtra, remQuant); err != nil {
+			return err
+		}
+		sections[1+lfg] = bw.bytes()
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	hfGlobalBW := newBitWriter(4096)
+	if err := writeDequantMatrices(hfGlobalBW, raw8); err != nil {
+		return nil, err
+	}
+	npBits := int(ceilLog2(uint32(numGroups)))
+	hfGlobalBW.writeBits(0, npBits)
+	encoders := make([]*entropyEncoder, np)
+	for p := range np {
+		if err := hfGlobalBW.writeU32(0, 0x5f, 0, 0x13, 0, 0x00, 0, 0, 13); err != nil {
+			return nil, err
+		}
+		cl, _ := remapActiveClusters(baseClusters, passTokens[p])
+		ee, err := buildAndWriteEntropyEncoder(hfGlobalBW, numDist, cl, passTokens[p], nil, true)
+		if err != nil {
+			return nil, err
+		}
+		encoders[p] = ee
+	}
+	sections[1+numLFGroups] = hfGlobalBW.bytes()
+	for p := range np {
+		passBase := 2 + numLFGroups + p*numGroups
+		ee := encoders[p]
+		minShift, maxShift := passShiftRange(fh.passes, p)
+		hasExtraPass := len(remExtra) > 0 && minShift < maxShift
+		if err := runWorkers(ctx, workers, numGroups, func(_ context.Context, g int) error {
+			gbw := newBitWriter(2048)
+			ee.encodeStream(gbw, passTokens[p][g])
+			if hasExtraPass {
+				gx := g % gxCount
+				gy := g / gxCount
+				x0 := gx * gd
+				y0 := gy * gd
+				gw := min(gd, codedW-x0)
+				gh := min(gd, codedH-y0)
+				var sub []modularChannel
+				var subQ []int32
+				for ci, ch := range remExtra {
+					if ch.hshift >= 3 && ch.vshift >= 3 {
+						continue
+					}
+					ms := min(ch.hshift, ch.vshift)
+					if ms < minShift || ms >= maxShift {
+						continue
+					}
+					cx := x0 >> ch.hshift
+					cy := y0 >> ch.vshift
+					cw := min((gw+(1<<ch.hshift)-1)>>ch.hshift, ch.w-cx)
+					chh := min((gh+(1<<ch.vshift)-1)>>ch.vshift, ch.h-cy)
+					if cw <= 0 || chh <= 0 {
+						continue
+					}
+					d := make([]int32, cw*chh)
+					for ry := range chh {
+						copy(d[ry*cw:(ry+1)*cw], ch.data[(cy+ry)*ch.w+cx:(cy+ry)*ch.w+cx+cw])
+					}
+					sub = append(sub, modularChannel{w: cw, h: chh, hshift: ch.hshift, vshift: ch.vshift, data: d})
+					if ci < len(remQuant) {
+						subQ = append(subQ, remQuant[ci])
+					} else {
+						subQ = append(subQ, 1)
+					}
+				}
+				if len(sub) > 0 {
+					if err := encodeModularSubstreamEx(gbw, sub, modularEncodeConfig{predictor: 5, quantSteps: subQ, useANS: true}); err != nil {
+						return err
+					}
+				}
+			}
+			sections[passBase+g] = gbw.bytes()
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return sections, nil
+}
+
+// encodeVarDCTFrameData 对输入光栅执行XYB转换、块划分、正向变换、CfL估计、量化与VarDCT分段编码
+// 入参: ctx 控制取消的Context, raster 输入光栅图像, hdr 码流头, fh 当前帧头, opts 编码选项, feat 帧全局特征配置
+// 返回: [][]byte 编码生成的帧分段字节列表, *vardctFrameData 编码过程中的VarDCT帧数据, error 编码错误
+func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamHeader, fh *frameHeader, opts EncodeOptions, feat *frameFeaturesEncode) ([][]byte, *vardctFrameData, error) {
+	w, h := raster.Width, raster.Height
+	dist := distanceFromOptions(opts)
+	if dist < 0.01 {
+		dist = 0.01
+	}
+	effort := opts.Effort
+	if effort <= 0 {
+		effort = 7
+	}
+	xP, yP, bP := rasterToXYBPlanes(raster, hdr.colorEncoding, hdr.toneMapping.IntensityTarget)
+	bw := (w + 7) / 8
+	bh := (h + 7) / 8
+	padW := bw * 8
+	padH := bh * 8
+	var padded [3][]float32
+	srcP := [3][]float32{xP, yP, bP}
+	for c := range 3 {
+		dst := make([]float32, padW*padH)
+		for y := range padH {
+			sy := min(y, h-1)
+			sRow := srcP[c][sy*w : (sy+1)*w]
+			dRow := dst[y*padW : (y+1)*padW]
+			copy(dRow[:w], sRow)
+			last := sRow[w-1]
+			for x := w; x < padW; x++ {
+				dRow[x] = last
+			}
+		}
+		padded[c] = dst
+	}
+	if fh.restoration.Gaborish {
+		applyInverseGaborish(padded, padW, padH, fh.restoration)
+	}
+	targetQ := 0.85 / dist
+	baseHFMul := int32(16)
+	if dist < 0.25 {
+		baseHFMul = 32
+	} else if dist > 3.0 {
+		baseHFMul = 8
+	}
+	gsFloat := math.Round(65536.0 * targetQ / float64(baseHFMul))
+	if gsFloat < 1 {
+		gsFloat = 1
+	}
+	if gsFloat > 65535 {
+		gsFloat = 65535
+	}
+	gs := uint32(gsFloat)
+	qlfFloat := math.Round(65536.0 / (float64(gs) * math.Max(0.2, dist)))
+	if qlfFloat < 1 {
+		qlfFloat = 1
+	}
+	if qlfFloat > 256 {
+		qlfFloat = 256
+	}
+	qlf := uint32(qlfFloat)
+	lfDequant := [3]float32{1.0 / 4096.0, 1.0 / 512.0, 1.0 / 256.0}
+	q := vardctQuantizer{globalScale: gs, quantLF: qlf}
+	bctx := blockCtxMap{ctxMap: defaultBlockCtxMapValues, numBlockCtx: 15}
+	corr := lfChannelCorr{colourFactor: 84, baseCorrX: 0.0, baseCorrB: 1.0, xFactorLF: 128, bFactorLF: 128}
+	vd := initVarDCTFrameData(fh, lfDequant, q, bctx, corr, false)
+	dm := &dequantMatrices{}
+	for idx := range 17 {
+		var err error
+		dm.mats[idx], err = buildDefaultQuantMatrix(idx)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	vd.dequant = dm
+	gd := fh.groupDim()
+	gBlocks := gd / 8
+	covered := make([]bool, bw*bh)
+	isFreeRect := func(bx, by, rx, ry int) bool {
+		gxRem := gBlocks - (bx % gBlocks)
+		gyRem := gBlocks - (by % gBlocks)
+		if bx+rx > bw || by+ry > bh || gxRem < rx || gyRem < ry {
+			return false
+		}
+		for dy := range ry {
+			for dx := range rx {
+				if covered[(by+dy)*bw+(bx+dx)] {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	for by := range bh {
+		for bx := range bw {
+			if covered[by*bw+bx] {
+				continue
+			}
+			dt := uint8(dct8x8)
+			cx, cy := 1, 1
+			if effort >= 5 {
+				switch {
+				case isFreeRect(bx, by, 4, 4) && blockRectVariance(padded[1], padW, bx*8, by*8, 32, 32) < 0.00015*dist:
+					dt, cx, cy = dct32x32, 4, 4
+				case effort >= 7 && isFreeRect(bx, by, 4, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 32, 16) < 0.00025*dist:
+					dt, cx, cy = dct16x32, 4, 2
+				case effort >= 7 && isFreeRect(bx, by, 2, 4) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 32) < 0.00025*dist:
+					dt, cx, cy = dct32x16, 2, 4
+				case isFreeRect(bx, by, 2, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 16) < 0.0006*dist:
+					dt, cx, cy = dct16x16, 2, 2
+				case effort >= 7 && isFreeRect(bx, by, 2, 1) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 8) < 0.0008*dist:
+					dt, cx, cy = dct8x16, 2, 1
+				case effort >= 7 && isFreeRect(bx, by, 1, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 8, 16) < 0.0008*dist:
+					dt, cx, cy = dct16x8, 1, 2
+				}
+			}
+			v8 := blockRectVariance(padded[1], padW, bx*8, by*8, cx*8, cy*8)
+			if dt == dct8x8 && effort >= 8 && v8 > 0.04 {
+				vt := blockRectVariance(padded[1], padW, bx*8, by*8, 8, 4)
+				vb := blockRectVariance(padded[1], padW, bx*8, by*8+4, 8, 4)
+				vl := blockRectVariance(padded[1], padW, bx*8, by*8, 4, 8)
+				vr := blockRectVariance(padded[1], padW, bx*8+4, by*8, 4, 8)
+				if vt+vb < v8*0.8 && vt+vb <= vl+vr {
+					dt = dct4x8
+				} else if vl+vr < v8*0.8 {
+					dt = dct8x4
+				} else if v8 > 0.09 {
+					dt = dct4x4
+				}
+			}
+			mul := baseHFMul
+			if v8 > 0.015 {
+				mul = max(int32(1), int32(math.Round(float64(baseHFMul)*0.75)))
+			} else if v8 < 0.0004 {
+				mul = min(int32(256), int32(math.Round(float64(baseHFMul)*1.2)))
+			}
+			sh := int32(4)
+			if v8 > 0.008 {
+				sh = 2
+			} else if v8 < 0.0005 {
+				sh = 6
+			}
+			for dy := range cy {
+				for dx := range cx {
+					idx := (by+dy)*bw + (bx + dx)
+					covered[idx] = true
+					vd.blockMeta[idx] = vardctBlockMeta{
+						dctType: dt,
+						hfMul:   mul,
+						isStart: dx == 0 && dy == 0,
+					}
+					vd.sharpness[idx] = sh
+				}
+			}
+		}
+	}
+	invScale := 65536.0 / (float64(q.globalScale) * float64(q.quantLF))
+	mDC := [3]float64{
+		float64(lfDequant[0]) * invScale,
+		float64(lfDequant[1]) * invScale,
+		float64(lfDequant[2]) * invScale,
+	}
+	invGS := 65536.0 / float64(q.globalScale)
+	qmScale := [3]float64{
+		math.Pow(0.8, float64(int(fh.xQMScale)-2)),
+		1.0,
+		math.Pow(0.8, float64(int(fh.bQMScale)-2)),
+	}
+	oim := hdr.opsinMatrix
+	qbn := float64(oim.QuantBiasNumerator)
+	kXLF := float64(corr.baseCorrX)
+	kBLF := float64(corr.baseCorrB)
+	numBlocksTotal := bw * bh
+	rawCoeffs := [3][][]float64{
+		make([][]float64, numBlocksTotal),
+		make([][]float64, numBlocksTotal),
+		make([][]float64, numBlocksTotal),
+	}
+	lfRaw := [3][]float64{
+		make([]float64, numBlocksTotal),
+		make([]float64, numBlocksTotal),
+		make([]float64, numBlocksTotal),
+	}
+	if err := runWorkers(ctx, opts.Workers, bh, func(_ context.Context, by int) error {
+		for bx := range bw {
+			bi := by*bw + bx
+			meta := vd.blockMeta[bi]
+			if !meta.isStart {
+				continue
+			}
+			info := dctTypes[meta.dctType]
+			cols, rows := info.cols, info.rows
+			cx, cy := info.coveredX, info.coveredY
+			samp := make([]float64, cols*rows)
+			for c := range 3 {
+				src := padded[c]
+				for dy := range rows {
+					sOff := (by*8+dy)*padW + bx*8
+					dOff := dy * cols
+					for dx := range cols {
+						samp[dOff+dx] = float64(src[sOff+dx])
+					}
+				}
+				coeffs := samplesToTransformCoeffs(samp, int(meta.dctType))
+				rawCoeffs[c][bi] = coeffs
+				lfBlk := extractLF(coeffs, int(meta.dctType))
+				for dy := range cy {
+					for dx := range cx {
+						lfRaw[c][(by+dy)*bw+(bx+dx)] = lfBlk[dy*cx+dx]
+					}
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, err
+	}
+	for i := range numBlocksTotal {
+		qy := int32(math.Round(lfRaw[1][i] / mDC[1]))
+		vd.lfQuant[1][i] = qy
+		recY := float64(qy) * mDC[1]
+		vd.lfPlanes[1][i] = recY
+		qx := int32(math.Round((lfRaw[0][i] - kXLF*recY) / mDC[0]))
+		vd.lfQuant[0][i] = qx
+		vd.lfPlanes[0][i] = float64(qx)*mDC[0] + kXLF*recY
+		qb := int32(math.Round((lfRaw[2][i] - kBLF*recY) / mDC[2]))
+		vd.lfQuant[2][i] = qb
+		vd.lfPlanes[2][i] = float64(qb)*mDC[2] + kBLF*recY
+	}
+	if effort >= 5 {
+		for cy64 := range vd.corrH {
+			for cx64 := range vd.corrW {
+				var sumYY, sumXY, sumBY float64
+				byStart, byEnd := cy64*8, min(bh, (cy64+1)*8)
+				bxStart, bxEnd := cx64*8, min(bw, (cx64+1)*8)
+				for by := byStart; by < byEnd; by++ {
+					for bx := bxStart; bx < bxEnd; bx++ {
+						bi := by*bw + bx
+						meta := vd.blockMeta[bi]
+						if !meta.isStart {
+							continue
+						}
+						info := dctTypes[meta.dctType]
+						cRows, cCols := info.coeffRows, info.coeffCols
+						lfx, lfy := cCols/8, cRows/8
+						cyArr := rawCoeffs[1][bi]
+						cxArr := rawCoeffs[0][bi]
+						cbArr := rawCoeffs[2][bi]
+						for y := range cRows {
+							rOff := y * cCols
+							for x := range cCols {
+								if x < lfx && y < lfy {
+									continue
+								}
+								yv := cyArr[rOff+x]
+								sumYY += yv * yv
+								sumXY += cxArr[rOff+x] * yv
+								sumBY += (cbArr[rOff+x] - yv) * yv
+							}
+						}
+					}
+				}
+				if sumYY > 1e-6 {
+					dx := int32(math.Round((sumXY / sumYY) * float64(corr.colourFactor)))
+					db := int32(math.Round((sumBY / sumYY) * float64(corr.colourFactor)))
+					if dx < -128 {
+						dx = -128
+					} else if dx > 127 {
+						dx = 127
+					}
+					if db < -128 {
+						db = -128
+					} else if db > 127 {
+						db = 127
+					}
+					vd.xFromY[cy64*vd.corrW+cx64] = dx
+					vd.bFromY[cy64*vd.corrW+cx64] = db
+				}
+			}
+		}
+	}
+	if err := runWorkers(ctx, opts.Workers, bh, func(_ context.Context, by int) error {
+		for bx := range bw {
+			bi := by*bw + bx
+			meta := vd.blockMeta[bi]
+			if !meta.isStart {
+				continue
+			}
+			info := dctTypes[meta.dctType]
+			cCols, cRows := info.coeffCols, info.coeffRows
+			lfx, lfy := cCols/8, cRows/8
+			size := cCols * cRows
+			mulBase := invGS / float64(meta.hfMul)
+			cIdx := (by/8)*vd.corrW + (bx / 8)
+			kX := float64(corr.baseCorrX) + float64(vd.xFromY[cIdx])/float64(corr.colourFactor)
+			kB := float64(corr.baseCorrB) + float64(vd.bFromY[cIdx])/float64(corr.colourFactor)
+			dqY := dm.mats[info.quantIdx][1]
+			dqX := dm.mats[info.quantIdx][0]
+			dqB := dm.mats[info.quantIdx][2]
+			mulY := mulBase * qmScale[1]
+			mulX := mulBase * qmScale[0]
+			mulB := mulBase * qmScale[2]
+			qbY := float64(oim.QuantBias[1])
+			qbX := float64(oim.QuantBias[0])
+			qbB := float64(oim.QuantBias[2])
+			qY := make([]int32, size)
+			qX := make([]int32, size)
+			qB := make([]int32, size)
+			recY := make([]float64, size)
+			anyY, anyX, anyB := false, false, false
+			for y := range cRows {
+				rOff := y * cCols
+				for x := range cCols {
+					if x < lfx && y < lfy {
+						continue
+					}
+					pos := rOff + x
+					stepY := mulY * dqY[pos]
+					vy := quantizeACCoeff(rawCoeffs[1][bi][pos], stepY, qbY, qbn)
+					if vy != 0 {
+						qY[pos] = vy
+						recY[pos] = dequantizeACCoeff(vy, stepY, qbY, qbn)
+						anyY = true
+					}
+					stepX := mulX * dqX[pos]
+					vx := quantizeACCoeff(rawCoeffs[0][bi][pos]-kX*recY[pos], stepX, qbX, qbn)
+					if vx != 0 {
+						qX[pos] = vx
+						anyX = true
+					}
+					stepB := mulB * dqB[pos]
+					vb := quantizeACCoeff(rawCoeffs[2][bi][pos]-kB*recY[pos], stepB, qbB, qbn)
+					if vb != 0 {
+						qB[pos] = vb
+						anyB = true
+					}
+				}
+			}
+			if anyY {
+				vd.blockCoeffs[1][bi] = qY
+			}
+			if anyX {
+				vd.blockCoeffs[0][bi] = qX
+			}
+			if anyB {
+				vd.blockCoeffs[2][bi] = qB
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, err
+	}
+	var extraChans []modularChannel
+	var extraQuant []int32
+	if len(raster.ExtraChannels) > 0 {
+		allChans := rasterToModularChannels(raster, hdr.bitDepth)
+		extraChans = allChans[raster.ColorChannels:]
+		extraQuant = computeExtraQuantSteps(raster.ExtraChannels, opts)
+	}
+	sections, err := encodeVarDCTCore(ctx, fh, hdr, vd, true, true, nil, extraChans, extraQuant, feat, opts.Workers)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sections, vd, nil
+}
+
+// encodeLFFrameFromVarDCT 从VarDCT低频平面构造并编码独立Modular低频参考帧比特流
+// 入参: ctx 控制取消的Context, vd 主帧VarDCT数据结构, hdr 码流头, mainFH 主帧帧头, workers 并发工作Goroutine数量
+// 返回: []byte 完整独立LF帧字节切片, error 编码错误
+func encodeLFFrameFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *codestreamHeader, mainFH *frameHeader, workers int) ([]byte, error) {
+	lfFH := &frameHeader{
+		frameType:      FrameLF,
+		encoding:       EncodingModular,
+		lfLevel:        1,
+		upsampling:     1,
+		ecUpsampling:   make([]uint32, len(hdr.extraChannels)),
+		groupSizeShift: 1,
+		xQMScale:       2,
+		bQMScale:       2,
+		passes:         PassesInfo{NumPasses: 1},
+		width:          mainFH.width,
+		height:         mainFH.height,
+		isLast:         false,
+		restoration:    RestorationFilter{Gaborish: false, EPFIters: 0, EPFSigmaModular: 1.0},
+	}
+	for i := range lfFH.ecUpsampling {
+		lfFH.ecUpsampling[i] = 1
+	}
+	cw, ch := lfFH.codedSize()
+	lfDequant := [3]float32{1.0 / 4096.0, 1.0 / 512.0, 1.0 / 256.0}
+	yData := make([]int32, cw*ch)
+	xData := make([]int32, cw*ch)
+	bData := make([]int32, cw*ch)
+	for y := range ch {
+		sy := min(y, vd.lfBlocksH[1]-1)
+		for x := range cw {
+			sx := min(x, vd.lfBlocksW[1]-1)
+			si := sy*vd.lfBlocksW[1] + sx
+			di := y*cw + x
+			yv := int32(math.Round(vd.lfPlanes[1][si] / float64(lfDequant[1])))
+			xv := int32(math.Round(vd.lfPlanes[0][si] / float64(lfDequant[0])))
+			bv := int32(math.Round(vd.lfPlanes[2][si]/float64(lfDequant[2]))) - yv
+			yData[di] = yv
+			xData[di] = xv
+			bData[di] = bv
+		}
+	}
+	chans := []modularChannel{
+		{w: cw, h: ch, data: yData},
+		{w: cw, h: ch, data: xData},
+		{w: cw, h: ch, data: bData},
+	}
+	for _, ec := range hdr.extraChannels {
+		ds := int(ec.DimShift)
+		ew := (cw + (1 << ds) - 1) >> ds
+		eh := (ch + (1 << ds) - 1) >> ds
+		chans = append(chans, modularChannel{w: ew, h: eh, hshift: ds, vshift: ds, data: make([]int32, ew*eh)})
+	}
+	cfg := modularEncodeConfig{predictor: 5, useANS: true}
+	sections, err := encodeModularFrameSections(ctx, chans, cw, ch, lfFH.groupSizeShift, cfg, lfFH, hdr, nil, workers)
+	if err != nil {
+		return nil, err
+	}
+	bw := newBitWriter(cw*ch*4 + 256)
+	if err := writeFrameHeader(bw, lfFH, hdr); err != nil {
+		return nil, err
+	}
+	sizes := make([]uint32, len(sections))
+	for i, s := range sections {
+		sizes[i] = uint32(len(s))
+	}
+	if err := writeFrameTOC(bw, sizes); err != nil {
+		return nil, err
+	}
+	for _, s := range sections {
+		bw.writeBytesAligned(s)
+	}
+	return bw.bytes(), nil
+}

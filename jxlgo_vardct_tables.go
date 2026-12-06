@@ -1,0 +1,858 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package jxlgo
+
+import (
+	"math"
+	"sort"
+)
+
+// dct8x8等常量定义JXL标准支持的27种VarDCT变长块变换类型编号及总数
+const (
+	dct8x8     = 0
+	dctHornuss = 1
+	dct2x2     = 2
+	dct4x4     = 3
+	dct16x16   = 4
+	dct32x32   = 5
+	dct16x8    = 6
+	dct8x16    = 7
+	dct32x8    = 8
+	dct8x32    = 9
+	dct32x16   = 10
+	dct16x32   = 11
+	dct4x8     = 12
+	dct8x4     = 13
+	dctAFV0    = 14
+	dctAFV1    = 15
+	dctAFV2    = 16
+	dctAFV3    = 17
+	dct64x64   = 18
+	dct64x32   = 19
+	dct32x64   = 20
+	dct128x128 = 21
+	dct128x64  = 22
+	dct64x128  = 23
+	dct256x256 = 24
+	dct256x128 = 25
+	dct128x256 = 26
+	numDCTType = 27
+)
+
+// dctTypes 保存全部27种VarDCT变换类型的静态属性查找表
+var dctTypes = [numDCTType]dctTypeInfo{
+	dct8x8:     {8, 8, 1, 1, 0, 0, 8, 8, true},
+	dctHornuss: {8, 8, 1, 1, 1, 1, 8, 8, false},
+	dct2x2:     {8, 8, 1, 1, 2, 1, 8, 8, false},
+	dct4x4:     {8, 8, 1, 1, 3, 1, 8, 8, false},
+	dct16x16:   {16, 16, 2, 2, 4, 2, 16, 16, true},
+	dct32x32:   {32, 32, 4, 4, 5, 3, 32, 32, true},
+	dct16x8:    {16, 8, 2, 1, 6, 4, 8, 16, true},
+	dct8x16:    {8, 16, 1, 2, 6, 4, 8, 16, true},
+	dct32x8:    {32, 8, 4, 1, 7, 5, 8, 32, true},
+	dct8x32:    {8, 32, 1, 4, 7, 5, 8, 32, true},
+	dct32x16:   {32, 16, 4, 2, 8, 6, 16, 32, true},
+	dct16x32:   {16, 32, 2, 4, 8, 6, 16, 32, true},
+	dct4x8:     {8, 8, 1, 1, 9, 1, 8, 8, false},
+	dct8x4:     {8, 8, 1, 1, 9, 1, 8, 8, false},
+	dctAFV0:    {8, 8, 1, 1, 10, 1, 8, 8, false},
+	dctAFV1:    {8, 8, 1, 1, 10, 1, 8, 8, false},
+	dctAFV2:    {8, 8, 1, 1, 10, 1, 8, 8, false},
+	dctAFV3:    {8, 8, 1, 1, 10, 1, 8, 8, false},
+	dct64x64:   {64, 64, 8, 8, 11, 7, 64, 64, true},
+	dct64x32:   {64, 32, 8, 4, 12, 8, 32, 64, true},
+	dct32x64:   {32, 64, 4, 8, 12, 8, 32, 64, true},
+	dct128x128: {128, 128, 16, 16, 13, 9, 128, 128, true},
+	dct128x64:  {128, 64, 16, 8, 14, 10, 64, 128, true},
+	dct64x128:  {64, 128, 8, 16, 14, 10, 64, 128, true},
+	dct256x256: {256, 256, 32, 32, 15, 11, 256, 256, true},
+	dct256x128: {256, 128, 32, 16, 16, 12, 128, 256, true},
+	dct128x256: {128, 256, 16, 32, 16, 12, 128, 256, true},
+}
+
+// quantMatrixDims 保存17种VarDCT反量化矩阵的行列尺寸表
+var quantMatrixDims = [17][2]int{
+	{8, 8}, {8, 8}, {8, 8}, {8, 8},
+	{16, 16}, {32, 32}, {8, 16}, {8, 32},
+	{16, 32}, {8, 8}, {8, 8}, {64, 64},
+	{32, 64}, {128, 128}, {64, 128}, {256, 256},
+	{128, 256},
+}
+
+// orderIDDims 保存13种VarDCT系数扫描顺序组对应的系数矩阵行列尺寸表
+var orderIDDims = [13][2]int{
+	{8, 8}, {8, 8}, {16, 16}, {32, 32},
+	{8, 16}, {8, 32}, {16, 32}, {64, 64},
+	{32, 64}, {128, 128}, {64, 128}, {256, 256},
+	{128, 256},
+}
+
+// naturalCoeffOrders 保存13种VarDCT系数扫描顺序组的自然低频优先之字形扫描顺序表
+var naturalCoeffOrders = func() [13][]uint32 {
+	var orders [13][]uint32
+	for id := range 13 {
+		bh := orderIDDims[id][0]
+		bw := orderIDDims[id][1]
+		cx := bw / 8
+		cy := bh / 8
+		maxC := max(cx, cy)
+		type entry struct {
+			idx  uint32
+			key1 int
+			key2 int
+		}
+		var llf []uint32
+		var hf []entry
+		for y := range cy {
+			for x := range cx {
+				llf = append(llf, uint32(y*bw+x))
+			}
+		}
+		for y := range bh {
+			for x := range bw {
+				if x < cx && y < cy {
+					continue
+				}
+				sx := x * maxC / cx
+				sy := y * maxC / cy
+				k1 := sx + sy
+				k2 := sx - sy
+				if k1&1 == 1 {
+					k2 = -k2
+				}
+				hf = append(hf, entry{idx: uint32(y*bw + x), key1: k1, key2: k2})
+			}
+		}
+		sort.Slice(hf, func(i, j int) bool {
+			if hf[i].key1 != hf[j].key1 {
+				return hf[i].key1 < hf[j].key1
+			}
+			return hf[i].key2 < hf[j].key2
+		})
+		out := make([]uint32, 0, bw*bh)
+		out = append(out, llf...)
+		for _, e := range hf {
+			out = append(out, e.idx)
+		}
+		orders[id] = out
+	}
+	return orders
+}()
+
+// afvBasis 保存4x4 AFV非对称变换的16x16正交基矩阵
+var afvBasis = [16][16]float64{
+	{0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25},
+	{0.876902929799142, 0.2206518106944235, -0.10140050393753763, -0.1014005039375375, 0.2206518106944236, -0.10140050393753777, -0.10140050393753772, -0.10140050393753763, -0.10140050393753758, -0.10140050393753769, -0.1014005039375375, -0.10140050393753768, -0.10140050393753768, -0.10140050393753759, -0.10140050393753763, -0.10140050393753741},
+	{0.0, 0.0, 0.40670075830260755, 0.44444816619734445, 0.0, 0.0, 0.19574399372042936, 0.2929100136981264, -0.40670075830260716, -0.19574399372042872, 0.0, 0.11379074460448091, -0.44444816619734384, -0.29291001369812636, -0.1137907446044814, 0.0},
+	{0.0, 0.0, -0.21255748058288748, 0.3085497062849767, 0.0, 0.4706702258572536, -0.1621205195722993, 0.0, -0.21255748058287047, -0.1621205195722897, -0.47067022585725277, -0.1464291867126764, 0.3085497062849487, 0.0, -0.14642918671266536, 0.4251149611657548},
+	{0.0, -0.7071067811865474, 0.0, 0.0, 0.7071067811865476, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
+	{-0.4105377591765233, 0.6235485373547691, -0.06435071657946274, -0.06435071657946266, 0.6235485373547694, -0.06435071657946284, -0.0643507165794628, -0.06435071657946274, -0.06435071657946272, -0.06435071657946279, -0.06435071657946266, -0.06435071657946277, -0.06435071657946277, -0.06435071657946273, -0.06435071657946274, -0.0643507165794626},
+	{0.0, 0.0, -0.4517556589999482, 0.15854503551840063, 0.0, -0.04038515160822202, 0.0074182263792423875, 0.39351034269210167, -0.45175565899994635, 0.007418226379244351, 0.11074165757309343, 0.08298163094882051, 0.15854503551839705, 0.3935103426921022, 0.0829816309488214, -0.45175565899994796},
+	{0.0, 0.0, -0.304684750724869, 0.5112616136591823, 0.0, 0.0, -0.290480129728998, -0.06578701549142804, 0.304684750724884, 0.2904801297290076, 0.0, -0.23889773523344604, -0.5112616136592012, 0.06578701549142545, 0.23889773523345467, 0.0},
+	{0.0, 0.0, 0.3017929516615495, 0.25792362796341184, 0.0, 0.16272340142866204, 0.09520022653475037, 0.0, 0.3017929516615503, 0.09520022653475055, -0.16272340142866173, -0.35312385449816297, 0.25792362796341295, 0.0, -0.3531238544981624, -0.6035859033230976},
+	{0.0, 0.0, 0.40824829046386274, 0.0, 0.0, 0.0, 0.0, -0.4082482904638628, -0.4082482904638635, 0.0, 0.0, -0.40824829046386296, 0.0, 0.4082482904638634, 0.408248290463863, 0.0},
+	{0.0, 0.0, 0.1747866975480809, 0.0812611176717539, 0.0, 0.0, -0.3675398009862027, -0.307882213957909, -0.17478669754808135, 0.3675398009862011, 0.0, 0.4826689115059883, -0.08126111767175039, 0.30788221395790305, -0.48266891150598584, 0.0},
+	{0.0, 0.0, -0.21105601049335784, 0.18567180916109802, 0.0, 0.0, 0.49215859013738733, -0.38525013709251915, 0.21105601049335806, -0.49215859013738905, 0.0, 0.17419412659916217, -0.18567180916109904, 0.3852501370925211, -0.1741941265991621, 0.0},
+	{0.0, 0.0, -0.14266084808807264, -0.3416446842253372, 0.0, 0.7367497537172237, 0.24627107722075148, -0.08574019035519306, -0.14266084808807344, 0.24627107722075137, 0.14883399227113567, -0.04768680350229251, -0.3416446842253373, -0.08574019035519267, -0.047686803502292804, -0.14266084808807242},
+	{0.0, 0.0, -0.13813540350758585, 0.3302282550303788, 0.0, 0.08755115000587084, -0.07946706605909573, -0.4613374887461511, -0.13813540350758294, -0.07946706605910261, 0.49724647109535086, 0.12538059448563663, 0.3302282550303805, -0.4613374887461554, 0.12538059448564315, -0.13813540350758452},
+	{0.0, 0.0, -0.17437602599651067, 0.0702790691196284, 0.0, -0.2921026642334881, 0.3623817333531167, 0.0, -0.1743760259965108, 0.36238173335311646, 0.29210266423348785, -0.4326608024727445, 0.07027906911962818, 0.0, -0.4326608024727445, 0.34875205199302267},
+	{0.0, 0.0, 0.11354987314994337, -0.07417504595810355, 0.0, 0.19402893032594343, -0.435190496523228, 0.21918684838857466, 0.11354987314994257, -0.4351904965232251, 0.5550443808910661, -0.25468277124066463, -0.07417504595810233, 0.2191868483885728, -0.25468277124066413, 0.1135498731499429},
+}
+
+// quantSeqA、quantSeqB、quantSeqC、defaultDCT4x4Params、defaultDCT4x8Params保存VarDCT默认反量化矩阵的共享频带衰减序列与子块基准参数
+var (
+	quantSeqA = []float64{-1.025, -0.78, -0.65012, -0.19041574084286472, -0.20819395464, -0.421064, -0.32733845535848671}
+	quantSeqB = []float64{-0.3041958212306401, -0.3633036457487539, -0.35660379990111464, -0.3443074455424403, -0.33699592683512467, -0.30180866526242109, -0.27321683125358037}
+	quantSeqC = []float64{-1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5}
+
+	defaultDCT4x4Params = [3][]float64{
+		{2200, 0, 0, 0},
+		{392, 0, 0, 0},
+		{112, -0.25, -0.25, -0.5},
+	}
+
+	defaultDCT4x8Params = [3][]float64{
+		{2198.050556016380522, -0.96269623020744692, -0.76194253026666783, -0.6551140670773547},
+		{764.3655248643528689, -0.92630200888366945, -0.9675229603596517, -0.27845290869168118},
+		{527.1075735875422228, -1.4594385811273854, -1.450082094097871593, -1.5843722511996204},
+	}
+)
+
+// dctCosTable 保存2的0次幂至8次幂长度一维DCT余弦核预计算查找表
+var dctCosTable = func() [9][]float64 {
+	var tabs [9][]float64
+	for p := range 9 {
+		n := 1 << p
+		t := make([]float64, n*n)
+		invN := 1.0 / float64(n)
+		for k := range n {
+			for i := range n {
+				t[k*n+i] = math.Cos(math.Pi * float64(k) * (float64(i) + 0.5) * invN)
+			}
+		}
+		tabs[p] = t
+	}
+	return tabs
+}()
+
+// dctTypeInfo 描述单个VarDCT变换类型的像素尺寸、覆盖8x8块数、量化表索引、扫描顺序编号与系数布局
+type dctTypeInfo struct {
+	rows       int
+	cols       int
+	coveredY   int
+	coveredX   int
+	quantIdx   int
+	orderID    int
+	coeffRows  int
+	coeffCols  int
+	isLargeDCT bool
+}
+
+// log2Pow2 计算2的整数次幂对应的以2为底对数指数
+// 入参: n 2的整数次幂正整数
+// 返回: int 对应的二进制指数
+func log2Pow2(n int) int {
+	p := 0
+	for (1 << p) < n {
+		p++
+	}
+	return p
+}
+
+// dct1D 执行归一化一维DCT-II正向变换
+// 入参: in 输入样本切片, out 输出系数切片, n 变换长度（2的整数次幂）
+func dct1D(in, out []float64, n int) {
+	if n == 1 {
+		out[0] = in[0]
+		return
+	}
+	if n <= 32 {
+		tab := dctCosTable[log2Pow2(n)]
+		invN := 1.0 / float64(n)
+		s0 := 0.0
+		for i := range n {
+			s0 += in[i]
+		}
+		out[0] = s0 * invN
+		scale := math.Sqrt2 * invN
+		for k := 1; k < n; k++ {
+			row := tab[k*n : (k+1)*n]
+			sum := 0.0
+			for i := range n {
+				sum += in[i] * row[i]
+			}
+			out[k] = sum * scale
+		}
+		return
+	}
+	var scratch [1024]float64
+	dct1DFast(in, out, scratch[:], n)
+	invN := 1.0 / float64(n)
+	out[0] *= invN
+	scale := math.Sqrt2 * invN
+	for k := 1; k < n; k++ {
+		out[k] *= scale
+	}
+}
+
+// dct1DFast 基于Lee分治算法递归执行未归一化一维快速DCT-II正向变换
+// 入参: in 输入样本切片, out 输出系数切片, tmp 递归临时工作缓冲, n 变换长度
+func dct1DFast(in, out, tmp []float64, n int) {
+	if n == 1 {
+		out[0] = in[0]
+		return
+	}
+	half := n >> 1
+	ev := tmp[:half]
+	od := tmp[half:n]
+	nextTmp := tmp[n:]
+	inv2N := math.Pi / float64(n)
+	for i := range half {
+		a := in[i]
+		b := in[n-1-i]
+		ev[i] = a + b
+		od[i] = (a - b) / (2.0 * math.Cos((float64(i)+0.5)*inv2N))
+	}
+	evOut := nextTmp[:half]
+	odOut := nextTmp[half:n]
+	dct1DFast(ev, evOut, nextTmp[n:], half)
+	dct1DFast(od, odOut, nextTmp[n:], half)
+	for i := range half - 1 {
+		out[2*i] = evOut[i]
+		out[2*i+1] = odOut[i] + odOut[i+1]
+	}
+	out[n-2] = evOut[half-1]
+	out[n-1] = odOut[half-1]
+}
+
+// idct1D 执行归一化一维DCT-III逆向变换
+// 入参: in 输入频率系数切片, out 输出空间样本切片, n 变换长度（2的整数次幂）
+func idct1D(in, out []float64, n int) {
+	if n == 1 {
+		out[0] = in[0]
+		return
+	}
+	if n <= 32 {
+		tab := dctCosTable[log2Pow2(n)]
+		dc := in[0]
+		for k := range n {
+			out[k] = dc
+		}
+		for m := 1; m < n; m++ {
+			v := math.Sqrt2 * in[m]
+			if v == 0 {
+				continue
+			}
+			row := tab[m*n : (m+1)*n]
+			for k := range n {
+				out[k] += v * row[k]
+			}
+		}
+		return
+	}
+	var scaled [256]float64
+	scaled[0] = in[0]
+	for m := 1; m < n; m++ {
+		scaled[m] = math.Sqrt2 * in[m]
+	}
+	var scratch [1024]float64
+	idct1DFast(scaled[:n], out, scratch[:], n)
+}
+
+// idct1DFast 基于Lee分治算法递归执行一维快速IDCT逆向变换
+// 入参: in 已加权输入系数切片, out 输出空间样本切片, tmp 递归临时工作缓冲, n 变换长度
+func idct1DFast(in, out, tmp []float64, n int) {
+	if n == 1 {
+		out[0] = in[0]
+		return
+	}
+	half := n >> 1
+	ev := tmp[:half]
+	od := tmp[half:n]
+	nextTmp := tmp[n:]
+	ev[0] = in[0]
+	od[0] = in[1]
+	for i := 1; i < half; i++ {
+		ev[i] = in[2*i]
+		od[i] = in[2*i-1] + in[2*i+1]
+	}
+	evOut := nextTmp[:half]
+	odOut := nextTmp[half:n]
+	idct1DFast(ev, evOut, nextTmp[n:], half)
+	idct1DFast(od, odOut, nextTmp[n:], half)
+	inv2N := math.Pi / float64(n)
+	for i := range half {
+		u := evOut[i]
+		v := odOut[i] / (2.0 * math.Cos((float64(i)+0.5)*inv2N))
+		out[i] = u + v
+		out[n-1-i] = u - v
+	}
+}
+
+// transposeMatrix 将行主序二维矩阵转置写入目标切片
+// 入参: src 源矩阵切片, dst 转置目标矩阵切片, rows 源矩阵行数, cols 源矩阵列数
+func transposeMatrix(src, dst []float64, rows, cols int) {
+	for r := range rows {
+		rOff := r * cols
+		for c := range cols {
+			dst[c*rows+r] = src[rOff+c]
+		}
+	}
+}
+
+// columnDCT 对二维矩阵的每一列独立执行一维正向DCT变换
+// 入参: src 源矩阵切片, dst 输出矩阵切片, rows 矩阵行数, cols 矩阵列数
+func columnDCT(src, dst []float64, rows, cols int) {
+	var inCol, outCol [256]float64
+	for c := range cols {
+		for r := range rows {
+			inCol[r] = src[r*cols+c]
+		}
+		dct1D(inCol[:rows], outCol[:rows], rows)
+		for r := range rows {
+			dst[r*cols+c] = outCol[r]
+		}
+	}
+}
+
+// columnIDCT 对二维矩阵的每一列独立执行一维逆向IDCT变换
+// 入参: src 源系数矩阵切片, dst 输出样本矩阵切片, rows 矩阵行数, cols 矩阵列数
+func columnIDCT(src, dst []float64, rows, cols int) {
+	var inCol, outCol [256]float64
+	for c := range cols {
+		for r := range rows {
+			inCol[r] = src[r*cols+c]
+		}
+		idct1D(inCol[:rows], outCol[:rows], rows)
+		for r := range rows {
+			dst[r*cols+c] = outCol[r]
+		}
+	}
+}
+
+// dct2D 按JXL约定方向对二维样本块执行可分离二维正向DCT变换
+// 入参: samples 行主序输入样本块, rows 块行数, cols 块列数
+// 返回: []float64 变换后的二维频率系数切片
+func dct2D(samples []float64, rows, cols int) []float64 {
+	n := rows * cols
+	if n == 1 {
+		return []float64{samples[0]}
+	}
+	var stk [192]float64
+	var dct1, dct1T, dct2 []float64
+	if n <= 64 {
+		dct1 = stk[0:n]
+		dct1T = stk[n : 2*n]
+		dct2 = make([]float64, n)
+	} else {
+		dct1 = make([]float64, n)
+		dct1T = make([]float64, n)
+		dct2 = make([]float64, n)
+	}
+	columnDCT(samples, dct1, rows, cols)
+	transposeMatrix(dct1, dct1T, rows, cols)
+	columnDCT(dct1T, dct2, cols, rows)
+	if cols > rows {
+		res := make([]float64, n)
+		transposeMatrix(dct2, res, cols, rows)
+		return res
+	}
+	return dct2
+}
+
+// idct2DInto 将二维频率系数逆变换为空间样本并写入指定输出切片以复用临时缓冲
+// 入参: coeffs 输入二维频率系数, out 输出空间样本切片, rows 目标样本行数, cols 目标样本列数, scratch 可选复用的临时工作缓冲
+func idct2DInto(coeffs, out []float64, rows, cols int, scratch []float64) {
+	n := rows * cols
+	if n == 1 {
+		out[0] = coeffs[0]
+		return
+	}
+	var stk [192]float64
+	var buf []float64
+	if n <= 64 {
+		buf = stk[:3*n]
+	} else if len(scratch) >= 3*n {
+		buf = scratch[:3*n]
+	} else {
+		buf = make([]float64, 3*n)
+	}
+	var dct2 []float64
+	if cols > rows {
+		dct2 = buf[0:n]
+		transposeMatrix(coeffs, dct2, rows, cols)
+	} else {
+		dct2 = coeffs
+	}
+	dct1T := buf[n : 2*n]
+	dct1 := buf[2*n : 3*n]
+	columnIDCT(dct2, dct1T, cols, rows)
+	transposeMatrix(dct1T, dct1, cols, rows)
+	columnIDCT(dct1, out, rows, cols)
+}
+
+// idct2D 分配输出切片并执行可分离二维逆向IDCT变换
+// 入参: coeffs 输入二维频率系数, rows 目标样本行数, cols 目标样本列数
+// 返回: []float64 重建后的空间样本切片
+func idct2D(coeffs []float64, rows, cols int) []float64 {
+	out := make([]float64, rows*cols)
+	idct2DInto(coeffs, out, rows, cols, nil)
+	return out
+}
+
+// scaleF 计算大尺寸VarDCT块低频子块LLF对应的JXL余弦乘积缩放因子
+// 入参: c 低频频率坐标, b 对应维度的完整变换尺寸
+// 返回: float64 对应的低频系数缩放倍率
+func scaleF(c, b int) float64 {
+	if c == 0 {
+		return 1.0
+	}
+	bf := float64(b)
+	cf := float64(c)
+	inv := math.Cos(cf*math.Pi/(2.0*bf)) * math.Cos(cf*math.Pi/bf) * math.Cos(2.0*cf*math.Pi/bf)
+	return 1.0 / inv
+}
+
+// computeLLF 将8x8网格低频平面值正向变换并缩放填入大尺寸DCT块的低频系数区
+// 入参: lfBlock 覆盖网格的低频平面值切片, dctType 变长DCT类型编号, dstCoeffs 待写入低频项的目标系数数组
+func computeLLF(lfBlock []float64, dctType int, dstCoeffs []float64) {
+	info := dctTypes[dctType]
+	if !info.isLargeDCT || (info.coveredX == 1 && info.coveredY == 1) {
+		dstCoeffs[0] = lfBlock[0]
+		return
+	}
+	rows, cols := info.coveredY, info.coveredX
+	cx := info.coeffCols / 8
+	cy := info.coeffRows / 8
+	dc := dct2D(lfBlock, rows, cols)
+	for y := range cy {
+		sfY := scaleF(y, info.coeffRows)
+		for x := range cx {
+			dstCoeffs[y*info.coeffCols+x] = dc[y*cx+x] * sfY * scaleF(x, info.coeffCols)
+		}
+	}
+}
+
+// auxDCT2x2 对块左上角指定尺寸区域原地执行一轮2x2子块DCT正变换
+// 入参: block 原地更新的二维块切片, stride 块行跨度, s 当前参与变换的子区域边长
+func auxDCT2x2(block []float64, stride, s int) {
+	num := s / 2
+	var res [64]float64
+	for y := range s {
+		for x := range s {
+			res[y*s+x] = block[y*stride+x]
+		}
+	}
+	for y := range num {
+		for x := range num {
+			a := block[(y*2)*stride+x*2]
+			b := block[(y*2)*stride+x*2+1]
+			c := block[(y*2+1)*stride+x*2]
+			d := block[(y*2+1)*stride+x*2+1]
+			res[y*s+x] = 0.25 * (a + b + c + d)
+			res[y*s+x+num] = 0.25 * (a + b - c - d)
+			res[(y+num)*s+x] = 0.25 * (a - b + c - d)
+			res[(y+num)*s+x+num] = 0.25 * (a - b - c + d)
+		}
+	}
+	for y := range s {
+		for x := range s {
+			block[y*stride+x] = res[y*s+x]
+		}
+	}
+}
+
+// samplesToTransformCoeffs 按指定VarDCT变换类型将空间样本块正向变换为系数数组
+// 入参: samp 输入空间样本切片, dctType 变长DCT类型编号
+// 返回: []float64 正向变换得到的系数切片
+func samplesToTransformCoeffs(samp []float64, dctType int) []float64 {
+	info := dctTypes[dctType]
+	if info.isLargeDCT {
+		return dct2D(samp, info.rows, info.cols)
+	}
+	coeffs := make([]float64, 64)
+	switch dctType {
+	case dct2x2:
+		copy(coeffs, samp[:64])
+		auxDCT2x2(coeffs, 8, 8)
+		auxDCT2x2(coeffs, 8, 4)
+		auxDCT2x2(coeffs, 8, 2)
+	case dct4x4:
+		var dcs [64]float64
+		var sp [16]float64
+		for y := range 2 {
+			for x := range 2 {
+				for iy := range 4 {
+					for ix := range 4 {
+						sp[iy*4+ix] = samp[(4*y+iy)*8+(4*x+ix)]
+					}
+				}
+				sub := dct2D(sp[:], 4, 4)
+				dcs[y*8+x] = sub[0]
+				for iy := range 4 {
+					startX := 0
+					if iy == 0 {
+						startX = 1
+					}
+					for ix := startX; ix < 4; ix++ {
+						coeffs[(y+iy*2)*8+(x+ix*2)] = sub[iy*4+ix]
+					}
+				}
+			}
+		}
+		auxDCT2x2(dcs[:], 8, 2)
+		coeffs[0] = dcs[0]
+		coeffs[1] = dcs[1]
+		coeffs[8] = dcs[8]
+		coeffs[9] = dcs[9]
+	case dct8x4:
+		var dcs [2]float64
+		var sp [32]float64
+		for x := range 2 {
+			for iy := range 8 {
+				for ix := range 4 {
+					sp[iy*4+ix] = samp[iy*8+x*4+ix]
+				}
+			}
+			sub := dct2D(sp[:], 8, 4)
+			dcs[x] = sub[0]
+			for iy := range 4 {
+				startX := 0
+				if iy == 0 {
+					startX = 1
+				}
+				for ix := startX; ix < 8; ix++ {
+					coeffs[(x+iy*2)*8+ix] = sub[iy*8+ix]
+				}
+			}
+		}
+		coeffs[0] = 0.5 * (dcs[0] + dcs[1])
+		coeffs[8] = 0.5 * (dcs[0] - dcs[1])
+	case dct4x8:
+		var dcs [2]float64
+		var sp [32]float64
+		for y := range 2 {
+			for iy := range 4 {
+				for ix := range 8 {
+					sp[iy*8+ix] = samp[(y*4+iy)*8+ix]
+				}
+			}
+			sub := dct2D(sp[:], 4, 8)
+			dcs[y] = sub[0]
+			for iy := range 4 {
+				startX := 0
+				if iy == 0 {
+					startX = 1
+				}
+				for ix := startX; ix < 8; ix++ {
+					coeffs[(y+iy*2)*8+ix] = sub[iy*8+ix]
+				}
+			}
+		}
+		coeffs[0] = 0.5 * (dcs[0] + dcs[1])
+		coeffs[8] = 0.5 * (dcs[0] - dcs[1])
+	default:
+		return dct2D(samp, 8, 8)
+	}
+	return coeffs
+}
+
+// auxIDCT2x2 对块左上角指定尺寸区域原地执行一轮2x2子块DCT逆变换
+// 入参: block 原地更新的二维块切片, stride 块行跨度, s 当前参与逆变换的子区域边长
+func auxIDCT2x2(block []float64, stride, s int) {
+	num := s / 2
+	var res [64]float64
+	for y := range s {
+		for x := range s {
+			res[y*s+x] = block[y*stride+x]
+		}
+	}
+	for y := range num {
+		for x := range num {
+			c00 := block[y*stride+x]
+			c01 := block[y*stride+num+x]
+			c10 := block[(y+num)*stride+x]
+			c11 := block[(y+num)*stride+num+x]
+			res[(y*2)*s+x*2] = c00 + c01 + c10 + c11
+			res[(y*2)*s+x*2+1] = c00 + c01 - c10 - c11
+			res[(y*2+1)*s+x*2] = c00 - c01 + c10 - c11
+			res[(y*2+1)*s+x*2+1] = c00 - c01 - c10 + c11
+		}
+	}
+	for y := range s {
+		for x := range s {
+			block[y*stride+x] = res[y*s+x]
+		}
+	}
+}
+
+// transformCoeffsToSamplesInto 按指定VarDCT变换类型将变换系数逆变换为空间样本写入目标切片
+// 入参: coeffs 输入变换系数切片, out 输出空间样本切片, dctType 变长DCT类型编号, scratch 可选复用的临时工作缓冲
+func transformCoeffsToSamplesInto(coeffs, out []float64, dctType int, scratch []float64) {
+	info := dctTypes[dctType]
+	if info.isLargeDCT {
+		idct2DInto(coeffs, out, info.rows, info.cols, scratch)
+		return
+	}
+	switch dctType {
+	case dct2x2:
+		copy(out[:64], coeffs[:64])
+		auxIDCT2x2(out[:64], 8, 2)
+		auxIDCT2x2(out[:64], 8, 4)
+		auxIDCT2x2(out[:64], 8, 8)
+	case dct4x4:
+		var dcs [64]float64
+		copy(dcs[:], coeffs[:64])
+		auxIDCT2x2(dcs[:], 8, 2)
+		var sub, sp [16]float64
+		for y := range 2 {
+			for x := range 2 {
+				sub[0] = dcs[y*8+x]
+				for iy := range 4 {
+					startX := 0
+					if iy == 0 {
+						startX = 1
+					}
+					for ix := startX; ix < 4; ix++ {
+						sub[iy*4+ix] = coeffs[(y+iy*2)*8+(x+ix*2)]
+					}
+				}
+				idct2DInto(sub[:], sp[:], 4, 4, nil)
+				for iy := range 4 {
+					for ix := range 4 {
+						out[(4*y+iy)*8+(4*x+ix)] = sp[iy*4+ix]
+					}
+				}
+			}
+		}
+	case dctHornuss:
+		var dcs [64]float64
+		copy(dcs[:], coeffs[:64])
+		auxIDCT2x2(dcs[:], 8, 2)
+		for y := range 2 {
+			for x := range 2 {
+				blockLF := dcs[y*8+x]
+				resSum := 0.0
+				for iy := range 4 {
+					startX := 0
+					if iy == 0 {
+						startX = 1
+					}
+					for ix := startX; ix < 4; ix++ {
+						resSum += coeffs[(y+iy*2)*8+(x+ix*2)]
+					}
+				}
+				center := blockLF - resSum/16.0
+				out[(4*y+1)*8+(4*x+1)] = center
+				for iy := range 4 {
+					for ix := range 4 {
+						if ix == 1 && iy == 1 {
+							continue
+						}
+						out[(4*y+iy)*8+(4*x+ix)] = coeffs[(y+iy*2)*8+(x+ix*2)] + center
+					}
+				}
+				out[(4*y)*8+(4*x)] = coeffs[(y+2)*8+(x+2)] + center
+			}
+		}
+	case dct8x4:
+		c0 := coeffs[0]
+		c1 := coeffs[8]
+		dcs := [2]float64{c0 + c1, c0 - c1}
+		var sub, sp [32]float64
+		for x := range 2 {
+			sub[0] = dcs[x]
+			for iy := range 4 {
+				startX := 0
+				if iy == 0 {
+					startX = 1
+				}
+				for ix := startX; ix < 8; ix++ {
+					sub[iy*8+ix] = coeffs[(x+iy*2)*8+ix]
+				}
+			}
+			idct2DInto(sub[:], sp[:], 8, 4, nil)
+			for iy := range 8 {
+				for ix := range 4 {
+					out[iy*8+x*4+ix] = sp[iy*4+ix]
+				}
+			}
+		}
+	case dct4x8:
+		c0 := coeffs[0]
+		c1 := coeffs[8]
+		dcs := [2]float64{c0 + c1, c0 - c1}
+		var sub, sp [32]float64
+		for y := range 2 {
+			sub[0] = dcs[y]
+			for iy := range 4 {
+				startX := 0
+				if iy == 0 {
+					startX = 1
+				}
+				for ix := startX; ix < 8; ix++ {
+					sub[iy*8+ix] = coeffs[(y+iy*2)*8+ix]
+				}
+			}
+			idct2DInto(sub[:], sp[:], 4, 8, nil)
+			for iy := range 4 {
+				for ix := range 8 {
+					out[(y*4+iy)*8+ix] = sp[iy*8+ix]
+				}
+			}
+		}
+	default:
+		n := dctType - dctAFV0
+		flipX := n & 1
+		flipY := n >> 1
+		var cAFV [16]float64
+		cAFV[0] = (coeffs[0] + coeffs[8] + coeffs[1]) * 4.0
+		for iy := range 4 {
+			startX := 0
+			if iy == 0 {
+				startX = 1
+			}
+			for ix := startX; ix < 4; ix++ {
+				cAFV[iy*4+ix] = coeffs[(iy*2)*8+(ix*2)]
+			}
+		}
+		var sAFV [16]float64
+		for iy := range 4 {
+			for ix := range 4 {
+				sum := 0.0
+				pos := iy*4 + ix
+				for j := range 16 {
+					sum += cAFV[j] * afvBasis[j][pos]
+				}
+				sAFV[pos] = sum
+			}
+		}
+		for iy := range 4 {
+			sy := iy
+			if flipY == 1 {
+				sy = 3 - iy
+			}
+			for ix := range 4 {
+				sx := ix
+				if flipX == 1 {
+					sx = 3 - ix
+				}
+				out[(flipY*4+iy)*8+(flipX*4+ix)] = sAFV[sy*4+sx]
+			}
+		}
+		var c44, s44 [16]float64
+		c44[0] = coeffs[0] - coeffs[1] + coeffs[8]
+		for iy := range 4 {
+			startX := 0
+			if iy == 0 {
+				startX = 1
+			}
+			for ix := startX; ix < 4; ix++ {
+				c44[iy*4+ix] = coeffs[(iy*2)*8+(ix*2+1)]
+			}
+		}
+		idct2DInto(c44[:], s44[:], 4, 4, nil)
+		offX := 4
+		if flipX == 1 {
+			offX = 0
+		}
+		for iy := range 4 {
+			for ix := range 4 {
+				out[(flipY*4+iy)*8+(offX+ix)] = s44[iy*4+ix]
+			}
+		}
+		var c48, s48 [32]float64
+		c48[0] = coeffs[0] - coeffs[8]
+		for iy := range 4 {
+			startX := 0
+			if iy == 0 {
+				startX = 1
+			}
+			for ix := startX; ix < 8; ix++ {
+				c48[iy*8+ix] = coeffs[(1+iy*2)*8+ix]
+			}
+		}
+		idct2DInto(c48[:], s48[:], 4, 8, nil)
+		offY := 4
+		if flipY == 1 {
+			offY = 0
+		}
+		for iy := range 4 {
+			for ix := range 8 {
+				out[(offY+iy)*8+ix] = s48[iy*8+ix]
+			}
+		}
+	}
+}

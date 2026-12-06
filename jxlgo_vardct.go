@@ -1,0 +1,1604 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package jxlgo
+
+import (
+	"context"
+	"math"
+)
+
+// defaultBlockCtxMapValues、coeffFreqContext、coeffNumNonzeroContext保存VarDCT默认块上下文映射与高频系数上下文查找表
+var (
+	defaultBlockCtxMapValues = []uint8{
+		0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6, 6, 6,
+		7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
+		7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
+	}
+
+	coeffFreqContext = [64]int{
+		0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+		15, 15, 16, 16, 17, 17, 18, 18, 19, 19, 20, 20, 21, 21, 22, 22,
+		23, 23, 23, 23, 24, 24, 24, 24, 25, 25, 25, 25, 26, 26, 26, 26,
+		27, 27, 27, 27, 28, 28, 28, 28, 29, 29, 29, 29, 30, 30, 30, 30,
+	}
+
+	coeffNumNonzeroContext = [64]int{
+		0, 0, 31, 62, 62, 93, 93, 93, 93, 123, 123, 123, 123,
+		152, 152, 152, 152, 152, 152, 152, 152, 180, 180, 180, 180,
+		180, 180, 180, 180, 180, 180, 180, 180, 206, 206, 206, 206,
+		206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206,
+		206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206, 206,
+		206, 206, 206,
+	}
+)
+
+// vardctQuantizer 保存VarDCT帧的全局量化缩放因子与低频量化因子
+type vardctQuantizer struct {
+	globalScale uint32
+	quantLF     uint32
+}
+
+// blockCtxMap 保存VarDCT块上下文映射表及其低频与量化字段阈值配置
+type blockCtxMap struct {
+	lfThresholds [3][]int32
+	qfThresholds []int32
+	ctxMap       []uint8
+	numBlockCtx  int
+}
+
+// lfChannelCorr 保存VarDCT低频与高频通道间色彩相关性基础参数
+type lfChannelCorr struct {
+	colourFactor uint32
+	baseCorrX    float32
+	baseCorrB    float32
+	xFactorLF    uint8
+	bFactorLF    uint8
+}
+
+// dequantMatrices 保存17种VarDCT变换类型的三通道反量化矩阵及原始8x8整数表
+type dequantMatrices struct {
+	mats    [17][3][]float64
+	rawMats [3][64]int32
+	hasRaw  bool
+}
+
+// hfPassData 保存单个VarDCT高频Pass的系数扫描顺序表与熵解码器
+type hfPassData struct {
+	orders [13][3][]uint32
+	ed     *entropyDecoder
+}
+
+// vardctBlockMeta 保存VarDCT网格中每个8x8单元所属变长块的变换类型、高频量化乘数与起始块标记
+type vardctBlockMeta struct {
+	dctType uint8
+	hfMul   int32
+	isStart bool
+}
+
+// vardctFrameData 保存VarDCT帧编解码过程中的量化参数、低频平面、变长块布局、相关性映射与高频系数缓冲
+type vardctFrameData struct {
+	quantizer   vardctQuantizer
+	bctx        blockCtxMap
+	corr        lfChannelCorr
+	dequant     *dequantMatrices
+	numPresets  int
+	hfPasses    []hfPassData
+	lfDequant   [3]float32
+	lfQuant     [3][]int32
+	lfPlanes    [3][]float64
+	lfBlocksW   [3]int
+	lfBlocksH   [3]int
+	blocksW     int
+	blocksH     int
+	blockMeta   []vardctBlockMeta
+	xFromY      []int32
+	bFromY      []int32
+	corrW       int
+	corrH       int
+	sharpness   []int32
+	sigmaMap    []float32
+	blockCoeffs [3][][]int32
+	keepQ       bool
+	chanHShift  [3]int
+	chanVShift  [3]int
+	anySub      bool
+}
+
+// readQuantizer 从码流读取VarDCT帧量化器参数
+// 入参: br 位流读取器
+// 返回: vardctQuantizer 读取的量化器参数, error 位流读取错误
+func readQuantizer(br *bitReader) (vardctQuantizer, error) {
+	gs, err := br.readU32(1, 11, 2049, 11, 4097, 12, 8193, 16)
+	if err != nil {
+		return vardctQuantizer{}, err
+	}
+	qlf, err := br.readU32(16, 0, 1, 5, 1, 8, 1, 16)
+	if err != nil {
+		return vardctQuantizer{}, err
+	}
+	return vardctQuantizer{globalScale: gs, quantLF: qlf}, nil
+}
+
+// readBlockCtxMap 从码流读取VarDCT块上下文映射配置及阈值表
+// 入参: br 位流读取器
+// 返回: blockCtxMap 解析后的块上下文映射, error 读取或格式校验错误
+func readBlockCtxMap(br *bitReader) (blockCtxMap, error) {
+	isDefault, err := br.readBool()
+	if err != nil {
+		return blockCtxMap{}, err
+	}
+	if isDefault {
+		return blockCtxMap{
+			ctxMap:      defaultBlockCtxMapValues,
+			numBlockCtx: 15,
+		}, nil
+	}
+	var bcm blockCtxMap
+	for i := range 3 {
+		n, err := br.readBits(4)
+		if err != nil {
+			return bcm, err
+		}
+		if n > 0 {
+			bcm.lfThresholds[i] = make([]int32, n)
+			for j := range n {
+				v, err := br.readU32(0, 4, 16, 8, 272, 16, 65808, 32)
+				if err != nil {
+					return bcm, err
+				}
+				bcm.lfThresholds[i][j] = unpackSigned(v)
+			}
+		}
+	}
+	nqf, err := br.readBits(4)
+	if err != nil {
+		return bcm, err
+	}
+	if nqf > 0 {
+		bcm.qfThresholds = make([]int32, nqf)
+		for i := range nqf {
+			v, err := br.readU32(0, 2, 4, 3, 12, 5, 44, 8)
+			if err != nil {
+				return bcm, err
+			}
+			bcm.qfThresholds[i] = int32(1 + v)
+		}
+	}
+	bsize := 39 * (len(bcm.qfThresholds) + 1) * (len(bcm.lfThresholds[0]) + 1) * (len(bcm.lfThresholds[1]) + 1) * (len(bcm.lfThresholds[2]) + 1)
+	if bsize > 39*64 {
+		return bcm, formatErr("vardct", "block_ctx_map size exceeds 39*64")
+	}
+	cm, numC, err := readContextMap(br, bsize, true)
+	if err != nil {
+		return bcm, err
+	}
+	if numC > 16 {
+		return bcm, formatErr("vardct", "block_ctx_map clusters exceeds 16")
+	}
+	bcm.ctxMap = cm
+	bcm.numBlockCtx = numC
+	return bcm, nil
+}
+
+// blockContext 根据通道、系数扫描顺序、高频量化值与低频量化值计算当前块的熵编码上下文索引
+// 入参: c 通道索引, orderID 系数扫描顺序编号, qf 块高频量化乘数, qdc 三通道量化直流值, useLFFrame 是否使用独立LF帧
+// 返回: int 映射后的块上下文索引
+func (b *blockCtxMap) blockContext(c, orderID int, qf int32, qdc [3]int32, useLFFrame bool) int {
+	chPart := 2
+	if c < 2 {
+		chPart = c ^ 1
+	}
+	idx := chPart*13 + orderID
+	idx *= len(b.qfThresholds) + 1
+	for _, t := range b.qfThresholds {
+		if qf > t {
+			idx++
+		}
+	}
+	for i := range 3 {
+		idx *= len(b.lfThresholds[i]) + 1
+	}
+	lfIdx := 0
+	if !useLFFrame {
+		for _, t := range b.lfThresholds[0] {
+			if qdc[0] > t {
+				lfIdx++
+			}
+		}
+		lfIdx *= len(b.lfThresholds[2]) + 1
+		for _, t := range b.lfThresholds[2] {
+			if qdc[2] > t {
+				lfIdx++
+			}
+		}
+		lfIdx *= len(b.lfThresholds[1]) + 1
+		for _, t := range b.lfThresholds[1] {
+			if qdc[1] > t {
+				lfIdx++
+			}
+		}
+	}
+	return int(b.ctxMap[idx+lfIdx])
+}
+
+// readLFChannelCorr 从码流读取VarDCT低频与高频通道间相关性参数
+// 入参: br 位流读取器
+// 返回: lfChannelCorr 解析后的通道相关性参数, error 位流读取错误
+func readLFChannelCorr(br *bitReader) (lfChannelCorr, error) {
+	corr := lfChannelCorr{
+		colourFactor: 84,
+		baseCorrX:    0.0,
+		baseCorrB:    1.0,
+		xFactorLF:    128,
+		bFactorLF:    128,
+	}
+	allDef, err := br.readBool()
+	if err != nil {
+		return corr, err
+	}
+	if allDef {
+		return corr, nil
+	}
+	corr.colourFactor, err = br.readU32(84, 0, 256, 0, 2, 8, 258, 16)
+	if err != nil {
+		return corr, err
+	}
+	corr.baseCorrX, err = br.readF16()
+	if err != nil {
+		return corr, err
+	}
+	corr.baseCorrB, err = br.readF16()
+	if err != nil {
+		return corr, err
+	}
+	xf, err := br.readBits(8)
+	if err != nil {
+		return corr, err
+	}
+	bf, err := br.readBits(8)
+	if err != nil {
+		return corr, err
+	}
+	corr.xFactorLF = uint8(xf)
+	corr.bFactorLF = uint8(bf)
+	return corr, nil
+}
+
+// quantMult 将量化频带比例参数转换为正值倍率因子
+// 入参: v 频带调整参数
+// 返回: float64 对应的正向缩放倍率
+func quantMult(v float64) float64 {
+	if v > 0 {
+		return 1.0 + v
+	}
+	return 1.0 / (1.0 - v)
+}
+
+// quantInterpolate 在对数域内对量化频带权重执行分段几何插值
+// 入参: pos 当前归一化频率位置, maxVal 最大频率范围值, bands 各频带基准权重切片
+// 返回: float64 插值得到的频率权重
+func quantInterpolate(pos, maxVal float64, bands []float64) float64 {
+	if len(bands) == 1 {
+		return bands[0]
+	}
+	scaledPos := pos * float64(len(bands)-1) / maxVal
+	scaledIdx := int(math.Floor(scaledPos))
+	if scaledIdx < 0 {
+		scaledIdx = 0
+	}
+	if scaledIdx >= len(bands)-1 {
+		return bands[len(bands)-1]
+	}
+	frac := scaledPos - float64(scaledIdx)
+	a := bands[scaledIdx]
+	b := bands[scaledIdx+1]
+	return a * math.Pow(b/a, frac)
+}
+
+// getDCTQuantWeights 根据径向频带参数生成指定尺寸DCT矩阵的量化权重表
+// 入参: params 频带基准与倍率参数切片, cols 矩阵列数, rows 矩阵行数
+// 返回: []float64 生成的量化权重矩阵, error 非正频带权重错误
+func getDCTQuantWeights(params []float64, cols, rows int) ([]float64, error) {
+	bands := make([]float64, len(params))
+	bands[0] = params[0]
+	if bands[0] <= 0 {
+		return nil, formatErr("vardct", "non-positive quant band")
+	}
+	for i := 1; i < len(params); i++ {
+		bands[i] = bands[i-1] * quantMult(params[i])
+		if bands[i] <= 0 {
+			return nil, formatErr("vardct", "non-positive quant band")
+		}
+	}
+	weights := make([]float64, cols*rows)
+	invX := 1.0 / float64(cols-1)
+	invY := 1.0 / float64(rows-1)
+	maxDist := math.Sqrt2 + 1e-6
+	for y := range rows {
+		dy := float64(y) * invY
+		for x := range cols {
+			dx := float64(x) * invX
+			dist := math.Sqrt(dx*dx + dy*dy)
+			weights[y*cols+x] = quantInterpolate(dist, maxDist, bands)
+		}
+	}
+	return weights, nil
+}
+
+// invertWeights 对量化权重矩阵逐元素取倒数以得到反量化矩阵
+// 入参: weights 量化权重切片
+// 返回: []float64 反量化步长矩阵, error 无效权重值错误
+func invertWeights(weights []float64) ([]float64, error) {
+	out := make([]float64, len(weights))
+	for i, w := range weights {
+		if w <= 0 || math.IsNaN(w) || math.IsInf(w, 0) {
+			return nil, formatErr("vardct", "invalid dequant weight")
+		}
+		out[i] = 1.0 / w
+	}
+	return out, nil
+}
+
+// makeQuantSeq 将首频带基准值与共享衰减序列拼接为完整量化参数切片
+// 入参: first 首频带基准权重, seq 后续频带倍率序列
+// 返回: []float64 拼接后的完整参数切片
+func makeQuantSeq(first float64, seq []float64) []float64 {
+	out := make([]float64, 1+len(seq))
+	out[0] = first
+	copy(out[1:], seq)
+	return out
+}
+
+// buildDefaultQuantMatrix 按JXL标准预设参数构建指定编号的默认三通道反量化矩阵
+// 入参: idx 量化矩阵类型编号（0至16）
+// 返回: [3][]float64 三通道反量化矩阵, error 矩阵构建错误
+func buildDefaultQuantMatrix(idx int) ([3][]float64, error) {
+	rows, cols := quantMatrixDims[idx][0], quantMatrixDims[idx][1]
+	switch idx {
+	case 0:
+		dp := [3][]float64{
+			{3150.0, 0.0, -0.4, -0.4, -0.4, -2.0},
+			{560.0, 0.0, -0.3, -0.3, -0.3, -0.3},
+			{512.0, -2.0, -1.0, 0.0, -1.0, -2.0},
+		}
+		return buildModeDCT(dp, cols, rows)
+	case 1:
+		p := [3][3]float64{{280.0, 3160.0, 3160.0}, {60.0, 864.0, 864.0}, {18.0, 200.0, 200.0}}
+		return buildModeHornuss(p)
+	case 2:
+		p := [3][6]float64{
+			{3840.0, 2560.0, 1280.0, 640.0, 480.0, 300.0},
+			{960.0, 640.0, 320.0, 180.0, 140.0, 120.0},
+			{640.0, 320.0, 128.0, 64.0, 32.0, 16.0},
+		}
+		return buildModeDCT2(p)
+	case 3:
+		p := [3][2]float64{{1.0, 1.0}, {1.0, 1.0}, {1.0, 1.0}}
+		return buildModeDCT4(defaultDCT4x4Params, p)
+	case 4:
+		dp := [3][]float64{
+			{8996.8725711814115328, -1.3000777393353804, -0.49424529824571225, -0.439093774457103443, -0.6350101832695744, -0.90177264050827612, -1.6162099239887414},
+			{3191.48366296844234752, -0.67424582104194355, -0.80745813428471001, -0.44925837484843441, -0.35865440981033403, -0.31322389111877305, -0.37615025315725483},
+			{1157.50408145487200256, -2.0531423165804414, -1.4, -0.50687130033378396, -0.42708730624733904, -1.4856834539296244, -4.9209142884401604},
+		}
+		return buildModeDCT(dp, cols, rows)
+	case 5:
+		dp := [3][]float64{
+			{15718.40830982518931456, -1.025, -0.98, -0.9012, -0.4, -0.48819395464, -0.421064, -0.27},
+			{7305.7636810695983104, -0.8041958212306401, -0.7633036457487539, -0.55660379990111464, -0.49785304658857626, -0.43699592683512467, -0.40180866526242109, -0.27321683125358037},
+			{3803.53173721215041536, -3.060733579805728, -2.0413270132490346, -2.0235650159727417, -0.5495389509954993, -0.4, -0.4, -0.3},
+		}
+		return buildModeDCT(dp, cols, rows)
+	case 6:
+		dp := [3][]float64{
+			{7240.7734393502, -0.7, -0.7, -0.2, -0.2, -0.2, -0.5},
+			{1448.15468787004, -0.5, -0.5, -0.5, -0.2, -0.2, -0.2},
+			{506.854140754517, -1.4, -0.2, -0.5, -0.5, -1.5, -3.6},
+		}
+		return buildModeDCT(dp, cols, rows)
+	case 7:
+		dp := [3][]float64{
+			{16283.2494710648897, -1.7812845336559429, -1.6309059012653515, -1.0382179034313539, -0.85, -0.7, -0.9, -1.2360638576849587},
+			{5089.15750884921511936, -0.320049391452786891, -0.35362849922161446, -0.303400000000000003, -0.61, -0.5, -0.5, -0.6},
+			{3397.77603275308720128, -0.321327362693153371, -0.34507619223117997, -0.703400000000000003, -0.9, -1.0, -1.0, -1.1754605576265209},
+		}
+		return buildModeDCT(dp, cols, rows)
+	case 8:
+		dp := [3][]float64{
+			{13844.97076442300573, -0.97113799999999995, -0.658, -0.42026, -0.22712, -0.2206, -0.226, -0.6},
+			{4798.964084220744293, -0.61125308982767057, -0.83770786552491361, -0.79014862079498627, -0.2692727459704829, -0.38272769465388551, -0.22924222653091453, -0.20719098826199578},
+			{1807.236946760964614, -1.2, -1.2, -0.7, -0.7, -0.7, -0.4, -0.5},
+		}
+		return buildModeDCT(dp, cols, rows)
+	case 9:
+		p := [3]float64{1.0, 1.0, 1.0}
+		return buildModeDCT4x8(defaultDCT4x8Params, p)
+	case 10:
+		p := [3][9]float64{
+			{3072, 3072, 256, 256, 256, 414, 0.0, 0.0, 0.0},
+			{1024, 1024, 50.0, 50.0, 50.0, 58, 0.0, 0.0, 0.0},
+			{384, 384, 12.0, 12.0, 12.0, 22, -0.25, -0.25, -0.25},
+		}
+		return buildModeAFV(defaultDCT4x8Params, defaultDCT4x4Params, p)
+	case 11:
+		dp := [3][]float64{
+			makeQuantSeq(23966.1665298448605, quantSeqA),
+			makeQuantSeq(8380.19148390090414, quantSeqB),
+			makeQuantSeq(4493.02378009847706, quantSeqC),
+		}
+		return buildModeDCT(dp, cols, rows)
+	case 12:
+		dp := [3][]float64{
+			makeQuantSeq(15358.89804933239925, quantSeqA),
+			makeQuantSeq(5597.360516150652990, quantSeqB),
+			makeQuantSeq(2919.961618960011210, quantSeqC),
+		}
+		return buildModeDCT(dp, cols, rows)
+	case 13:
+		dp := [3][]float64{
+			makeQuantSeq(47932.3330596897210, quantSeqA),
+			makeQuantSeq(16760.38296780180828, quantSeqB),
+			makeQuantSeq(8986.04756019695412, quantSeqC),
+		}
+		return buildModeDCT(dp, cols, rows)
+	case 14:
+		dp := [3][]float64{
+			makeQuantSeq(30717.796098664792, quantSeqA),
+			makeQuantSeq(11194.72103230130598, quantSeqB),
+			makeQuantSeq(5839.92323792002242, quantSeqC),
+		}
+		return buildModeDCT(dp, cols, rows)
+	case 15:
+		dp := [3][]float64{
+			makeQuantSeq(95864.6661193794420, quantSeqA),
+			makeQuantSeq(33520.76593560361656, quantSeqB),
+			makeQuantSeq(17972.09512039390824, quantSeqC),
+		}
+		return buildModeDCT(dp, cols, rows)
+	default:
+		dp := [3][]float64{
+			makeQuantSeq(61435.5921973295970, quantSeqA),
+			makeQuantSeq(24209.44206460261196, quantSeqB),
+			makeQuantSeq(12979.84647584004484, quantSeqC),
+		}
+		return buildModeDCT(dp, cols, rows)
+	}
+}
+
+// buildModeDCT 按标准径向DCT权重模式构建三通道反量化矩阵
+// 入参: dp 三通道径向频带参数, cols 矩阵列数, rows 矩阵行数
+// 返回: [3][]float64 三通道反量化矩阵, error 权重计算错误
+func buildModeDCT(dp [3][]float64, cols, rows int) ([3][]float64, error) {
+	var res [3][]float64
+	for c := range 3 {
+		w, err := getDCTQuantWeights(dp[c], cols, rows)
+		if err != nil {
+			return res, err
+		}
+		res[c], err = invertWeights(w)
+		if err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// buildModeHornuss 按Hornuss变换模式构建8x8三通道反量化矩阵
+// 入参: p 三通道Hornuss三段权重参数
+// 返回: [3][]float64 三通道反量化矩阵, error 权重计算错误
+func buildModeHornuss(p [3][3]float64) ([3][]float64, error) {
+	var res [3][]float64
+	for c := range 3 {
+		w := make([]float64, 64)
+		for i := range 64 {
+			w[i] = p[c][0]
+		}
+		w[0] = 1.0
+		w[1] = p[c][1]
+		w[8] = p[c][1]
+		w[9] = p[c][2]
+		var err error
+		res[c], err = invertWeights(w)
+		if err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// buildModeDCT2 按DCT2x2分层模式构建8x8三通道反量化矩阵
+// 入参: p 三通道DCT2x2六段权重参数
+// 返回: [3][]float64 三通道反量化矩阵, error 权重计算错误
+func buildModeDCT2(p [3][6]float64) ([3][]float64, error) {
+	var res [3][]float64
+	for c := range 3 {
+		w := make([]float64, 64)
+		w[0] = 1.0
+		w[1] = p[c][0]
+		w[8] = p[c][0]
+		w[9] = p[c][1]
+		for y := range 2 {
+			for x := 2; x < 4; x++ {
+				w[y*8+x] = p[c][2]
+				w[x*8+y] = p[c][2]
+			}
+		}
+		for y := 2; y < 4; y++ {
+			for x := 2; x < 4; x++ {
+				w[y*8+x] = p[c][3]
+			}
+		}
+		for y := range 4 {
+			for x := 4; x < 8; x++ {
+				w[y*8+x] = p[c][4]
+				w[x*8+y] = p[c][4]
+			}
+		}
+		for y := 4; y < 8; y++ {
+			for x := 4; x < 8; x++ {
+				w[y*8+x] = p[c][5]
+			}
+		}
+		var err error
+		res[c], err = invertWeights(w)
+		if err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// buildModeDCT4 按DCT4x4子块模式构建8x8三通道反量化矩阵
+// 入参: dp 三通道4x4基础径向参数, p 三通道低频交叉项缩放参数
+// 返回: [3][]float64 三通道反量化矩阵, error 权重计算错误
+func buildModeDCT4(dp [3][]float64, p [3][2]float64) ([3][]float64, error) {
+	var res [3][]float64
+	for c := range 3 {
+		w4, err := getDCTQuantWeights(dp[c], 4, 4)
+		if err != nil {
+			return res, err
+		}
+		w := make([]float64, 64)
+		for y := range 8 {
+			for x := range 8 {
+				w[y*8+x] = w4[(y/2)*4+(x/2)]
+			}
+		}
+		w[1] /= p[c][0]
+		w[8] /= p[c][0]
+		w[9] /= p[c][1]
+		res[c], err = invertWeights(w)
+		if err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// buildModeDCT4x8 按DCT4x8矩形子块模式构建8x8三通道反量化矩阵
+// 入参: dp 三通道4x8基础径向参数, p 三通道低频项缩放参数
+// 返回: [3][]float64 三通道反量化矩阵, error 权重计算错误
+func buildModeDCT4x8(dp [3][]float64, p [3]float64) ([3][]float64, error) {
+	var res [3][]float64
+	for c := range 3 {
+		w48, err := getDCTQuantWeights(dp[c], 8, 4)
+		if err != nil {
+			return res, err
+		}
+		w := make([]float64, 64)
+		for y := range 8 {
+			for x := range 8 {
+				w[y*8+x] = w48[(y/2)*8+x]
+			}
+		}
+		w[8] /= p[c]
+		res[c], err = invertWeights(w)
+		if err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// buildModeAFV 按AFV非对称子块变换模式组合4x8、4x4与AFV频带构建8x8三通道反量化矩阵
+// 入参: dp48 三通道4x8径向参数, dp44 三通道4x4径向参数, p 三通道AFV低频与频带参数
+// 返回: [3][]float64 三通道反量化矩阵, error 权重计算错误
+func buildModeAFV(dp48 [3][]float64, dp44 [3][]float64, p [3][9]float64) ([3][]float64, error) {
+	afvFreqs := [16]float64{
+		0, 0, 0.8517778890324296, 5.37778436506804,
+		0, 0, 4.734747904497923, 5.449245381693219,
+		1.6598270267479331, 4, 7.275749096817861, 10.423227632456525,
+		2.662932286148962, 7.630657783650829, 8.962388608184032, 12.97166202570235,
+	}
+	const lo = 0.8517778890324296
+	const hi = 12.97166202570235
+	var res [3][]float64
+	for c := range 3 {
+		w48, err := getDCTQuantWeights(dp48[c], 8, 4)
+		if err != nil {
+			return res, err
+		}
+		w44, err := getDCTQuantWeights(dp44[c], 4, 4)
+		if err != nil {
+			return res, err
+		}
+		bands := make([]float64, 4)
+		bands[0] = p[c][5]
+		for i := 1; i < 4; i++ {
+			bands[i] = bands[i-1] * quantMult(p[c][i+5])
+		}
+		w := make([]float64, 64)
+		w[0] = 1.0
+		w[8] = p[c][0]
+		w[1] = p[c][1]
+		w[16] = p[c][2]
+		w[2] = p[c][3]
+		w[18] = p[c][4]
+		for y := range 4 {
+			for x := range 4 {
+				if x < 2 && y < 2 {
+					continue
+				}
+				val := quantInterpolate(afvFreqs[y*4+x]-lo, hi-lo+1e-6, bands)
+				w[(2*y)*8+(2*x)] = val
+			}
+		}
+		for y := range 4 {
+			for x := range 8 {
+				if x == 0 && y == 0 {
+					continue
+				}
+				w[(2*y+1)*8+x] = w48[y*8+x]
+			}
+		}
+		for y := range 4 {
+			for x := range 4 {
+				if x == 0 && y == 0 {
+					continue
+				}
+				w[(2*y)*8+(2*x+1)] = w44[y*4+x]
+			}
+		}
+		res[c], err = invertWeights(w)
+		if err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// readDctParams 从码流读取三通道自定义DCT径向量化频带参数
+// 入参: br 位流读取器
+// 返回: [3][]float64 三通道径向参数切片, error 位流读取错误
+func readDctParams(br *bitReader) ([3][]float64, error) {
+	var res [3][]float64
+	npVal, err := br.readBits(4)
+	if err != nil {
+		return res, err
+	}
+	np := int(npVal) + 1
+	for c := range 3 {
+		res[c] = make([]float64, np)
+		for i := range np {
+			f, err := br.readF16()
+			if err != nil {
+				return res, err
+			}
+			res[c][i] = float64(f)
+		}
+		res[c][0] *= 64.0
+	}
+	return res, nil
+}
+
+// readDequantMatrices 从码流解码全部17种VarDCT变换类型的反量化矩阵
+// 入参: br 位流读取器, globalTree 全局Modular决策树, numLFGroups 帧内低频组总数, bitDepth 样本位深
+// 返回: *dequantMatrices 解码后的反量化矩阵集合, error 读取或解码错误
+func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int, bitDepth int) (*dequantMatrices, error) {
+	dm := &dequantMatrices{}
+	allDef, err := br.readBool()
+	if err != nil {
+		return nil, err
+	}
+	if allDef {
+		for idx := range 17 {
+			dm.mats[idx], err = buildDefaultQuantMatrix(idx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return dm, nil
+	}
+	for idx := range 17 {
+		modeVal, err := br.readBits(3)
+		if err != nil {
+			return nil, err
+		}
+		rows, cols := quantMatrixDims[idx][0], quantMatrixDims[idx][1]
+		switch modeVal {
+		case 0:
+			dm.mats[idx], err = buildDefaultQuantMatrix(idx)
+		case 1:
+			var p [3][3]float64
+			for c := range 3 {
+				for j := range 3 {
+					f, err := br.readF16()
+					if err != nil {
+						return nil, err
+					}
+					p[c][j] = float64(f) * 64.0
+				}
+			}
+			dm.mats[idx], err = buildModeHornuss(p)
+		case 2:
+			var p [3][6]float64
+			for c := range 3 {
+				for j := range 6 {
+					f, err := br.readF16()
+					if err != nil {
+						return nil, err
+					}
+					p[c][j] = float64(f) * 64.0
+				}
+			}
+			dm.mats[idx], err = buildModeDCT2(p)
+		case 3:
+			var p [3][2]float64
+			for c := range 3 {
+				for j := range 2 {
+					f, err := br.readF16()
+					if err != nil {
+						return nil, err
+					}
+					p[c][j] = float64(f) * 64.0
+				}
+			}
+			dp, err2 := readDctParams(br)
+			if err2 != nil {
+				return nil, err2
+			}
+			dm.mats[idx], err = buildModeDCT4(dp, p)
+		case 4:
+			var p [3]float64
+			for c := range 3 {
+				f, err := br.readF16()
+				if err != nil {
+					return nil, err
+				}
+				p[c] = float64(f)
+			}
+			dp, err2 := readDctParams(br)
+			if err2 != nil {
+				return nil, err2
+			}
+			dm.mats[idx], err = buildModeDCT4x8(dp, p)
+		case 5:
+			var p [3][9]float64
+			for c := range 3 {
+				for j := range 9 {
+					f, err := br.readF16()
+					if err != nil {
+						return nil, err
+					}
+					v := float64(f)
+					if j < 6 {
+						v *= 64.0
+					}
+					p[c][j] = v
+				}
+			}
+			dp48, err2 := readDctParams(br)
+			if err2 != nil {
+				return nil, err2
+			}
+			dp44, err2 := readDctParams(br)
+			if err2 != nil {
+				return nil, err2
+			}
+			dm.mats[idx], err = buildModeAFV(dp48, dp44, p)
+		case 6:
+			dp, err2 := readDctParams(br)
+			if err2 != nil {
+				return nil, err2
+			}
+			dm.mats[idx], err = buildModeDCT(dp, cols, rows)
+		case 7:
+			denom, err2 := br.readF16()
+			if err2 != nil {
+				return nil, err2
+			}
+			mi := &modularImage{
+				channels: []modularChannel{
+					{w: cols, h: rows},
+					{w: cols, h: rows},
+					{w: cols, h: rows},
+				},
+				wp:       defaultWPParams(),
+				bitDepth: bitDepth,
+			}
+			streamIdx := 1 + 3*numLFGroups + idx
+			if err2 := decodeModularSubstream(br, mi, globalTree, streamIdx, 0, true); err2 != nil {
+				return nil, err2
+			}
+			if len(mi.channels) < 3 {
+				return nil, formatErr("vardct", "dequant matrix modular channel count < 3")
+			}
+			for c := range 3 {
+				src := mi.channels[c].data
+				if len(src) < cols*rows {
+					return nil, formatErr("vardct", "dequant matrix modular data truncated")
+				}
+				mat := make([]float64, cols*rows)
+				for i := range mat {
+					mat[i] = float64(src[i]) * float64(denom)
+				}
+				dm.mats[idx][c] = mat
+				if idx == 0 && len(src) == 64 {
+					copy(dm.rawMats[c][:], src)
+					dm.hasRaw = true
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		for c := range 3 {
+			if len(dm.mats[idx][c]) != cols*rows {
+				return nil, formatErr("vardct", "dequant matrix dimension mismatch")
+			}
+		}
+	}
+	return dm, nil
+}
+
+// readHFPass 从码流读取单个高频Pass的系数置换顺序与高频熵解码器
+// 入参: br 位流读取器, numPresets 高频预设数量, numBlockCtx 块上下文数量
+// 返回: hfPassData 解码后的高频Pass数据, error 读取或解码错误
+func readHFPass(br *bitReader, numPresets, numBlockCtx int) (hfPassData, error) {
+	var hp hfPassData
+	usedOrders, err := br.readU32(0x5f, 0, 0x13, 0, 0x00, 0, 0, 13)
+	if err != nil {
+		return hp, err
+	}
+	var edOrd *entropyDecoder
+	if usedOrders != 0 {
+		edOrd, err = newEntropyDecoder(br, 8)
+		if err != nil {
+			return hp, err
+		}
+	}
+	for b := range 13 {
+		nat := naturalCoeffOrders[b]
+		sz := len(nat)
+		for c := range 3 {
+			if usedOrders&(1<<b) != 0 {
+				perm, err := readPermutation(br, edOrd, sz, sz/64)
+				if err != nil {
+					return hp, err
+				}
+				ord := make([]uint32, sz)
+				for i := range sz {
+					ord[i] = nat[perm[i]]
+				}
+				hp.orders[b][c] = ord
+			} else {
+				hp.orders[b][c] = nat
+			}
+		}
+	}
+	if edOrd != nil {
+		if err := edOrd.checkFinalState(); err != nil {
+			return hp, err
+		}
+	}
+	numDist := 495 * numPresets * numBlockCtx
+	hp.ed, err = newEntropyDecoder(br, numDist)
+	if err != nil {
+		return hp, err
+	}
+	return hp, nil
+}
+
+// computeVarDCTChannelShifts 根据帧头JPEG上采样设置计算三通道的水平与垂直色度子采样移位
+// 入参: fh 当前帧头
+// 返回: [3]int 各通道水平子采样移位, [3]int 各通道垂直子采样移位, bool 是否存在任意色度子采样
+func computeVarDCTChannelShifts(fh *frameHeader) (hs, vs [3]int, anySub bool) {
+	if !fh.doYCbCr {
+		return hs, vs, false
+	}
+	var fhS, fvS [3]int
+	maxH, maxV := 0, 0
+	for c := range 3 {
+		switch fh.jpegUpsampling[c] {
+		case 1:
+			fhS[c], fvS[c] = 1, 1
+		case 2:
+			fhS[c] = 1
+		case 3:
+			fvS[c] = 1
+		}
+		if fhS[c] > maxH {
+			maxH = fhS[c]
+		}
+		if fvS[c] > maxV {
+			maxV = fvS[c]
+		}
+	}
+	for c := range 3 {
+		hs[c] = maxH - fhS[c]
+		vs[c] = maxV - fvS[c]
+		if hs[c] > 0 || vs[c] > 0 {
+			anySub = true
+		}
+	}
+	return hs, vs, anySub
+}
+
+// initVarDCTFrameData 按帧尺寸与子采样配置分配并初始化VarDCT帧工作数据结构
+// 入参: fh 当前帧头, lfDequant 三通道低频反量化乘数, q 帧量化器参数, bctx 块上下文映射, corr 通道相关性参数, keepQ 是否保留原始量化系数用于JPEG重建
+// 返回: *vardctFrameData 初始化完成的VarDCT帧数据指针
+func initVarDCTFrameData(fh *frameHeader, lfDequant [3]float32, q vardctQuantizer, bctx blockCtxMap, corr lfChannelCorr, keepQ bool) *vardctFrameData {
+	codedW, codedH := fh.codedSize()
+	hs, vs, anySub := computeVarDCTChannelShifts(fh)
+	maxHS := max(hs[0], max(hs[1], hs[2]))
+	maxVS := max(vs[0], max(vs[1], vs[2]))
+	bw := (codedW + 7) / 8
+	bh := (codedH + 7) / 8
+	if anySub {
+		bw = ((bw + (1 << maxHS) - 1) >> maxHS) << maxHS
+		bh = ((bh + (1 << maxVS) - 1) >> maxVS) << maxVS
+	}
+	vd := &vardctFrameData{
+		quantizer:  q,
+		bctx:       bctx,
+		corr:       corr,
+		lfDequant:  lfDequant,
+		blocksW:    bw,
+		blocksH:    bh,
+		blockMeta:  make([]vardctBlockMeta, bw*bh),
+		corrW:      (codedW + 63) / 64,
+		corrH:      (codedH + 63) / 64,
+		sharpness:  make([]int32, bw*bh),
+		sigmaMap:   make([]float32, bw*bh),
+		keepQ:      keepQ,
+		chanHShift: hs,
+		chanVShift: vs,
+		anySub:     anySub,
+	}
+	vd.xFromY = make([]int32, vd.corrW*vd.corrH)
+	vd.bFromY = make([]int32, vd.corrW*vd.corrH)
+	for c := range 3 {
+		cw := bw >> hs[c]
+		ch := bh >> vs[c]
+		vd.lfBlocksW[c] = cw
+		vd.lfBlocksH[c] = ch
+		vd.lfQuant[c] = make([]int32, cw*ch)
+		vd.lfPlanes[c] = make([]float64, cw*ch)
+		vd.blockCoeffs[c] = make([][]int32, cw*ch)
+	}
+	return vd
+}
+
+// decodeVarDCTLFGroup 解码单个VarDCT低频组的直流系数、关联Modular通道及高频块元数据
+// 入参: br 低频组位流读取器, vd VarDCT帧数据结构, gmod 全局Modular图像, globalTree 全局Modular决策树, fh 当前帧头, hdr 码流头, lfGroupIdx 当前低频组索引, numLFGroups 低频组总数
+// 返回: error 解码或布局校验错误
+func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage, globalTree *maTree, fh *frameHeader, hdr *codestreamHeader, lfGroupIdx, numLFGroups int) error {
+	codedW, codedH := fh.codedSize()
+	lfgd := fh.groupDim() * 8
+	lfx := (codedW + lfgd - 1) / lfgd
+	gx := lfGroupIdx % lfx
+	gy := lfGroupIdx / lfx
+	x0 := gx * lfgd
+	y0 := gy * lfgd
+	lfw := min(lfgd, codedW-x0)
+	lfh := min(lfgd, codedH-y0)
+	bx0 := x0 / 8
+	by0 := y0 / 8
+	maxHS := max(vd.chanHShift[0], max(vd.chanHShift[1], vd.chanHShift[2]))
+	maxVS := max(vd.chanVShift[0], max(vd.chanVShift[1], vd.chanVShift[2]))
+	lfbw := (lfw + 7) / 8
+	lfbh := (lfh + 7) / 8
+	if vd.anySub {
+		lfbw = ((lfbw + (1 << maxHS) - 1) >> maxHS) << maxHS
+		lfbh = ((lfbh + (1 << maxVS) - 1) >> maxVS) << maxVS
+	}
+	if fh.flags&FlagUseLFFrame == 0 {
+		epVal, err := br.readBits(2)
+		if err != nil {
+			return err
+		}
+		extraPrec := uint(epVal)
+		modOrder := [3]int{1, 0, 2}
+		chans := make([]modularChannel, 3)
+		for k := range 3 {
+			c := modOrder[k]
+			cw := lfbw >> vd.chanHShift[c]
+			ch := lfbh >> vd.chanVShift[c]
+			chans[k] = modularChannel{w: cw, h: ch, hshift: vd.chanHShift[c], vshift: vd.chanVShift[c]}
+		}
+		mi := &modularImage{channels: chans, wp: defaultWPParams(), bitDepth: int(hdr.bitDepth.BitsPerSample)}
+		if err := decodeModularSubstream(br, mi, globalTree, 1+lfGroupIdx, 0, true); err != nil {
+			return err
+		}
+		if len(mi.channels) < 3 {
+			return formatErr("vardct", "LF modular channel count < 3")
+		}
+		invScale := 65536.0 / (float64(vd.quantizer.globalScale) * float64(vd.quantizer.quantLF) * float64(uint32(1)<<extraPrec))
+		mDC := [3]float64{
+			float64(vd.lfDequant[0]) * invScale,
+			float64(vd.lfDequant[1]) * invScale,
+			float64(vd.lfDequant[2]) * invScale,
+		}
+		for k := range 3 {
+			c := modOrder[k]
+			src := mi.channels[k].data
+			cw := mi.channels[k].w
+			ch := mi.channels[k].h
+			dstW := vd.lfBlocksW[c]
+			dstH := vd.lfBlocksH[c]
+			cbx0 := bx0 >> vd.chanHShift[c]
+			cby0 := by0 >> vd.chanVShift[c]
+			if len(src) < cw*ch || cbx0+cw > dstW || cby0+ch > dstH {
+				return formatErr("vardct", "LF modular channel bounds mismatch")
+			}
+			for y := range ch {
+				for x := range cw {
+					v := src[y*cw+x]
+					di := (cby0+y)*dstW + (cbx0 + x)
+					vd.lfQuant[c][di] = v
+					vd.lfPlanes[c][di] = float64(v) * mDC[c]
+				}
+			}
+		}
+		if !vd.anySub {
+			kX := float64(vd.corr.baseCorrX) + float64(int(vd.corr.xFactorLF)-128)/float64(vd.corr.colourFactor)
+			kB := float64(vd.corr.baseCorrB) + float64(int(vd.corr.bFactorLF)-128)/float64(vd.corr.colourFactor)
+			dstW := vd.lfBlocksW[1]
+			for y := range lfbh {
+				for x := range lfbw {
+					di := (by0+y)*dstW + (bx0 + x)
+					yv := vd.lfPlanes[1][di]
+					vd.lfPlanes[0][di] += kX * yv
+					vd.lfPlanes[2][di] += kB * yv
+				}
+			}
+		}
+	}
+	if err := decodeModularLFGroup(br, gmod, globalTree, fh, lfGroupIdx, numLFGroups); err != nil {
+		return err
+	}
+	bwRaw := lfbw
+	bhRaw := lfbh
+	nbBits := int(ceilLog2(uint32(bwRaw * bhRaw)))
+	nbVal, err := br.readBits(nbBits)
+	if err != nil {
+		return err
+	}
+	nbBlocks := 1 + int(nbVal)
+	cw64 := (bwRaw + 7) / 8
+	ch64 := (bhRaw + 7) / 8
+	hfMeta := &modularImage{
+		channels: []modularChannel{
+			{w: cw64, h: ch64},
+			{w: cw64, h: ch64},
+			{w: nbBlocks, h: 2},
+			{w: bwRaw, h: bhRaw},
+		},
+		wp:       defaultWPParams(),
+		bitDepth: int(hdr.bitDepth.BitsPerSample),
+	}
+	if err := decodeModularSubstream(br, hfMeta, globalTree, 1+2*numLFGroups+lfGroupIdx, 0, true); err != nil {
+		return err
+	}
+	if len(hfMeta.channels) < 4 || len(hfMeta.channels[0].data) < cw64*ch64 || len(hfMeta.channels[1].data) < cw64*ch64 || len(hfMeta.channels[2].data) < nbBlocks*2 || len(hfMeta.channels[3].data) < bwRaw*bhRaw {
+		return formatErr("vardct", "HF metadata channels truncated")
+	}
+	cx0 := x0 / 64
+	cy0 := y0 / 64
+	for y := range ch64 {
+		for x := range cw64 {
+			if cy0+y >= vd.corrH || cx0+x >= vd.corrW {
+				continue
+			}
+			di := (cy0+y)*vd.corrW + (cx0 + x)
+			vd.xFromY[di] = hfMeta.channels[0].data[y*cw64+x]
+			vd.bFromY[di] = hfMeta.channels[1].data[y*cw64+x]
+		}
+	}
+	for y := range bhRaw {
+		for x := range bwRaw {
+			if by0+y >= vd.blocksH || bx0+x >= vd.blocksW {
+				continue
+			}
+			vd.sharpness[(by0+y)*vd.blocksW+(bx0+x)] = hfMeta.channels[3].data[y*bwRaw+x]
+		}
+	}
+	blkInfo := hfMeta.channels[2].data
+	covered := make([]bool, bwRaw*bhRaw)
+	posY, posX := 0, 0
+	gBlocks := fh.groupDim() / 8
+	for k := range nbBlocks {
+		for posY < bhRaw && covered[posY*bwRaw+posX] {
+			posX++
+			if posX >= bwRaw {
+				posX = 0
+				posY++
+			}
+		}
+		if posY >= bhRaw {
+			return formatErr("vardct", "HF metadata block count exceeds LF group")
+		}
+		tVal := blkInfo[k]
+		if tVal < 0 || int(tVal) >= numDCTType {
+			return formatErrf("vardct", "invalid DctSelect %d", tVal)
+		}
+		mul := 1 + blkInfo[nbBlocks+k]
+		if mul <= 0 {
+			return formatErrf("vardct", "invalid HfMul %d", mul)
+		}
+		info := dctTypes[tVal]
+		if posX+info.coveredX > bwRaw || posY+info.coveredY > bhRaw {
+			return formatErr("vardct", "varblock exceeds LF group bounds")
+		}
+		if posX/gBlocks != (posX+info.coveredX-1)/gBlocks || posY/gBlocks != (posY+info.coveredY-1)/gBlocks {
+			return formatErr("vardct", "varblock crosses group boundary")
+		}
+		for dy := range info.coveredY {
+			for dx := range info.coveredX {
+				if covered[(posY+dy)*bwRaw+(posX+dx)] {
+					return formatErr("vardct", "overlapping varblocks")
+				}
+				covered[(posY+dy)*bwRaw+(posX+dx)] = true
+				gi := (by0+posY+dy)*vd.blocksW + (bx0 + posX + dx)
+				vd.blockMeta[gi] = vardctBlockMeta{
+					dctType: uint8(tVal),
+					hfMul:   mul,
+					isStart: dx == 0 && dy == 0,
+				}
+			}
+		}
+	}
+	if vd.anySub {
+		for y := range lfbh {
+			for x := range lfbw {
+				if x >= bwRaw || y >= bhRaw {
+					gi := (by0+y)*vd.blocksW + (bx0 + x)
+					vd.blockMeta[gi] = vardctBlockMeta{dctType: dct8x8, hfMul: 1, isStart: true}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// applyAdaptiveLFSmoothing 对VarDCT解码后的低频平面执行自适应平滑滤波以抑制块间条带
+// 入参: vd VarDCT帧数据结构, fh 当前帧头
+func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
+	if fh.flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) != 0 || vd.anySub {
+		return
+	}
+	w, h := vd.lfBlocksW[0], vd.lfBlocksH[0]
+	if w < 3 || h < 3 {
+		return
+	}
+	invScale := 65536.0 / (float64(vd.quantizer.globalScale) * float64(vd.quantizer.quantLF))
+	invDC := [3]float64{
+		1.0 / (float64(vd.lfDequant[0]) * invScale),
+		1.0 / (float64(vd.lfDequant[1]) * invScale),
+		1.0 / (float64(vd.lfDequant[2]) * invScale),
+	}
+	const (
+		wCenter = 0.05226273532324128
+		wAdj    = 0.20345139757231578
+		wDiag   = 0.0334829185968739
+	)
+	var out [3][]float64
+	for c := range 3 {
+		out[c] = make([]float64, w*h)
+		copy(out[c], vd.lfPlanes[c])
+	}
+	for y := 1; y < h-1; y++ {
+		for x := 1; x < w-1; x++ {
+			idx := y*w + x
+			var wa, s [3]float64
+			gap := 0.5
+			for c := range 3 {
+				p := vd.lfPlanes[c]
+				s[c] = p[idx]
+				adj := p[idx-1] + p[idx+1] + p[idx-w] + p[idx+w]
+				diag := p[idx-w-1] + p[idx-w+1] + p[idx+w-1] + p[idx+w+1]
+				wa[c] = wCenter*s[c] + wAdj*adj + wDiag*diag
+				d := math.Abs(wa[c]-s[c]) * invDC[c]
+				if d > gap {
+					gap = d
+				}
+			}
+			f := 3.0 - 4.0*gap
+			if f > 0 {
+				for c := range 3 {
+					out[c][idx] = (wa[c]-s[c])*f + s[c]
+				}
+			}
+		}
+	}
+	vd.lfPlanes = out
+}
+
+// decodeVarDCTPassGroup 解码单个VarDCT高频分组在指定Pass中的非零系数计数与交流系数残差
+// 入参: br 分组位流读取器, vd VarDCT帧数据结构, fh 当前帧头, passIdx 当前Pass索引, groupIdx 当前分组索引
+// 返回: error 熵解码或系数校验错误
+func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, passIdx, groupIdx int) error {
+	codedW, codedH := fh.codedSize()
+	gd := fh.groupDim()
+	gxCount := (codedW + gd - 1) / gd
+	gx := groupIdx % gxCount
+	gy := groupIdx / gxCount
+	x0 := gx * gd
+	y0 := gy * gd
+	gw := min(gd, codedW-x0)
+	gh := min(gd, codedH-y0)
+	bx0 := x0 / 8
+	by0 := y0 / 8
+	gbw := (gw + 7) / 8
+	gbh := (gh + 7) / 8
+	maxHS := max(vd.chanHShift[0], max(vd.chanHShift[1], vd.chanHShift[2]))
+	maxVS := max(vd.chanVShift[0], max(vd.chanVShift[1], vd.chanVShift[2]))
+	if vd.anySub {
+		gbw = ((gbw + (1 << maxHS) - 1) >> maxHS) << maxHS
+		gbh = ((gbh + (1 << maxVS) - 1) >> maxVS) << maxVS
+	}
+	hp := &vd.hfPasses[passIdx]
+	hfpBits := int(ceilLog2(uint32(vd.numPresets)))
+	hfpVal, err := br.readBits(hfpBits)
+	if err != nil {
+		return err
+	}
+	hfp := int(hfpVal)
+	if hfp >= vd.numPresets {
+		return formatErr("vardct", "hf preset index out of range")
+	}
+	nbBlockCtx := vd.bctx.numBlockCtx
+	offset := 495 * nbBlockCtx * hfp
+	ed := hp.ed.cloneForStream(0)
+	var shift uint
+	if passIdx < len(fh.passes.Shift) {
+		shift = uint(fh.passes.Shift[passIdx])
+	}
+	useLF := fh.flags&FlagUseLFFrame != 0
+	var nzGrid [3][]int
+	var nzW [3]int
+	for c := range 3 {
+		nw := (gbw + (1 << vd.chanHShift[c]) - 1) >> vd.chanHShift[c]
+		nh := (gbh + (1 << vd.chanVShift[c]) - 1) >> vd.chanVShift[c]
+		nzW[c] = nw
+		nzGrid[c] = make([]int, nw*nh)
+	}
+	chanOrder := [3]int{1, 0, 2}
+	for by := range gbh {
+		if by0+by >= vd.blocksH {
+			break
+		}
+		for bx := range gbw {
+			if bx0+bx >= vd.blocksW {
+				break
+			}
+			meta := vd.blockMeta[(by0+by)*vd.blocksW+(bx0+bx)]
+			if !meta.isStart {
+				continue
+			}
+			info := dctTypes[meta.dctType]
+			numBlocks := info.coveredX * info.coveredY
+			size := numBlocks * 64
+			for _, c := range chanOrder {
+				hs := vd.chanHShift[c]
+				vs := vd.chanVShift[c]
+				if (bx&((1<<hs)-1)) != 0 || (by&((1<<vs)-1)) != 0 {
+					continue
+				}
+				cbx := bx >> hs
+				cby := by >> vs
+				gcx := (bx0 + bx) >> hs
+				gcy := (by0 + by) >> vs
+				if gcx >= vd.lfBlocksW[c] || gcy >= vd.lfBlocksH[c] {
+					continue
+				}
+				var qdc [3]int32
+				if !useLF {
+					for cc := range 3 {
+						qcx := min((bx0+bx)>>vd.chanHShift[cc], vd.lfBlocksW[cc]-1)
+						qcy := min((by0+by)>>vd.chanVShift[cc], vd.lfBlocksH[cc]-1)
+						qdc[cc] = vd.lfQuant[cc][qcy*vd.lfBlocksW[cc]+qcx]
+					}
+				}
+				bCtx := vd.bctx.blockContext(c, info.orderID, meta.hfMul, qdc, useLF)
+				nw := nzW[c]
+				var predNZ int
+				if cbx == 0 && cby == 0 {
+					predNZ = 32
+				} else if cbx == 0 {
+					predNZ = nzGrid[c][(cby-1)*nw+cbx]
+				} else if cby == 0 {
+					predNZ = nzGrid[c][cby*nw+cbx-1]
+				} else {
+					predNZ = (nzGrid[c][(cby-1)*nw+cbx] + nzGrid[c][cby*nw+cbx-1] + 1) >> 1
+				}
+				if predNZ > 64 {
+					predNZ = 64
+				}
+				var nzCtx int
+				if predNZ < 8 {
+					nzCtx = bCtx + nbBlockCtx*predNZ
+				} else {
+					nzCtx = bCtx + nbBlockCtx*(4+predNZ/2)
+				}
+				nzU, err := ed.readUint(br, nzCtx+offset)
+				if err != nil {
+					return err
+				}
+				nz := int(nzU)
+				if nz > size-numBlocks {
+					return formatErr("vardct", "non_zeros exceeds block size")
+				}
+				avgNZ := (nz + numBlocks - 1) / numBlocks
+				for dy := range info.coveredY {
+					for dx := range info.coveredX {
+						if cby+dy < len(nzGrid[c])/nw && cbx+dx < nw {
+							nzGrid[c][(cby+dy)*nw+(cbx+dx)] = avgNZ
+						}
+					}
+				}
+				if nz == 0 {
+					continue
+				}
+				order := hp.orders[info.orderID][c]
+				baseCtx := bCtx*458 + 37*nbBlockCtx + offset
+				blkIdx := gcy*vd.lfBlocksW[c] + gcx
+				qArr := vd.blockCoeffs[c][blkIdx]
+				if qArr == nil {
+					qArr = make([]int32, size)
+					vd.blockCoeffs[c][blkIdx] = qArr
+				}
+				remNZ := nz
+				prev := 1
+				if remNZ > size/16 {
+					prev = 0
+				}
+				for k := numBlocks; k < size && remNZ > 0; k++ {
+					if remNZ > size-k {
+						return formatErr("vardct", "remaining non_zeros exceeds remaining coefficients")
+					}
+					nzIdx := (remNZ + numBlocks - 1) / numBlocks
+					kIdx := k / numBlocks
+					cCtx := (coeffNumNonzeroContext[nzIdx]+coeffFreqContext[kIdx])*2 + prev + baseCtx
+					u, err := ed.readUint(br, cCtx)
+					if err != nil {
+						return err
+					}
+					if u != 0 {
+						val := unpackSigned(u) << shift
+						pos := int(order[k])
+						qArr[pos] += val
+						remNZ--
+						prev = 1
+					} else {
+						prev = 0
+					}
+				}
+				if remNZ != 0 {
+					return formatErr("vardct", "non_zeros did not reach zero")
+				}
+			}
+		}
+	}
+	return ed.checkFinalState()
+}
+
+// reconstructVarDCTPlanes 并行执行反量化、CfL色度预测、低频合并与逆DCT重建三通道浮点平面
+// 入参: ctx 控制取消的Context, vd VarDCT帧数据结构, fh 当前帧头, hdr 码流头, workers 并发工作Goroutine数量
+// 返回: [][]float32 重建后的三通道浮点图像平面, []int 各通道平面宽度, []int 各通道平面高度, error 并行处理或取消错误
+func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frameHeader, hdr *codestreamHeader, workers int) ([][]float32, []int, []int, error) {
+	codedW, codedH := fh.codedSize()
+	gd := fh.groupDim()
+	gxCount := (codedW + gd - 1) / gd
+	gyCount := (codedH + gd - 1) / gd
+	numGroups := gxCount * gyCount
+	var planes [3][]float32
+	ws := make([]int, 3)
+	hs := make([]int, 3)
+	for c := range 3 {
+		cw := (codedW + (1 << vd.chanHShift[c]) - 1) >> vd.chanHShift[c]
+		ch := (codedH + (1 << vd.chanVShift[c]) - 1) >> vd.chanVShift[c]
+		ws[c] = cw
+		hs[c] = ch
+		planes[c] = make([]float32, cw*ch)
+	}
+	invGS := 65536.0 / float64(vd.quantizer.globalScale)
+	qmScale := [3]float64{
+		math.Pow(0.8, float64(int(fh.xQMScale)-2)),
+		1.0,
+		math.Pow(0.8, float64(int(fh.bQMScale)-2)),
+	}
+	oim := hdr.opsinMatrix
+	rf := fh.restoration
+	useBias := true
+	err := runWorkers(ctx, workers, numGroups, func(_ context.Context, g int) error {
+		gx := g % gxCount
+		gy := g / gxCount
+		x0 := gx * gd
+		y0 := gy * gd
+		gw := min(gd, codedW-x0)
+		gh := min(gd, codedH-y0)
+		bx0 := x0 / 8
+		by0 := y0 / 8
+		gbw := (gw + 7) / 8
+		gbh := (gh + 7) / 8
+		maxHS := max(vd.chanHShift[0], max(vd.chanHShift[1], vd.chanHShift[2]))
+		maxVS := max(vd.chanVShift[0], max(vd.chanVShift[1], vd.chanVShift[2]))
+		if vd.anySub {
+			gbw = ((gbw + (1 << maxHS) - 1) >> maxHS) << maxHS
+			gbh = ((gbh + (1 << maxVS) - 1) >> maxVS) << maxVS
+		}
+		var dcBuf [3][]float64
+		var lfBuf []float64
+		var sampBuf []float64
+		var dctScratch []float64
+		for by := range gbh {
+			for bx := range gbw {
+				gbx := bx0 + bx
+				gby := by0 + by
+				gi := gby*vd.blocksW + gbx
+				meta := vd.blockMeta[gi]
+				if rf.EPFIters > 0 {
+					sh := vd.sharpness[gi]
+					if sh < 0 {
+						sh = 0
+					} else if sh > 7 {
+						sh = 7
+					}
+					mulVal := invGS / float64(meta.hfMul)
+					vd.sigmaMap[gi] = float32(mulVal * float64(rf.EPFQuantMul) * float64(rf.EPFSharpLUT[sh]))
+				}
+				if !meta.isStart {
+					continue
+				}
+				info := dctTypes[meta.dctType]
+				size := info.rows * info.cols
+				mulBase := invGS / float64(meta.hfMul)
+				var dCoeffs [3][]float64
+				cx := info.coeffCols / 8
+				cy := info.coeffRows / 8
+				for c := range 3 {
+					chHS := vd.chanHShift[c]
+					chVS := vd.chanVShift[c]
+					if (bx&((1<<chHS)-1)) != 0 || (by&((1<<chVS)-1)) != 0 {
+						continue
+					}
+					gcx := gbx >> chHS
+					gcy := gby >> chVS
+					blkIdx := gcy*vd.lfBlocksW[c] + gcx
+					qArr := vd.blockCoeffs[c][blkIdx]
+					if cap(dcBuf[c]) < size {
+						dcBuf[c] = make([]float64, size)
+					}
+					dc := dcBuf[c][:size]
+					clear(dc)
+					if qArr != nil {
+						dqMat := vd.dequant.mats[info.quantIdx][c]
+						mulC := mulBase * qmScale[c]
+						qb := float64(oim.QuantBias[c])
+						qbn := float64(oim.QuantBiasNumerator)
+						for y := range info.coeffRows {
+							rOff := y * info.coeffCols
+							for x := range info.coeffCols {
+								if x < cx && y < cy {
+									continue
+								}
+								pos := rOff + x
+								qv := qArr[pos]
+								if qv == 0 {
+									continue
+								}
+								qf := float64(qv)
+								if useBias {
+									if qv == 1 || qv == -1 {
+										qf *= qb
+									} else {
+										qf -= qbn / qf
+									}
+								}
+								dc[pos] = qf * mulC * dqMat[pos]
+							}
+						}
+					}
+					dCoeffs[c] = dc
+				}
+				if !vd.anySub {
+					cIdx := (gby/8)*vd.corrW + (gbx / 8)
+					kX := float64(vd.corr.baseCorrX) + float64(vd.xFromY[cIdx])/float64(vd.corr.colourFactor)
+					kB := float64(vd.corr.baseCorrB) + float64(vd.bFromY[cIdx])/float64(vd.corr.colourFactor)
+					dcY := dCoeffs[1]
+					dcX := dCoeffs[0]
+					dcB := dCoeffs[2]
+					for y := range info.coeffRows {
+						rOff := y * info.coeffCols
+						for x := range info.coeffCols {
+							if x < cx && y < cy {
+								continue
+							}
+							pos := rOff + x
+							yv := dcY[pos]
+							if yv != 0 {
+								dcX[pos] += kX * yv
+								dcB[pos] += kB * yv
+							}
+						}
+					}
+				}
+				lfN := info.coveredX * info.coveredY
+				if cap(lfBuf) < lfN {
+					lfBuf = make([]float64, lfN)
+				}
+				lfBlk := lfBuf[:lfN]
+				if cap(sampBuf) < size {
+					sampBuf = make([]float64, size)
+				}
+				samples := sampBuf[:size]
+				if size > 64 && cap(dctScratch) < 3*size {
+					dctScratch = make([]float64, 3*size)
+				}
+				for c := range 3 {
+					if dCoeffs[c] == nil {
+						continue
+					}
+					chHS := vd.chanHShift[c]
+					chVS := vd.chanVShift[c]
+					gcx := gbx >> chHS
+					gcy := gby >> chVS
+					for dy := range info.coveredY {
+						for dx := range info.coveredX {
+							lfBlk[dy*info.coveredX+dx] = vd.lfPlanes[c][(gcy+dy)*vd.lfBlocksW[c]+(gcx+dx)]
+						}
+					}
+					computeLLF(lfBlk, int(meta.dctType), dCoeffs[c])
+					transformCoeffsToSamplesInto(dCoeffs[c], samples, int(meta.dctType), dctScratch)
+					pw, ph := ws[c], hs[c]
+					px0 := gcx * 8
+					py0 := gcy * 8
+					dst := planes[c]
+					for dy := range info.rows {
+						ty := py0 + dy
+						if ty >= ph {
+							break
+						}
+						dRow := dst[ty*pw:]
+						sRow := samples[dy*info.cols:]
+						for dx := range info.cols {
+							tx := px0 + dx
+							if tx >= pw {
+								break
+							}
+							dRow[tx] = float32(sRow[dx])
+						}
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return planes[:], ws, hs, nil
+}
