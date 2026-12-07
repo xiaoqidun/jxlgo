@@ -142,7 +142,7 @@ func writePassesInfo(bw *bitWriter, p PassesInfo) error {
 		bw.writeBits(uint64(s), 2)
 	}
 	for i := range p.NumDS {
-		if i > 0 && p.Downsample[i] > p.Downsample[i-1] {
+		if i > 0 && p.Downsample[i] >= p.Downsample[i-1] {
 			return formatErr("frame", "non-decreasing pass downsample")
 		}
 		if err := bw.writeU32(p.Downsample[i], 1, 0, 2, 0, 4, 0, 8, 0); err != nil {
@@ -814,6 +814,10 @@ func splitVarDCTPasses(vd *vardctFrameData, passes PassesInfo) [][3][][]int32 {
 		}
 	}
 	splitSpectral := np >= 2 && len(passes.Downsample) > 0 && passes.Downsample[0] == 2 && len(passes.LastPass) > 0 && passes.LastPass[0] == 0
+	var sh0 uint
+	if len(passes.Shift) > 0 {
+		sh0 = uint(passes.Shift[0])
+	}
 	for c := range 3 {
 		for idx, qArr := range vd.blockCoeffs[c] {
 			if qArr == nil {
@@ -821,20 +825,40 @@ func splitVarDCTPasses(vd *vardctFrameData, passes PassesInfo) [][3][][]int32 {
 			}
 			rem := make([]int32, len(qArr))
 			copy(rem, qArr)
-			if splitSpectral && idx < len(vd.blockMeta) {
-				info := dctTypes[vd.blockMeta[idx].dctType]
-				cols, rows := info.cols, info.rows
-				lfCols, lfRows := max(1, cols/2), max(1, rows/2)
+			if splitSpectral && (vd.anySub || idx < len(vd.blockMeta)) {
+				dt := uint8(dct8x8)
+				if !vd.anySub {
+					dt = vd.blockMeta[idx].dctType
+				}
+				info := dctTypes[dt]
 				out0 := make([]int32, len(qArr))
 				any0 := false
-				for y := range lfRows {
-					for x := range lfCols {
-						pos := y*cols + x
-						if pos < len(rem) && rem[pos] != 0 {
-							out0[pos] = rem[pos]
-							rem[pos] = 0
+				takeCoeff := func(pos int) {
+					if pos < len(rem) && rem[pos] != 0 {
+						part := rem[pos]
+						if sh0 > 0 {
+							part /= int32(1 << sh0)
+						}
+						if part != 0 {
+							out0[pos] = part
+							rem[pos] -= part << sh0
 							any0 = true
 						}
+					}
+				}
+				if info.isLargeDCT {
+					cCols, cRows := info.coeffCols, info.coeffRows
+					lfCols, lfRows := cCols/2, cRows/2
+					for y := range lfRows {
+						for x := range lfCols {
+							takeCoeff(y*cCols + x)
+						}
+					}
+				} else {
+					ord := naturalCoeffOrders[info.orderID]
+					limit := len(ord) / 4
+					for k := range limit {
+						takeCoeff(int(ord[k]))
 					}
 				}
 				if any0 {
@@ -961,7 +985,10 @@ func encodeVarDCTLFGroupStream(bw *bitWriter, vd *vardctFrameData, fh *frameHead
 		var lfSub []modularChannel
 		var lfQ []int32
 		for ci, ch := range extraChans {
-			if ch.hshift < 3 || ch.vshift < 3 {
+			if ch.hshift < 3 || ch.vshift < 3 || ch.hshift > 30 || ch.vshift > 30 {
+				continue
+			}
+			if (lfgd>>ch.hshift) <= 0 || (lfgd>>ch.vshift) <= 0 {
 				continue
 			}
 			cx := x0 >> ch.hshift
@@ -1152,8 +1179,6 @@ func encodeVarDCTCore(
 		if err := lfgBW.writeU32(0, 0, 0, 1, 0, 2, 4, 18, 8); err != nil {
 			return nil, err
 		}
-		encodeModularSingleTree(lfgBW, safeExtraModularPredictor(hdr))
-		encodeEntropyStreamPrefix(lfgBW, 1, nil, []uint8{0}, nil)
 	}
 	sections[0] = lfgBW.bytes()
 	if err := runWorkers(ctx, workers, numLFGroups, func(_ context.Context, lfg int) error {
@@ -1203,11 +1228,14 @@ func encodeVarDCTCore(
 				var sub []modularChannel
 				var subQ []int32
 				for ci, ch := range remExtra {
-					if ch.hshift >= 3 && ch.vshift >= 3 {
+					if ch.hshift > 30 || ch.vshift > 30 || (ch.hshift >= 3 && ch.vshift >= 3) {
 						continue
 					}
 					ms := min(ch.hshift, ch.vshift)
 					if ms < minShift || ms >= maxShift {
+						continue
+					}
+					if (gd>>ch.hshift) <= 0 || (gd>>ch.vshift) <= 0 {
 						continue
 					}
 					cx := x0 >> ch.hshift
@@ -1318,7 +1346,7 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 		}
 	}
 	var raw8 *rawDequant8x8
-	if fh.doYCbCr && vd.anySub {
+	if fh.doYCbCr {
 		raw8 = &rawDequant8x8{denom: f16ToF32(0x1004)}
 		raw8.mats[1] = [64]int32{
 			16, 11, 10, 16, 24, 40, 51, 61,
@@ -1420,7 +1448,7 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 						}
 					}
 					coeffs := samplesToTransformCoeffs(samp, dct8x8)
-					qdc := int32(math.Round(coeffs[0] / mDC[c]))
+					qdc := roundClampInt32(coeffs[0] / mDC[c])
 					vd.lfQuant[c][bi] = qdc
 					vd.lfPlanes[c][bi] = float64(qdc) * mDC[c]
 					qArr := make([]int32, 64)
@@ -1606,14 +1634,14 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 			return nil, nil, err
 		}
 		for i := range numBlocksTotal {
-			qy := int32(math.Round(lfRaw[1][i] / mDC[1]))
+			qy := roundClampInt32(lfRaw[1][i] / mDC[1])
 			vd.lfQuant[1][i] = qy
 			recY := float64(qy) * mDC[1]
 			vd.lfPlanes[1][i] = recY
-			qx := int32(math.Round((lfRaw[0][i] - kXLF*recY) / mDC[0]))
+			qx := roundClampInt32((lfRaw[0][i] - kXLF*recY) / mDC[0])
 			vd.lfQuant[0][i] = qx
 			vd.lfPlanes[0][i] = float64(qx)*mDC[0] + kXLF*recY
-			qb := int32(math.Round((lfRaw[2][i] - kBLF*recY) / mDC[2]))
+			qb := roundClampInt32((lfRaw[2][i] - kBLF*recY) / mDC[2])
 			vd.lfQuant[2][i] = qb
 			vd.lfPlanes[2][i] = float64(qb)*mDC[2] + kBLF*recY
 		}
@@ -1922,4 +1950,20 @@ func encodeLFFramesFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *cod
 		return nil, err
 	}
 	return [][]byte{lf2Bytes, lf1BW.bytes()}, nil
+}
+
+// roundClampInt32 在双精度浮点域处理NaN并钳位至int32范围后四舍五入转换
+// 入参: v 待量化的浮点值
+// 返回: int32 饱和四舍五入后的32位有符号整数
+func roundClampInt32(v float64) int32 {
+	if math.IsNaN(v) {
+		return 0
+	}
+	if v >= float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	if v <= float64(math.MinInt32) {
+		return math.MinInt32
+	}
+	return int32(math.Round(v))
 }

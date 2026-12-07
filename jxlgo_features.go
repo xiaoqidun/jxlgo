@@ -73,19 +73,12 @@ type refFrameBuffer struct {
 	planes        [][]float32
 }
 
-// upsamplePlaneWithHeader 使用码流头中的自定义2倍、4倍、8倍核对通道平面执行任意2的幂倍率上采样
-// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率, dstW 目标宽度, dstH 目标高度, hdr 码流头配置
+// upsamplePlaneWithHeader 使用码流头中的自定义2倍、4倍、8倍核对通道平面执行上采样
+// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率（1、2、4或8）, dstW 目标宽度, dstH 目标高度, hdr 码流头配置
 // 返回: []float32 上采样后的浮点平面
 func upsamplePlaneWithHeader(src []float32, w, h, factor, dstW, dstH int, hdr *codestreamHeader) []float32 {
 	if factor <= 1 {
 		return src
-	}
-	if factor > 8 {
-		subFactor := factor / 8
-		midW := min(w*8, (dstW+subFactor-1)/subFactor)
-		midH := min(h*8, (dstH+subFactor-1)/subFactor)
-		tmp := upsampleNonSeparable(src, w, h, 8, midW, midH, hdr.up8Weights[:])
-		return upsamplePlaneWithHeader(tmp, midW, midH, subFactor, dstW, dstH, hdr)
 	}
 	switch factor {
 	case 2:
@@ -98,27 +91,9 @@ func upsamplePlaneWithHeader(src []float32, w, h, factor, dstW, dstH int, hdr *c
 }
 
 // upsampleNonSeparable 使用5x5不可分离对称核及局部极值钳位对通道平面执行整数倍上采样
-// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率, dstW 目标宽度, dstH 目标高度, weights 对称核权重表
+// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率（2、4或8）, dstW 目标宽度, dstH 目标高度, weights 对称核权重表
 // 返回: []float32 上采样后的浮点平面
 func upsampleNonSeparable(src []float32, w, h, factor, dstW, dstH int, weights []float32) []float32 {
-	if factor <= 1 {
-		return src
-	}
-	if factor > 8 {
-		midW := min(w*8, (dstW+factor/8-1)/(factor/8))
-		midH := min(h*8, (dstH+factor/8-1)/(factor/8))
-		tmp := upsampleNonSeparable(src, w, h, 8, midW, midH, defaultUp8Weights[:])
-		var subW []float32
-		switch factor / 8 {
-		case 2:
-			subW = defaultUp2Weights[:]
-		case 4:
-			subW = defaultUp4Weights[:]
-		default:
-			subW = defaultUp8Weights[:]
-		}
-		return upsampleNonSeparable(tmp, midW, midH, factor/8, dstW, dstH, subW)
-	}
 	k := factor
 	half := k / 2
 	kernels := make([][25]float64, k*k)
@@ -346,7 +321,7 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 		}
 		patches = append(patches, p)
 	}
-	if err := ed.checkFinalState(); err != nil {
+	if err := ed.finish(br); err != nil {
 		return nil, err
 	}
 	return patches, nil
@@ -413,6 +388,13 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 		numColor = len(planes)
 	}
 	numExtra := len(hdr.extraChannels)
+	hasAlpha := false
+	for _, ec := range hdr.extraChannels {
+		if ec.Type == ExtraChannelAlpha {
+			hasAlpha = true
+			break
+		}
+	}
 	oldAlphas := make([]float64, numExtra)
 	newAlphas := make([]float64, numExtra)
 	for _, p := range patches {
@@ -482,15 +464,19 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 						}
 						var oa, na float64
 						var premul bool
-						if bm == BlendBlend || bm == BlendMulAdd {
+						cMode := bm
+						if !hasAlpha {
+							if cMode == BlendBlend {
+								cMode = BlendReplace
+							} else if cMode == BlendMulAdd {
+								cMode = BlendAdd
+							}
+						} else if cMode == BlendBlend || cMode == BlendMulAdd {
 							ac := int(pb.alphaChannel)
 							if ac < numExtra {
 								oa = oldAlphas[ac]
 								na = newAlphas[ac]
 								premul = hdr.extraChannels[ac].AlphaAssociated
-							} else {
-								oa = 1.0
-								na = 1.0
 							}
 						}
 						if cIdx == 0 {
@@ -505,9 +491,9 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 								os := float64(planes[cc][di])
 								ns := float64(rb.planes[srcC][si])
 								if swap {
-									planes[cc][di] = float32(blendSample(bm, ns, os, na, oa, premul, false, pb.clamp))
+									planes[cc][di] = float32(blendSample(cMode, ns, os, na, oa, premul, false, pb.clamp))
 								} else {
-									planes[cc][di] = float32(blendSample(bm, os, ns, oa, na, premul, false, pb.clamp))
+									planes[cc][di] = float32(blendSample(cMode, os, ns, oa, na, premul, false, pb.clamp))
 								}
 							}
 						} else {
@@ -518,11 +504,11 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 							}
 							os := float64(planes[ch][di])
 							ns := float64(rb.planes[rch][si])
-							isA := (bm == BlendBlend || bm == BlendMulAdd) && int(pb.alphaChannel) == cIdx-1
+							isA := hasAlpha && (cMode == BlendBlend || cMode == BlendMulAdd) && int(pb.alphaChannel) == cIdx-1
 							if swap {
-								planes[ch][di] = float32(blendSample(bm, ns, os, na, oa, false, isA, pb.clamp))
+								planes[ch][di] = float32(blendSample(cMode, ns, os, na, oa, premul, isA, pb.clamp))
 							} else {
-								planes[ch][di] = float32(blendSample(bm, os, ns, oa, na, false, isA, pb.clamp))
+								planes[ch][di] = float32(blendSample(cMode, os, ns, oa, na, premul, isA, pb.clamp))
 							}
 						}
 					}
@@ -647,7 +633,7 @@ func decodeSplines(br *bitReader, limits Limits) (*splinesData, error) {
 		}
 		sd.splines = append(sd.splines, se)
 	}
-	if err := ed.checkFinalState(); err != nil {
+	if err := ed.finish(br); err != nil {
 		return nil, err
 	}
 	return sd, nil
@@ -1036,23 +1022,22 @@ func splitMix64(z uint64) uint64 {
 	return z ^ (z >> 31)
 }
 
-// renderNoise 按固定256x256分块生成Xorshift128+伪随机噪声并经5x5高通滤波与亮度查找表调幅后叠加到XYB平面
-// 入参: planes 目标XYB通道平面切片, w 平面宽度, h 平面高度, np 噪声参数, visFrameIdx 可见帧序号, invisFrameIdx 不可见帧序号, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
-func renderNoise(planes [][]float32, w, h int, np noiseParams, visFrameIdx, invisFrameIdx uint64, baseCorrX, baseCorrB float64) {
+// renderNoise 按帧分组边长分块生成Xorshift128+伪随机噪声并经5x5高通滤波与亮度查找表调幅后叠加到XYB平面
+// 入参: planes 目标XYB通道平面切片, w 平面宽度, h 平面高度, groupDim 帧分组边长像素数, np 噪声参数, visFrameIdx 可见帧序号, invisFrameIdx 不可见帧序号, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
+func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFrameIdx, invisFrameIdx uint64, baseCorrX, baseCorrB float64) {
 	if len(planes) < 3 || w <= 0 || h <= 0 {
 		return
 	}
-	const noiseTileDim = 256
 	raw := [3][]float32{
 		make([]float32, w*h),
 		make([]float32, w*h),
 		make([]float32, w*h),
 	}
 	seed0 := (visFrameIdx << 32) | invisFrameIdx
-	for y0 := 0; y0 < h; y0 += noiseTileDim {
-		gh := min(noiseTileDim, h-y0)
-		for x0 := 0; x0 < w; x0 += noiseTileDim {
-			gw := min(noiseTileDim, w-x0)
+	for y0 := 0; y0 < h; y0 += groupDim {
+		gh := min(groupDim, h-y0)
+		for x0 := 0; x0 < w; x0 += groupDim {
+			gw := min(groupDim, w-x0)
 			seed1 := (uint64(x0) << 32) | uint64(y0)
 			var s0, s1 [8]uint64
 			s0[0] = splitMix64(seed0 + 0x9E3779B97F4A7C15)
@@ -1239,6 +1224,13 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 	if startX >= endX || startY >= endY {
 		return out, nil
 	}
+	hasAlpha := false
+	for _, ec := range hdr.extraChannels {
+		if ec.Type == ExtraChannelAlpha {
+			hasAlpha = true
+			break
+		}
+	}
 	newAlphas := make([]float64, numExtra)
 	for y := startY; y < endY; y++ {
 		sy := y - y0
@@ -1250,32 +1242,45 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 				newAlphas[e] = float64(framePlanes[numColor+e][si])
 			}
 			cbi := fh.blendingInfo
+			cMode := cbi.Mode
 			var cOldA, cNewA float64
 			var cPremul bool
-			if numExtra > 0 && (cbi.Mode == BlendBlend || cbi.Mode == BlendMulAdd) {
+			if !hasAlpha {
+				if cMode == BlendBlend {
+					cMode = BlendReplace
+				} else if cMode == BlendMulAdd {
+					cMode = BlendAdd
+				}
+			} else if cMode == BlendBlend || cMode == BlendMulAdd {
 				ac := int(cbi.AlphaChannel)
 				cOldA = refAlphaAt(cbi.Source, ac, x, y)
 				cNewA = newAlphas[ac]
 				cPremul = hdr.extraChannels[ac].AlphaAssociated
-			} else if numExtra == 0 && (cbi.Mode == BlendBlend || cbi.Mode == BlendMulAdd) {
-				cOldA = 1.0
-				cNewA = 1.0
 			}
 			for cc := range numColor {
-				out[cc][di] = float32(blendSample(cbi.Mode, float64(out[cc][di]), float64(framePlanes[cc][si]), cOldA, cNewA, cPremul, false, cbi.Clamp))
+				out[cc][di] = float32(blendSample(cMode, float64(out[cc][di]), float64(framePlanes[cc][si]), cOldA, cNewA, cPremul, false, cbi.Clamp))
 			}
 			for e := range numExtra {
 				ebi := fh.ecBlendingInfo[e]
+				eMode := ebi.Mode
 				ch := numColor + e
 				var eOldA, eNewA float64
+				var ePremul bool
 				isA := false
-				if ebi.Mode == BlendBlend || ebi.Mode == BlendMulAdd {
+				if !hasAlpha {
+					if eMode == BlendBlend {
+						eMode = BlendReplace
+					} else if eMode == BlendMulAdd {
+						eMode = BlendAdd
+					}
+				} else if eMode == BlendBlend || eMode == BlendMulAdd {
 					ac := int(ebi.AlphaChannel)
 					eOldA = refAlphaAt(ebi.Source, ac, x, y)
 					eNewA = newAlphas[ac]
+					ePremul = hdr.extraChannels[ac].AlphaAssociated
 					isA = ac == e
 				}
-				out[ch][di] = float32(blendSample(ebi.Mode, float64(out[ch][di]), float64(framePlanes[ch][si]), eOldA, eNewA, false, isA, ebi.Clamp))
+				out[ch][di] = float32(blendSample(eMode, float64(out[ch][di]), float64(framePlanes[ch][si]), eOldA, eNewA, ePremul, isA, ebi.Clamp))
 			}
 		}
 	}

@@ -156,6 +156,7 @@ type jpegBitReader struct {
 type parsedJPEG struct {
 	width, height  int
 	isProgressive  bool
+	hasJFIFAPP0    bool
 	hasAdobeAPP14  bool
 	adobeTransform uint8
 	jd             *jbrdData
@@ -264,32 +265,19 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 			}
 		}
 	}
-	isRGB := pj.jd.compType == 2
+	isRGB := false
 	if pj.jd.numComp == 3 {
 		if pj.hasAdobeAPP14 {
 			isRGB = pj.adobeTransform == 0
-		} else if !isRGB {
-			var hasR, hasG, hasB bool
-			for _, id := range pj.jd.compIDs {
-				switch id {
-				case 'R':
-					hasR = true
-				case 'G':
-					hasG = true
-				case 'B':
-					hasB = true
-				}
-			}
-			if hasR && hasG && hasB {
-				isRGB = true
-			}
+		} else if !pj.hasJFIFAPP0 && pj.jd.compType == 2 {
+			isRGB = true
 		}
 	}
 	doYCbCr := !isRGB
-	if !doYCbCr || pj.jd.numComp == 1 {
+	if !doYCbCr {
 		for c := range pj.jd.numComp {
 			if pj.hSamp[c] != 1 || pj.vSamp[c] != 1 {
-				return unsupportedErr("jpeg", "subsampling is only supported for 3-component YCbCr JPEG")
+				return unsupportedErr("jpeg", "subsampling is only supported for YCbCr or grayscale JPEG")
 			}
 		}
 	}
@@ -388,19 +376,33 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 		iccProfile:    icc,
 	}
 	var jup [3]uint8
-	if doYCbCr && pj.jd.numComp == 3 {
-		for c := range 3 {
-			jxlCh := jpegCompToJXLChan(c, 3, true, pj.jd.compIDs)
-			hs, vs := pj.hSamp[c], pj.vSamp[c]
+	if doYCbCr {
+		if pj.jd.numComp == 1 {
+			hs, vs := pj.hSamp[0], pj.vSamp[0]
+			var mode uint8
 			switch {
 			case hs == 2 && vs == 2:
-				jup[jxlCh] = 1
+				mode = 1
 			case hs == 2 && vs == 1:
-				jup[jxlCh] = 2
+				mode = 2
 			case hs == 1 && vs == 2:
-				jup[jxlCh] = 3
-			default:
-				jup[jxlCh] = 0
+				mode = 3
+			}
+			jup = [3]uint8{mode, mode, mode}
+		} else {
+			for c := range 3 {
+				jxlCh := jpegCompToJXLChan(c, 3, true)
+				hs, vs := pj.hSamp[c], pj.vSamp[c]
+				switch {
+				case hs == 2 && vs == 2:
+					jup[jxlCh] = 1
+				case hs == 2 && vs == 1:
+					jup[jxlCh] = 2
+				case hs == 1 && vs == 2:
+					jup[jxlCh] = 3
+				default:
+					jup[jxlCh] = 0
+				}
 			}
 		}
 	}
@@ -437,7 +439,7 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 	const globalScale = uint32(65536)
 	const quantLF = uint32(1)
 	for c := range pj.jd.numComp {
-		jxlCh := jpegCompToJXLChan(c, pj.jd.numComp, doYCbCr, pj.jd.compIDs)
+		jxlCh := jpegCompToJXLChan(c, pj.jd.numComp, doYCbCr)
 		qTbl := pj.quantVals[pj.jd.quantTables[pj.jd.compQIdx[c]].index]
 		raw8.mats[jxlCh] = qTbl
 		lfDequant[jxlCh] = float32(qTbl[0]) / (255.0 * 8.0)
@@ -450,7 +452,7 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 		vd.blockMeta[i] = vardctBlockMeta{dctType: dct8x8, hfMul: 1, isStart: true}
 	}
 	for c := range pj.jd.numComp {
-		jxlCh := jpegCompToJXLChan(c, pj.jd.numComp, doYCbCr, pj.jd.compIDs)
+		jxlCh := jpegCompToJXLChan(c, pj.jd.numComp, doYCbCr)
 		dcQF := raw8.mats[jxlCh][0]
 		var dcOffset int32
 		if !doYCbCr && dcQF > 0 {
@@ -531,7 +533,7 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 	}
 	csBytes := csBW.bytes()
 	level := uint8(5)
-	if uint64(pj.width)*uint64(pj.height) > 1<<28 {
+	if uint64(pj.width)*uint64(pj.height) > 1<<28 || len(icc) > 1<<22 || !mod16Bit {
 		level = 10
 	}
 	var jbrdBytes []byte
@@ -541,12 +543,12 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 			return err
 		}
 	} else {
-		jbrdBytes, err = serializeJBRD(pj.jd)
+		jbrdBytes, err = serializeJBRD(pj.jd, o.BrotliEffort)
 		if err != nil {
 			return err
 		}
 	}
-	container, err := buildContainer(csBytes, level, nil, 0, outExifs, outXMLs, nil, nil, nil, jbrdBytes, o.ExtraBoxes, o.CompressMeta, o.PartialCodestreamSize, headerLen)
+	container, err := buildContainer(csBytes, level, nil, 0, nil, outExifs, outXMLs, nil, nil, nil, jbrdBytes, o.ExtraBoxes, o.CompressMeta, o.BrotliEffort, o.PartialCodestreamSize, headerLen)
 	if err != nil {
 		return err
 	}
@@ -836,8 +838,12 @@ func parseJBRD(raw []byte, limits Limits) (*jbrdData, error) {
 			hc.counts[j] = c
 			sum += c
 		}
-		if hc.counts[0] != 0 || sum == 0 || sum > 257 {
+		if hc.counts[0] != 0 || sum > 257 || (sum == 0 && !hc.isLast) {
 			return nil, formatErr("jbrd", "invalid huffman symbol counts")
+		}
+		if sum == 0 {
+			jd.huffCodes[i] = hc
+			continue
 		}
 		var codeSpace uint32
 		for l := 1; l <= 16; l++ {
@@ -947,17 +953,18 @@ func parseJBRD(raw []byte, limits Limits) (*jbrdData, error) {
 			return nil, err
 		}
 		rp := make([]uint32, 0, min(nrp, 1024))
-		var acc uint64
+		lastRP := int64(-1)
 		for range nrp {
 			d, err := br.readU32(0, 0, 1, 3, 9, 5, 41, 28)
 			if err != nil {
 				return nil, err
 			}
-			acc += uint64(d)
-			if acc > 0xffffffff {
+			next := lastRP + 1 + int64(d)
+			if next > 0xffffffff {
 				return nil, formatErr("jbrd", "reset point index overflow")
 			}
-			rp = append(rp, uint32(acc))
+			rp = append(rp, uint32(next))
+			lastRP = next
 		}
 		nez, err := br.readU32(0, 0, 1, 2, 4, 4, 20, 16)
 		if err != nil {
@@ -968,7 +975,7 @@ func parseJBRD(raw []byte, limits Limits) (*jbrdData, error) {
 			return nil, err
 		}
 		ezr := make([]jbrdExtraZeroRun, 0, min(nez, 1024))
-		acc = 0
+		lastEZ := int64(-1)
 		for range nez {
 			nr, err := br.readU32(1, 0, 2, 2, 5, 4, 20, 8)
 			if err != nil {
@@ -978,11 +985,12 @@ func parseJBRD(raw []byte, limits Limits) (*jbrdData, error) {
 			if err != nil {
 				return nil, err
 			}
-			acc += uint64(d)
-			if acc > 0xffffffff {
+			next := lastEZ + 1 + int64(d)
+			if next > 0xffffffff {
 				return nil, formatErr("jbrd", "extra zero run block index overflow")
 			}
-			ezr = append(ezr, jbrdExtraZeroRun{numRuns: nr, blockIdx: uint32(acc)})
+			ezr = append(ezr, jbrdExtraZeroRun{numRuns: nr, blockIdx: uint32(next)})
+			lastEZ = next
 		}
 		jd.scanMore[i] = jbrdScanMoreInfo{resetPoints: rp, extraZeroRuns: ezr}
 	}
@@ -1074,13 +1082,21 @@ func parseJBRD(raw []byte, limits Limits) (*jbrdData, error) {
 	for _, am := range jd.appMarkers {
 		if am.typ == 0 {
 			l := int(am.length)
-			jd.appData = append(jd.appData, blob[off:off+l])
+			seg := blob[off : off+l]
+			if l < 3 || int(binary.BigEndian.Uint16(seg[1:3]))+1 != l {
+				return nil, formatErr("jbrd", "invalid APP marker segment length in jbrd payload")
+			}
+			jd.appData = append(jd.appData, seg)
 			off += l
 		}
 	}
 	for _, cl := range jd.comLengths {
 		l := int(cl)
-		jd.comData = append(jd.comData, blob[off:off+l])
+		seg := blob[off : off+l]
+		if l < 3 || int(binary.BigEndian.Uint16(seg[1:3]))+1 != l {
+			return nil, formatErr("jbrd", "invalid COM marker segment length in jbrd payload")
+		}
+		jd.comData = append(jd.comData, seg)
 		off += l
 	}
 	for _, il := range jd.intermarkerLens {
@@ -1096,9 +1112,9 @@ func parseJBRD(raw []byte, limits Limits) (*jbrdData, error) {
 }
 
 // serializeJBRD 将JPEG重建元数据编码并Brotli压缩载荷序列化为jbrd盒字节流
-// 入参: jd 待序列化的JPEG重建数据结构
+// 入参: jd 待序列化的JPEG重建数据结构, brotliEffort Brotli压缩等级（0使用默认等级）
 // 返回: []byte 序列化后的jbrd盒字节切片, error 编码或压缩错误
-func serializeJBRD(jd *jbrdData) ([]byte, error) {
+func serializeJBRD(jd *jbrdData, brotliEffort int) ([]byte, error) {
 	bw := newBitWriter(512)
 	bw.writeBool(jd.isGrey)
 	for _, m := range jd.markers {
@@ -1172,25 +1188,33 @@ func serializeJBRD(jd *jbrdData) ([]byte, error) {
 		if err := bw.writeU32(uint32(len(sm.resetPoints)), 0, 0, 1, 2, 4, 4, 20, 16); err != nil {
 			return nil, err
 		}
-		var prev uint32
+		lastRP := int64(-1)
 		for _, rp := range sm.resetPoints {
-			if err := bw.writeU32(rp-prev, 0, 0, 1, 3, 9, 5, 41, 28); err != nil {
+			delta := int64(rp) - (lastRP + 1)
+			if delta < 0 {
+				return nil, formatErr("jbrd", "non-increasing reset point index")
+			}
+			if err := bw.writeU32(uint32(delta), 0, 0, 1, 3, 9, 5, 41, 28); err != nil {
 				return nil, err
 			}
-			prev = rp
+			lastRP = int64(rp)
 		}
 		if err := bw.writeU32(uint32(len(sm.extraZeroRuns)), 0, 0, 1, 2, 4, 4, 20, 16); err != nil {
 			return nil, err
 		}
-		prev = 0
+		lastEZ := int64(-1)
 		for _, ezr := range sm.extraZeroRuns {
 			if err := bw.writeU32(ezr.numRuns, 1, 0, 2, 2, 5, 4, 20, 8); err != nil {
 				return nil, err
 			}
-			if err := bw.writeU32(ezr.blockIdx-prev, 0, 0, 1, 3, 9, 5, 41, 28); err != nil {
+			delta := int64(ezr.blockIdx) - (lastEZ + 1)
+			if delta < 0 {
+				return nil, formatErr("jbrd", "non-increasing extra zero run block index")
+			}
+			if err := bw.writeU32(uint32(delta), 0, 0, 1, 3, 9, 5, 41, 28); err != nil {
 				return nil, err
 			}
-			prev = ezr.blockIdx
+			lastEZ = int64(ezr.blockIdx)
 		}
 	}
 	for _, il := range jd.intermarkerLens {
@@ -1221,16 +1245,16 @@ func serializeJBRD(jd *jbrdData) ([]byte, error) {
 		rawBlob.Write(d)
 	}
 	rawBlob.Write(jd.tailData)
-	var comp bytes.Buffer
-	zw := brotli.NewWriterLevel(&comp, brotli.DefaultCompression)
-	if _, err := zw.Write(rawBlob.Bytes()); err != nil {
-		return nil, err
+	lvl := brotliEffort
+	if lvl <= 0 {
+		lvl = brotli.DefaultCompression
 	}
-	if err := zw.Close(); err != nil {
+	comp, err := brotliCompress(rawBlob.Bytes(), lvl)
+	if err != nil {
 		return nil, err
 	}
 	out := bw.bytes()
-	out = append(out, comp.Bytes()...)
+	out = append(out, comp...)
 	return out, nil
 }
 
@@ -1513,9 +1537,9 @@ func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHe
 }
 
 // jpegCompToJXLChan 将JPEG分量索引映射为对应的JXL内部通道索引
-// 入参: compIdx JPEG分量索引, numComp JPEG总分量数, doYCbCr 是否采用YCbCr编码, compIDs 各分量标识符列表
+// 入参: compIdx JPEG分量索引, numComp JPEG总分量数, doYCbCr 是否采用YCbCr编码
 // 返回: int 对应的JXL内部通道索引
-func jpegCompToJXLChan(compIdx int, numComp int, doYCbCr bool, compIDs []uint8) int {
+func jpegCompToJXLChan(compIdx int, numComp int, doYCbCr bool) int {
 	if numComp == 1 {
 		return 1
 	}
@@ -1529,40 +1553,17 @@ func jpegCompToJXLChan(compIdx int, numComp int, doYCbCr bool, compIDs []uint8) 
 			return 2
 		}
 	}
-	if !doYCbCr && numComp == 3 && len(compIDs) == 3 {
-		var hasR, hasG, hasB bool
-		for _, id := range compIDs {
-			switch id {
-			case 'R':
-				hasR = true
-			case 'G':
-				hasG = true
-			case 'B':
-				hasB = true
-			}
-		}
-		if hasR && hasG && hasB {
-			switch compIDs[compIdx] {
-			case 'R':
-				return 0
-			case 'G':
-				return 1
-			case 'B':
-				return 2
-			}
-		}
-	}
 	return compIdx
 }
 
 // jpegSamplingFactors 根据JXL帧头的JPEG上采样配置推算指定JPEG分量的水平与垂直采样因子
-// 入参: fh JXL帧头, compIdx JPEG分量索引, numComp JPEG总分量数, compIDs 各分量标识符列表
+// 入参: fh JXL帧头, compIdx JPEG分量索引, numComp JPEG总分量数
 // 返回: int 水平采样因子, int 垂直采样因子
-func jpegSamplingFactors(fh *frameHeader, compIdx int, numComp int, compIDs []uint8) (int, int) {
-	if !fh.doYCbCr || numComp == 1 {
+func jpegSamplingFactors(fh *frameHeader, compIdx int, numComp int) (int, int) {
+	if !fh.doYCbCr {
 		return 1, 1
 	}
-	jxlCh := jpegCompToJXLChan(compIdx, numComp, fh.doYCbCr, compIDs)
+	jxlCh := jpegCompToJXLChan(compIdx, numComp, fh.doYCbCr)
 	switch fh.jpegUpsampling[jxlCh] {
 	case 1:
 		return 2, 2
@@ -1601,7 +1602,7 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 	vSamp := make([]int, numComp)
 	maxHS, maxVS := 1, 1
 	for c := range numComp {
-		hSamp[c], vSamp[c] = jpegSamplingFactors(fh, c, numComp, jd.compIDs)
+		hSamp[c], vSamp[c] = jpegSamplingFactors(fh, c, numComp)
 		if hSamp[c] > maxHS {
 			maxHS = hSamp[c]
 		}
@@ -1616,7 +1617,7 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 	compCoeffs := make([][][64]int32, numComp)
 	compQRaw := make([][64]int32, numComp)
 	for c := range numComp {
-		jxlCh := jpegCompToJXLChan(c, numComp, fh.doYCbCr, jd.compIDs)
+		jxlCh := jpegCompToJXLChan(c, numComp, fh.doYCbCr)
 		if numComp == 1 && !fh.doYCbCr {
 			if vd.dequant.rawMats[1][0] != 0 {
 				jxlCh = 1
@@ -1664,6 +1665,9 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 				if useCfL && fh.doYCbCr && lfCorr != 0 && compQRaw[c][0] > 0 {
 					dcVal += int32(math.Round(float64(vd.lfQuant[1][bi]) * lfCorr * float64(qRawY[0]) / float64(compQRaw[c][0])))
 				}
+				if dcVal < -4095 || dcVal > 4095 {
+					return nil, formatErr("jbrd", "reconstructed JPEG DC coefficient out of range")
+				}
 				blks[bi][0] = dcVal
 				ac := vd.blockCoeffs[jxlCh][bi]
 				var acY []int32
@@ -1700,6 +1704,9 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 								coeffScale := (scaledQT[tPos]*scale + cflRound) >> cflFP
 								v += (int64(acY[tPos])*coeffScale + cflRound) >> cflFP
 							}
+							if v < -4095 || v > 4095 {
+								return nil, formatErr("jbrd", "reconstructed JPEG AC coefficient out of range")
+							}
 							blks[bi][y*8+x] = int32(v)
 						}
 					}
@@ -1715,6 +1722,9 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 		if am.typ == 1 {
 			totalICC++
 		}
+	}
+	if totalICC > 255 {
+		return nil, formatErr("jbrd", "ICC APP2 segment count exceeds 255")
 	}
 	appIdx, appDataIdx, comIdx, interIdx := 0, 0, 0, 0
 	iccIdx, iccOff := 0, 0
@@ -1755,6 +1765,9 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 				}
 				hc := jd.huffCodes[huffIdx]
 				huffIdx++
+				if len(hc.values) == 0 {
+					break
+				}
 				if hc.isAC {
 					acHuff[hc.id] = buildJPEGHuffEnc(hc)
 				} else {
@@ -2018,7 +2031,7 @@ func encodeJPEGScan(
 		bw.writeBits(uint32(ht.codes[sym]), int(l))
 		return nil
 	}
-	if !isProgressive {
+	if !isProgressive || (si.ss == 0 && si.se == 63 && si.ah == 0 && si.al == 0) {
 		blockIdx := uint32(0)
 		for my := range mcuH {
 			for mx := range mcuW {
@@ -2283,7 +2296,9 @@ func encodeJPEGScan(
 			by := min(my, cbh-1)
 			bx := min(mx, cbw-1)
 			blk := &compCoeffs[c][by*cbw+bx]
-			extraRuns := nextEZR(blockIdx)
+			if nextEZR(blockIdx) > 0 {
+				return unsupportedErr("jbrd", "extra zero runs in progressive AC refinement scan are unsupported")
+			}
 			eob := int(si.ss) - 1
 			for k := int(si.ss); k <= int(si.se); k++ {
 				v := blk[jpegZigzag[k]]
@@ -2339,7 +2354,6 @@ func encodeJPEGScan(
 				pLen = 0
 				r = 0
 			}
-			remExtra := extraRuns
 			for k := eob + 1; k <= int(si.se); k++ {
 				av := absVals[k]
 				if av > 1 {
@@ -2348,20 +2362,6 @@ func encodeJPEGScan(
 					continue
 				}
 				r++
-				if remExtra > 0 && r == 16 {
-					if err := flushEOB(); err != nil {
-						return err
-					}
-					if err := writeHuff(aHt, 0xF0); err != nil {
-						return err
-					}
-					for i := range pLen {
-						bw.writeBits(uint32(pendingRef[i]), 1)
-					}
-					pLen = 0
-					r = 0
-					remExtra--
-				}
 			}
 			if r > 0 || pLen > 0 {
 				eobRun++
@@ -2545,6 +2545,7 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 	var dcDec [4]jpegHuffDecTable
 	var acDec [4]jpegHuffDecTable
 	var definedQT [4]bool
+	var scanProg [4][64]uint16
 	var allPadBits []bool
 	anyZeroPad := false
 	pos := 2
@@ -2647,12 +2648,17 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			jd.compQIdx = make([]uint8, nc)
 			pj.hSamp = make([]int, nc)
 			pj.vSamp = make([]int, nc)
+			var seenCID [256]bool
 			for i := range nc {
 				cid := segBody[6+i*3]
 				hv := segBody[6+i*3+1]
 				qi := segBody[6+i*3+2]
 				hs := int(hv >> 4)
 				vs := int(hv & 0x0F)
+				if seenCID[cid] {
+					return nil, formatErr("jpeg", "duplicate SOF component id")
+				}
+				seenCID[cid] = true
 				if (hs != 1 && hs != 2) || (vs != 1 && vs != 2) || qi > 3 {
 					return nil, unsupportedErr("jpeg", "unsupported sampling factor or quant table index")
 				}
@@ -2681,7 +2687,13 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			mcuRows = (pj.height + 8*maxVS - 1) / (8 * maxVS)
 			var totalBlocks uint64
 			for i := range nc {
-				totalBlocks += uint64(mcuCols*pj.hSamp[i]) * uint64(mcuRows*pj.vSamp[i])
+				bw := mcuCols * pj.hSamp[i]
+				bh := mcuRows * pj.vSamp[i]
+				if nc == 1 {
+					bw = (pj.width + 7) / 8
+					bh = (pj.height + 7) / 8
+				}
+				totalBlocks += uint64(bw) * uint64(bh)
 			}
 			if err := checkLimitsMemory(limits, totalBlocks*256, "JPEG DCT coefficients"); err != nil {
 				return nil, err
@@ -2692,6 +2704,10 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			for i := range nc {
 				bw := mcuCols * pj.hSamp[i]
 				bh := mcuRows * pj.vSamp[i]
+				if nc == 1 {
+					bw = (pj.width + 7) / 8
+					bh = (pj.height + 7) / 8
+				}
 				pj.compBlocksW[i] = bw
 				pj.compBlocksH[i] = bh
 				pj.compCoeffs[i] = make([][64]int32, bw*bh)
@@ -2699,6 +2715,9 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			sofSeen = true
 			pos += segLen
 		case m == 0xDB:
+			if len(segBody) == 0 {
+				return nil, formatErr("jpeg", "empty DQT segment")
+			}
 			jd.markers = append(jd.markers, 0xDB)
 			off := 0
 			for off < len(segBody) {
@@ -2745,6 +2764,11 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			pos += segLen
 		case m == 0xC4:
 			jd.markers = append(jd.markers, 0xC4)
+			if len(segBody) == 0 {
+				jd.huffCodes = append(jd.huffCodes, jbrdHuffmanCode{isLast: true})
+				pos += segLen
+				continue
+			}
 			off := 0
 			for off < len(segBody) {
 				if off+17 > len(segBody) {
@@ -2776,6 +2800,10 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 						lastNZ = i + 1
 					}
 				}
+				space -= 1 << (16 - lastNZ)
+				if space < 0 {
+					return nil, formatErr("jpeg", "oversubscribed DHT huffman table")
+				}
 				off += 16
 				if sum > 256 || off+sum > len(segBody) {
 					return nil, formatErr("jpeg", "invalid or truncated DHT symbols")
@@ -2785,6 +2813,16 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 				}
 				vals := append([]uint8(nil), segBody[off:off+sum]...)
 				off += sum
+				var seenSym [256]bool
+				for _, v := range vals {
+					if seenSym[v] {
+						return nil, formatErr("jpeg", "duplicate DHT huffman symbol")
+					}
+					if tc == 0 && v >= 12 {
+						return nil, formatErr("jpeg", "invalid DC DHT huffman symbol")
+					}
+					seenSym[v] = true
+				}
 				hc.counts[lastNZ]++
 				hc.values = make([]uint32, sum+1)
 				for i, v := range vals {
@@ -2820,7 +2858,9 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			appIdx := len(jd.appMarkers)
 			jd.appMarkers = append(jd.appMarkers, jbrdAppMarker{typ: 0, length: uint32(len(fullApp))})
 			jd.appData = append(jd.appData, fullApp)
-			if m == 0xEE && len(segBody) >= 12 && string(segBody[:5]) == "Adobe" {
+			if m == 0xE0 && len(segBody) >= 5 && string(segBody[:5]) == "JFIF\x00" {
+				pj.hasJFIFAPP0 = true
+			} else if m == 0xEE && len(segBody) >= 12 && string(segBody[:5]) == "Adobe" {
 				pj.hasAdobeAPP14 = true
 				pj.adobeTransform = segBody[11]
 			} else if m == 0xE2 && len(segBody) >= 14 && string(segBody[:12]) == "ICC_PROFILE\x00" {
@@ -2869,6 +2909,7 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 				numComps:   uint8(ns),
 				components: make([]jbrdScanComp, ns),
 			}
+			var seenScanComp [4]bool
 			for i := range ns {
 				cid := segBody[1+2*i]
 				tdta := segBody[1+2*i+1]
@@ -2887,6 +2928,10 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 				if cIdx < 0 {
 					return nil, formatErrf("jpeg", "unknown scan component id %d", cid)
 				}
+				if seenScanComp[cIdx] {
+					return nil, formatErr("jpeg", "duplicate component in SOS")
+				}
+				seenScanComp[cIdx] = true
 				si.components[i] = jbrdScanComp{
 					compIdx:  uint8(cIdx),
 					dcTblIdx: td,
@@ -2898,18 +2943,34 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			ahal := segBody[1+2*ns+2]
 			si.ah = ahal >> 4
 			si.al = ahal & 0x0F
-			if si.ss > si.se || si.se >= 64 || si.al > 13 || si.ah > 14 {
+			if si.ss > si.se || si.se >= 64 || si.al > 10 || si.ah > 10 {
 				return nil, formatErr("jpeg", "invalid SOS spectral or approximation parameters")
 			}
 			if pj.isProgressive {
 				if si.ah > 0 && si.ah != si.al+1 {
 					return nil, formatErr("jpeg", "invalid progressive successive approximation Ah/Al")
 				}
-				if si.ss == 0 && si.se != 0 {
+				if si.ss == 0 && si.se != 0 && !(si.se == 63 && si.ah == 0 && si.al == 0) {
 					return nil, formatErr("jpeg", "invalid progressive DC scan Se")
 				}
 				if si.ss > 0 && si.numComps != 1 {
 					return nil, formatErr("jpeg", "progressive AC scan must have 1 component")
+				}
+				for _, sc := range si.components {
+					c := int(sc.compIdx)
+					for k := int(si.ss); k <= int(si.se); k++ {
+						if si.ah == 0 {
+							if scanProg[c][k] != 0 {
+								return nil, formatErr("jpeg", "overlapping progressive scan progression")
+							}
+							scanProg[c][k] = uint16((1<<11)-1) &^ ((uint16(1) << si.al) - 1)
+						} else {
+							if scanProg[c][k]&(uint16(1)<<si.ah) == 0 || scanProg[c][k]&(uint16(1)<<si.al) != 0 {
+								return nil, formatErr("jpeg", "out-of-order progressive refinement scan")
+							}
+							scanProg[c][k] |= uint16(1) << si.al
+						}
+					}
 				}
 			} else if si.ss != 0 || si.se != 63 || si.ah != 0 || si.al != 0 {
 				return nil, formatErr("jpeg", "invalid baseline SOS spectral parameters")
@@ -3004,7 +3065,7 @@ func decodeJPEGScan(
 		lastDC = [4]int32{}
 		return nil
 	}
-	if !pj.isProgressive {
+	if !pj.isProgressive || (si.ss == 0 && si.se == 63 && si.ah == 0 && si.al == 0) {
 		blockIdx := uint32(0)
 		for my := range mcuH {
 			for mx := range mcuW {
@@ -3098,7 +3159,7 @@ func decodeJPEGScan(
 								if err != nil {
 									return sm, nil, 0, err
 								}
-								if cat > 11 {
+								if int(cat)+int(si.al) > 11 {
 									return sm, nil, 0, formatErr("jpeg", "invalid progressive DC category")
 								}
 								diff := jpegExtend(br.readBits(int(cat)), int(cat))
@@ -3175,7 +3236,7 @@ func decodeJPEGScan(
 							emittedNZ = true
 							trailingZRL = 0
 							k += r
-							if k > int(si.se) || s > 10 {
+							if k > int(si.se) || s+int(si.al) > 10 {
 								return sm, nil, 0, formatErr("jpeg", "progressive AC index or category out of range")
 							}
 							blk[jpegZigzag[k]] = jpegExtend(br.readBits(s), s) << si.al
@@ -3257,7 +3318,7 @@ func decodeJPEGScan(
 							}
 						}
 						if trailingZRL > 0 {
-							sm.extraZeroRuns = append(sm.extraZeroRuns, jbrdExtraZeroRun{numRuns: trailingZRL, blockIdx: blockIdx})
+							return sm, nil, 0, unsupportedErr("jpeg", "trailing ZRL in progressive AC refinement scan is unsupported")
 						}
 						if !startedEOB {
 							eobEndedPrev = false
@@ -3285,7 +3346,9 @@ func decodeJPEGScan(
 				blockIdx++
 				mcuIdx++
 				if ri > 0 && mcuIdx%ri == 0 && mcuIdx < mcuW*mcuH {
-					eobRun = 0
+					if eobRun > 0 {
+						return sm, nil, 0, formatErr("jpeg", "EOB run crosses restart interval")
+					}
 					eobWasMax = false
 					eobEndedPrev = false
 					if err := consumeRestart(); err != nil {
@@ -3293,6 +3356,9 @@ func decodeJPEGScan(
 					}
 				}
 			}
+		}
+		if eobRun > 0 {
+			return sm, nil, 0, formatErr("jpeg", "EOB run exceeds scan blocks")
 		}
 	}
 	if br.overread {

@@ -217,12 +217,25 @@ func decodeMATree(br *bitReader) (*maTree, error) {
 		return nil, err
 	}
 	var nodes []maNode
+	type maNodeBound struct {
+		depth int
+		mins  map[int32]int32
+		maxs  map[int32]int32
+	}
+	bounds := []maNodeBound{{depth: 0}}
 	ctxID := uint32(0)
 	nodesLeft := 1
 	usesWP := false
 	maxProp := int32(-1)
 	lastBitPos := br.bitPos()
 	stalledNodes := 0
+	cloneMap := func(src map[int32]int32) map[int32]int32 {
+		dst := make(map[int32]int32, len(src)+1)
+		for k, v := range src {
+			dst[k] = v
+		}
+		return dst
+	}
 	for nodesLeft > 0 {
 		curBitPos := br.bitPos()
 		if curBitPos == lastBitPos && edTree.numToCopy == 0 {
@@ -237,6 +250,9 @@ func decodeMATree(br *bitReader) (*maTree, error) {
 		if len(nodes)+nodesLeft > 1<<20 {
 			return nil, formatErr("modular", "MA tree node count excessive")
 		}
+		curIdx := len(nodes)
+		curBound := bounds[curIdx]
+		bounds[curIdx] = maNodeBound{}
 		nodesLeft--
 		propU, err := edTree.readUint(br, 1)
 		if err != nil {
@@ -247,6 +263,9 @@ func decodeMATree(br *bitReader) (*maTree, error) {
 		}
 		prop := int32(propU) - 1
 		if prop >= 0 {
+			if curBound.depth >= 2048 {
+				return nil, formatErr("modular", "MA tree height exceeds limit")
+			}
 			if prop > maxProp {
 				maxProp = prop
 			}
@@ -257,14 +276,34 @@ func decodeMATree(br *bitReader) (*maTree, error) {
 			if err != nil {
 				return nil, err
 			}
+			splitVal := unpackSigned(valU)
+			lo := int32(math.MinInt32)
+			hi := int32(math.MaxInt32)
+			if v, ok := curBound.mins[prop]; ok {
+				lo = v
+			}
+			if v, ok := curBound.maxs[prop]; ok {
+				hi = v
+			}
+			if splitVal < lo || splitVal >= hi {
+				return nil, formatErr("modular", "MA tree split value out of property bounds")
+			}
 			left := uint32(len(nodes) + nodesLeft + 1)
 			right := left + 1
 			nodes = append(nodes, maNode{
 				property: prop,
-				value:    unpackSigned(valU),
+				value:    splitVal,
 				left:     left,
 				right:    right,
 			})
+			leftMins := cloneMap(curBound.mins)
+			leftMins[prop] = splitVal + 1
+			rightMaxs := cloneMap(curBound.maxs)
+			rightMaxs[prop] = splitVal
+			bounds = append(bounds,
+				maNodeBound{depth: curBound.depth + 1, mins: leftMins, maxs: curBound.maxs},
+				maNodeBound{depth: curBound.depth + 1, mins: curBound.mins, maxs: rightMaxs},
+			)
 			nodesLeft += 2
 		} else {
 			pred, err := edTree.readUint(br, 2)
@@ -307,7 +346,7 @@ func decodeMATree(br *bitReader) (*maTree, error) {
 			ctxID++
 		}
 	}
-	if err := edTree.checkFinalState(); err != nil {
+	if err := edTree.finish(br); err != nil {
 		return nil, err
 	}
 	numLeaves := (len(nodes) + 1) / 2
@@ -424,13 +463,11 @@ func defaultSqueezeParams(mi *modularImage) []squeezeParam {
 	w := mi.channels[first].w
 	h := mi.channels[first].h
 	var sp []squeezeParam
-	if count > 2 && mi.channels[first+1].w == w && mi.channels[first+1].h == h && mi.channels[first+2].w == w && mi.channels[first+2].h == h {
-		if w > 1 {
-			sp = append(sp, squeezeParam{horizontal: true, inPlace: false, beginC: first + 1, numC: 2})
-		}
-		if h > 1 {
-			sp = append(sp, squeezeParam{horizontal: false, inPlace: false, beginC: first + 1, numC: 2})
-		}
+	if count > 2 && mi.channels[first+1].w == w && mi.channels[first+1].h == h {
+		sp = append(sp,
+			squeezeParam{horizontal: true, inPlace: false, beginC: first + 1, numC: 2},
+			squeezeParam{horizontal: false, inPlace: false, beginC: first + 1, numC: 2},
+		)
 	}
 	if h >= w && h > 8 {
 		sp = append(sp, squeezeParam{horizontal: false, inPlace: true, beginC: first, numC: count})
@@ -529,8 +566,11 @@ func applyTransformMeta(mi *modularImage, tr *modularTransform) error {
 			res := make([]modularChannel, p.numC)
 			for c := begin; c <= end; c++ {
 				ch := &mi.channels[c]
+				if (p.horizontal && ch.hshift >= 30) || (!p.horizontal && ch.vshift >= 30) {
+					return formatErr("modular", "squeeze shift exceeds 30")
+				}
 				w, h := ch.w, ch.h
-				if w < 0 || h < 0 {
+				if w <= 0 || h <= 0 {
 					return formatErr("modular", "invalid squeeze channel size")
 				}
 				if p.horizontal {
@@ -794,6 +834,17 @@ func abs64(v int64) int64 {
 	return v
 }
 
+// absInt32Safe 计算64位有符号整数的绝对值并饱和钳制到int32上限以防止MinInt32回绕
+// 入参: v 输入整数
+// 返回: int32 非负饱和绝对值
+func absInt32Safe(v int64) int32 {
+	a := abs64(v)
+	if a > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(a)
+}
+
 // clamp64 将64位有符号整数钳制在指定闭区间内
 // 入参: v 待钳制整数, lo 下界值, hi 上界值
 // 返回: int64 钳制后的整数值
@@ -896,10 +947,6 @@ func modPredict(pred uint8, wv, nv, nwv, nev, nnv, neev, wwv, wpPred int64) int6
 func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTree, streamIdx int, wp wpParams) error {
 	ch := &mi.channels[chIdx]
 	w, h := ch.w, ch.h
-	if w == 0 || h == 0 {
-		ch.decoded = true
-		return nil
-	}
 	if ch.data == nil {
 		ch.data = make([]int32, w*h)
 	}
@@ -932,8 +979,12 @@ func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTr
 		return nil
 	}
 	var prevRefs []int
-	if tree.maxProperty >= 16 && chIdx >= mi.nbMetaChannels {
-		for j := chIdx - 1; j >= mi.nbMetaChannels; j-- {
+	if tree.maxProperty >= 16 {
+		minRef := mi.nbMetaChannels
+		if chIdx < mi.nbMetaChannels {
+			minRef = 0
+		}
+		for j := chIdx - 1; j >= minRef; j-- {
 			pj := &mi.channels[j]
 			if pj.decoded && len(pj.data) >= w*h && pj.w == w && pj.h == h && pj.hshift == ch.hshift && pj.vshift == ch.vshift {
 				prevRefs = append(prevRefs, j)
@@ -984,8 +1035,8 @@ func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTr
 				wpPred, maxErr = wst.predict(x, y, wv, nv, nwv, nev, nnv)
 			}
 			curProp9 := wv + nv - nwv
-			props[4] = int32(abs64(nv))
-			props[5] = int32(abs64(wv))
+			props[4] = absInt32Safe(nv)
+			props[5] = absInt32Safe(wv)
 			props[6] = int32(nv)
 			props[7] = int32(wv)
 			if x > 0 {
@@ -1021,9 +1072,9 @@ func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTr
 						rNW = rW
 					}
 					rG := clamp64(rW+rN-rNW, min(rW, rN), max(rW, rN))
-					props[k] = int32(abs64(rC))
+					props[k] = absInt32Safe(rC)
 					props[k+1] = int32(rC)
-					props[k+2] = int32(abs64(rC - rG))
+					props[k+2] = absInt32Safe(rC - rG)
 					props[k+3] = int32(rC - rG)
 					k += 4
 				}
@@ -1088,16 +1139,6 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 			mi.transforms[i] = tr
 		}
 	}
-	tree := globalTree
-	if !useGlobal {
-		tree, err = decodeMATree(br)
-		if err != nil {
-			return err
-		}
-	}
-	if tree == nil {
-		return formatErr("modular", "use_global_tree without global tree")
-	}
 	maxW := uint32(0)
 	var toDecode []int
 	for i := range mi.channels {
@@ -1105,25 +1146,41 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 		if maxDim > 0 && i >= mi.nbMetaChannels && (ch.w > maxDim || ch.h > maxDim) {
 			break
 		}
+		if ch.w == 0 || ch.h == 0 {
+			ch.decoded = true
+			continue
+		}
 		toDecode = append(toDecode, i)
 		if uint32(ch.w) > maxW {
 			maxW = uint32(ch.w)
 		}
 	}
-	ed := tree.ed.cloneForStream(maxW)
-	localTree := &maTree{
-		nodes:       tree.nodes,
-		ed:          ed,
-		usesWP:      tree.usesWP,
-		maxProperty: tree.maxProperty,
-	}
-	for _, i := range toDecode {
-		if err := decodeModularChannel(br, mi, i, localTree, streamIdx, wp); err != nil {
+	if len(toDecode) > 0 {
+		tree := globalTree
+		if !useGlobal {
+			tree, err = decodeMATree(br)
+			if err != nil {
+				return err
+			}
+		}
+		if tree == nil {
+			return formatErr("modular", "use_global_tree without global tree")
+		}
+		ed := tree.ed.cloneForStream(maxW)
+		localTree := &maTree{
+			nodes:       tree.nodes,
+			ed:          ed,
+			usesWP:      tree.usesWP,
+			maxProperty: tree.maxProperty,
+		}
+		for _, i := range toDecode {
+			if err := decodeModularChannel(br, mi, i, localTree, streamIdx, wp); err != nil {
+				return err
+			}
+		}
+		if err := ed.finish(br); err != nil {
 			return err
 		}
-	}
-	if err := ed.checkFinalState(); err != nil {
-		return err
 	}
 	if doInverse {
 		if err := applyInverseTransforms(mi); err != nil {
@@ -1232,7 +1289,11 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 	if bps < 1 {
 		bps = 8
 	}
+	if bps > 24 {
+		bps = 24
+	}
 	maxVal := (int64(1) << bps) - 1
+	clampSingle := nbDel == 0 && tr.dPred == 0 && tr.numC == 1 && nbCol > 0
 	expanded := make([]modularChannel, tr.numC)
 	for c := range tr.numC {
 		d := make([]int32, w*h)
@@ -1248,21 +1309,22 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 			rowOff := y * w
 			for x := range w {
 				idx := int(src.data[rowOff+x])
+				if clampSingle {
+					if idx < 0 {
+						idx = 0
+					} else if idx >= nbCol {
+						idx = nbCol - 1
+					}
+				}
 				isDelta := idx < nbDel
 				var val int64
 				if idx >= 0 && idx < nbCol {
 					val = int64(palRow[idx])
 				} else if idx >= nbCol {
 					k := idx - nbCol
-					if tr.numC == 1 {
-						if k&1 == 0 {
-							val = int64(k >> 1)
-						} else {
-							val = maxVal - int64(k>>1)
-						}
-					} else if c < 3 && k < 189 {
+					if c < 3 && k < 189 {
 						if k < 64 {
-							off := (int64(1) << bps) >> 3
+							off := int64(1) << max(0, bps-3)
 							val = int64((k>>(2*c))&3)*maxVal/4 + off
 						} else {
 							k -= 64
@@ -1272,22 +1334,14 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 							val = int64(k%5) * maxVal / 4
 						}
 					}
-				} else if tr.numC == 1 {
-					k := -int64(idx) - 1
-					step := (k >> 1) + 1
-					if k&1 == 0 {
-						val = step
-					} else {
-						val = -step
-					}
 				} else if c < 3 {
-					k := (-int64(idx) - 1) % 143
+					k := (-(int64(idx) + 1)) % 143
 					val = int64(kDeltaPalette[(k+1)>>1][c])
 					if k&1 == 0 {
 						val = -val
 					}
 					if bps > 8 {
-						val <<= min(bps, 24) - 8
+						val <<= bps - 8
 					}
 				}
 				var wv, nv, nwv, nev, nnv, neev, wwv int64
@@ -1528,10 +1582,10 @@ func decodeModularLFGroup(br *bitReader, gmod *modularImage, globalTree *maTree,
 	var oxs, oys []int
 	for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
 		ch := &gmod.channels[i]
-		if ch.decoded || ch.hshift < 3 || ch.vshift < 3 {
+		if ch.decoded || ch.hshift < 3 || ch.vshift < 3 || ch.hshift > 30 || ch.vshift > 30 {
 			continue
 		}
-		if (ch.hshift > 0 && x0%(1<<ch.hshift) != 0) || (ch.vshift > 0 && y0%(1<<ch.vshift) != 0) {
+		if (lfgd>>ch.hshift) <= 0 || (lfgd>>ch.vshift) <= 0 {
 			continue
 		}
 		cx := x0 >> ch.hshift
@@ -1624,7 +1678,7 @@ func decodeModularGroup(br *bitReader, gmod *modularImage, globalTree *maTree, f
 	var oxs, oys []int
 	for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
 		ch := &gmod.channels[i]
-		if ch.decoded {
+		if ch.decoded || ch.hshift > 30 || ch.vshift > 30 {
 			continue
 		}
 		if ch.hshift >= 3 && ch.vshift >= 3 {
@@ -1634,7 +1688,7 @@ func decodeModularGroup(br *bitReader, gmod *modularImage, globalTree *maTree, f
 		if ms < minShift || ms >= maxShift {
 			continue
 		}
-		if (ch.hshift > 0 && x0%(1<<ch.hshift) != 0) || (ch.vshift > 0 && y0%(1<<ch.vshift) != 0) {
+		if (gd>>ch.hshift) <= 0 || (gd>>ch.vshift) <= 0 {
 			continue
 		}
 		cx := x0 >> ch.hshift
@@ -1750,15 +1804,9 @@ func floatToModularInt(v float32, bd BitDepth) int32 {
 		return int32(math.Float32bits(v))
 	}
 	if bps == 16 && expBits == 5 {
-		return int32(int16(f32ToF16IEEE(v)))
+		return int32(f32ToF16IEEE(v))
 	}
 	mantBits := bps - expBits - 1
-	signExtend := func(raw uint32) int32 {
-		if bps < 32 && (raw&(uint32(1)<<(bps-1))) != 0 {
-			return int32(raw | (^uint32(0) << bps))
-		}
-		return int32(raw)
-	}
 	u := math.Float32bits(v)
 	sign := (u >> 31) & 1
 	f32Exp := int((u >> 23) & 0xff)
@@ -1767,11 +1815,27 @@ func floatToModularInt(v float32, bd BitDepth) int32 {
 	mantMask := (uint32(1) << mantBits) - 1
 	bias := int((uint32(1) << (expBits - 1)) - 1)
 	shift := uint(23 - mantBits)
+	roundEven := func(val uint32, rShift uint) uint32 {
+		if rShift == 0 {
+			return val
+		}
+		if rShift >= 32 {
+			return 0
+		}
+		q := val >> rShift
+		remMask := (uint32(1) << rShift) - 1
+		rem := val & remMask
+		half := uint32(1) << (rShift - 1)
+		if rem > half || (rem == half && (q&1) != 0) {
+			q++
+		}
+		return q
+	}
 	if f32Exp == 0 {
 		if expBits == 8 && f32Mant != 0 {
-			return signExtend((sign << (bps - 1)) | (f32Mant >> shift))
+			return int32((sign << (bps - 1)) | roundEven(f32Mant, shift))
 		}
-		return signExtend(sign << (bps - 1))
+		return int32(sign << (bps - 1))
 	}
 	if f32Exp == 0xff {
 		if f32Mant != 0 {
@@ -1779,39 +1843,32 @@ func floatToModularInt(v float32, bd BitDepth) int32 {
 			if m == 0 {
 				m = 1
 			}
-			return signExtend((sign << (bps - 1)) | (expMask << mantBits) | m)
+			return int32((sign << (bps - 1)) | (expMask << mantBits) | m)
 		}
-		return signExtend((sign << (bps - 1)) | (expMask << mantBits))
+		return int32((sign << (bps - 1)) | (expMask << mantBits))
 	}
 	e := f32Exp - 127 + bias
 	if e >= int(expMask) {
-		return signExtend((sign << (bps - 1)) | (expMask << mantBits))
+		return int32((sign << (bps - 1)) | (expMask << mantBits))
 	}
 	if e <= 0 {
 		fullMant := (uint32(1) << 23) | f32Mant
 		rShift := uint(1-e) + shift
-		if rShift >= 32 {
-			return signExtend(sign << (bps - 1))
-		}
-		subMant := (fullMant + (uint32(1) << (rShift - 1))) >> rShift
+		subMant := roundEven(fullMant, rShift)
 		if subMant > mantMask {
-			return signExtend((sign << (bps - 1)) | (uint32(1) << mantBits))
+			return int32((sign << (bps - 1)) | (uint32(1) << mantBits))
 		}
-		return signExtend((sign << (bps - 1)) | subMant)
+		return int32((sign << (bps - 1)) | subMant)
 	}
-	var roundBit uint32
-	if shift > 0 {
-		roundBit = uint32(1) << (shift - 1)
-	}
-	m := (f32Mant + roundBit) >> shift
+	m := roundEven(f32Mant, shift)
 	if m > mantMask {
 		m = 0
 		e++
 		if e >= int(expMask) {
-			return signExtend((sign << (bps - 1)) | (expMask << mantBits))
+			return int32((sign << (bps - 1)) | (expMask << mantBits))
 		}
 	}
-	return signExtend((sign << (bps - 1)) | (uint32(e) << mantBits) | m)
+	return int32((sign << (bps - 1)) | (uint32(e) << mantBits) | m)
 }
 
 // rctForwardPixel 按指定类型与通道置换索引对单个像素三通道执行可逆颜色正变换
@@ -2161,12 +2218,6 @@ func writeMATree(bw *bitWriter, nodes []maNode) {
 	encodeEntropyStreamPrefix(bw, 6, tokens, []uint8{0, 1, 2, 3, 4, 5}, nil)
 }
 
-// encodeModularSingleTree 写入仅含单个叶节点的极简元自适应决策树
-// 入参: bw 目标位写入器, predictor 叶节点使用的预测器编号
-func encodeModularSingleTree(bw *bitWriter, predictor uint8) {
-	writeMATree(bw, []maNode{{property: -1, ctx: 0, predictor: predictor, multiplier: 1}})
-}
-
 // buildAdaptiveMATree 按通道预测器、量化步长与多叶开关构建层序排列的自适应决策树
 // 入参: numChannels 通道数量, predictors 各通道预测器列表, quantSteps 各通道量化步长列表, multiLeaf 是否按邻域梯度或加权误差细分叶节点
 // 返回: []maNode 构建完成的决策树节点列表, int 叶节点上下文总数
@@ -2331,9 +2382,15 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 			return err
 		}
 	}
-	if numCh <= 0 {
-		encodeModularSingleTree(bw, cfg.predictor)
-		encodeEntropyStreamPrefix(bw, 1, nil, []uint8{0}, nil)
+	activeCh := 0
+	if mi != nil {
+		for i := range numCh {
+			if mi.channels[i].w > 0 && mi.channels[i].h > 0 {
+				activeCh++
+			}
+		}
+	}
+	if activeCh == 0 {
 		return nil
 	}
 	preds := make([]uint8, numCh)
@@ -2392,6 +2449,9 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 	maxW := uint32(0)
 	for i := range numCh {
 		ch := &mi.channels[i]
+		if ch.w == 0 || ch.h == 0 {
+			continue
+		}
 		totalPix += ch.w * ch.h
 		if uint32(ch.w) > maxW {
 			maxW = uint32(ch.w)
@@ -2428,8 +2488,8 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 					wpPred, maxErr = wst.predict(x, y, wv, nv, nwv, nev, nnv)
 				}
 				curProp9 := wv + nv - nwv
-				props[4] = int32(abs64(nv))
-				props[5] = int32(abs64(wv))
+				props[4] = absInt32Safe(nv)
+				props[5] = absInt32Safe(wv)
 				props[6] = int32(nv)
 				props[7] = int32(wv)
 				if x > 0 {
@@ -2486,9 +2546,19 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 	for i := range numLeaves {
 		clusters[i] = uint8(i % numClusters)
 	}
+	maxTokenVal := uint32(0)
+	for _, tk := range tokens {
+		if tk.val > maxTokenVal {
+			maxTokenVal = tk.val
+		}
+	}
+	msbInToken := uint32(1)
+	if maxTokenVal >= 1<<30 {
+		msbInToken = 2
+	}
 	configs := make([]hybridUintConfig, numClusters)
 	for i := range numClusters {
-		configs[i] = hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+		configs[i] = hybridUintConfig{splitExponent: 4, split: 16, msbInToken: msbInToken, lsbInToken: 0}
 	}
 	if cfg.useLZ77 {
 		return encodeEntropyStreamLZ77(bw, numLeaves, tokens, clusters, configs, maxW, cfg.useANS)

@@ -16,6 +16,9 @@ package jxlgo
 
 import "encoding/binary"
 
+// maxICCSize 指定规范Level10允许的最大ICC配置文件字节上限（256MiB）
+const maxICCSize = uint64(1 << 28)
+
 // iccTagStrings与iccTypeStrings保存JXL ICC预测压缩使用的标准标签字典与数据类型签名表
 var (
 	iccTagStrings = [17]string{
@@ -146,6 +149,26 @@ func iccUnshuffle(b []byte, width int) {
 	copy(b, tmp)
 }
 
+// iccShuffle 按指定通道宽度对ICC数据块执行正向字节交织重排
+// 入参: src 原始字节切片, width 单元素字节宽度（2或4）
+// 返回: []byte 重排后的字节切片
+func iccShuffle(src []byte, width int) []byte {
+	n := len(src)
+	out := make([]byte, n)
+	pos := 0
+	for row := range width {
+		rowLen := n / width
+		if row < n%width {
+			rowLen++
+		}
+		for col := range rowLen {
+			out[pos] = src[col*width+row]
+			pos++
+		}
+	}
+	return out
+}
+
 // decodeICCProfile 从码流熵解码ICC压缩字节流并还原完整ICC配置文件
 // 入参: br 比特流读取器, limits 资源上限配置
 // 返回: []byte 解码后的ICC配置文件字节, error 熵解码失败、格式非法或内存超限时返回错误
@@ -154,7 +177,7 @@ func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if encSize > uint64(int(^uint(0)>>1)) {
+	if encSize == 0 || encSize > maxICCSize+65536 {
 		return nil, formatErr("icc", "encoded ICC size overflow")
 	}
 	if err := checkLimitsMemory(limits, encSize, "encoded ICC stream"); err != nil {
@@ -166,6 +189,7 @@ func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
 	}
 	enc := make([]byte, 0, min(encSize, 65536))
 	var b1, b2 byte
+	checkedPreamble := false
 	for i := uint64(0); i < encSize; i++ {
 		ctx := iccContext(int(i), b1, b2)
 		v, err := ed.readUint(br, ctx)
@@ -179,8 +203,18 @@ func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
 		enc = append(enc, b)
 		b2 = b1
 		b1 = b
+		if !checkedPreamble && (len(enc) == 20 || i+1 == encSize) {
+			checkedPreamble = true
+			outSz, _, perr := readVarint(enc)
+			if perr != nil || outSz == 0 || outSz > maxICCSize || outSz+65536 < encSize {
+				return nil, formatErr("icc", "invalid ICC preamble size")
+			}
+			if err := checkLimitsMemory(limits, outSz, "decoded ICC profile"); err != nil {
+				return nil, err
+			}
+		}
 	}
-	if err := ed.checkFinalState(); err != nil {
+	if err := ed.finish(br); err != nil {
 		return nil, err
 	}
 	return unpackICCStream(enc, limits)
@@ -194,7 +228,7 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 	if err != nil {
 		return nil, formatErr("icc", "invalid ICC output size")
 	}
-	if outSize64 == 0 || outSize64 > 0xffffffff || outSize64 > uint64(int(^uint(0)>>1)) {
+	if outSize64 == 0 || outSize64 > maxICCSize {
 		return nil, formatErr("icc", "invalid ICC output size")
 	}
 	if err := checkLimitsMemory(limits, outSize64, "decoded ICC profile"); err != nil {
@@ -244,17 +278,12 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 			prevTagStart := numTags*12 + 128
 			prevTagSize := uint64(0)
 			emitted := uint64(0)
-			terminated := false
 			for cmdPos < len(cmds) {
 				cmd := cmds[cmdPos]
 				cmdPos++
-				if cmd == 0 {
-					terminated = true
-					break
-				}
 				tagcode := cmd & 63
 				if tagcode == 0 {
-					return nil, formatErr("icc", "invalid ICC tag terminator flags")
+					break
 				}
 				var tag [4]byte
 				switch {
@@ -322,18 +351,11 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 					out = append(out, 'b', 'X', 'Y', 'Z')
 					out = binary.BigEndian.AppendUint32(out, uint32(tagStart+2*tagSize))
 					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
-					prevTagStart = tagStart + 2*tagSize
 					emitted += 2
 				}
 				if len(out) > outSize || emitted > numTags {
 					return nil, formatErr("icc", "ICC tag list exceeds output_size")
 				}
-			}
-			if !terminated {
-				return nil, formatErr("icc", "missing ICC tag list terminator")
-			}
-			if emitted != numTags {
-				return nil, formatErr("icc", "ICC tag count mismatch")
 			}
 		}
 	}
@@ -343,7 +365,7 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 		switch {
 		case cmd == 1:
 			num, n, err := readVarint(cmds[cmdPos:])
-			if err != nil || num == 0 {
+			if err != nil {
 				return nil, formatErr("icc", "invalid ICC cmd 1")
 			}
 			cmdPos += n
@@ -354,7 +376,7 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 			dataPos += int(num)
 		case cmd == 2 || cmd == 3:
 			num, n, err := readVarint(cmds[cmdPos:])
-			if err != nil || num == 0 {
+			if err != nil {
 				return nil, formatErr("icc", "invalid ICC shuffle cmd")
 			}
 			cmdPos += n
@@ -375,9 +397,6 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 			}
 			flags := cmds[cmdPos]
 			cmdPos++
-			if flags&0xe0 != 0 {
-				return nil, formatErr("icc", "invalid ICC predict reserved flags")
-			}
 			width := int(flags&3) + 1
 			order := int(flags&12) >> 2
 			if width == 3 || order == 3 {
@@ -392,12 +411,12 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 				cmdPos += n
 				strideU = st
 			}
-			if strideU < uint64(width) || strideU > uint64(len(out))/uint64(order+1) {
+			if strideU < uint64(width) || strideU > uint64(len(out)-1)/4 {
 				return nil, formatErr("icc", "invalid ICC predict stride bounds")
 			}
 			stride := int(strideU)
 			num, n, err := readVarint(cmds[cmdPos:])
-			if err != nil || num == 0 {
+			if err != nil {
 				return nil, formatErr("icc", "invalid ICC predict num")
 			}
 			cmdPos += n
@@ -492,7 +511,7 @@ func findICCTypeCmd(b []byte) (byte, bool) {
 	return 0, false
 }
 
-// encodeICCProfile 将原始ICC配置文件按JXL命令预测与ANS熵编码写入比特流
+// encodeICCProfile 将原始ICC配置文件按JXL命令预测与LZ77/ANS熵编码写入比特流
 // 入参: bw 比特流写入器, icc 原始ICC配置文件字节
 // 返回: error 熵编码失败时返回错误
 func encodeICCProfile(bw *bitWriter, icc []byte) error {
@@ -567,11 +586,7 @@ func encodeICCProfile(bw *bitWriter, icc []byte) error {
 					if cmd&128 != 0 {
 						cmds = appendVarint(cmds, tSize)
 					}
-					if tagcode == 3 {
-						prevStart = tStart + 2*tSize
-					} else {
-						prevStart = tStart
-					}
+					prevStart = tStart
 					prevSize = tSize
 					ti += step
 				}
@@ -584,12 +599,72 @@ func encodeICCProfile(bw *bitWriter, icc []byte) error {
 		}
 		rawStart := bodyPos
 		flushRaw := func(end int) {
-			if end > rawStart {
-				cmds = append(cmds, 1)
-				cmds = appendVarint(cmds, uint64(end-rawStart))
-				data = append(data, icc[rawStart:end]...)
-				rawStart = end
+			n := end - rawStart
+			if n <= 0 {
+				return
 			}
+			seg := icc[rawStart:end]
+			if n >= 32 && n%2 == 0 {
+				scoreBytes := func(b []byte) uint64 {
+					var s uint64
+					for _, x := range b {
+						d := int(x)
+						if d > 128 {
+							d = 256 - d
+						}
+						s += uint64(d)
+					}
+					return s
+				}
+				bestScore := scoreBytes(seg)
+				bestMode := byte(1)
+				var bestBuf []byte
+				p2 := make([]byte, n)
+				for i := 0; i < n; i += 2 {
+					prevOff := rawStart + i - 2
+					pVal := uint32(binary.BigEndian.Uint16(icc[prevOff : prevOff+2]))
+					p2[i] = seg[i] - byte(pVal>>8)
+					p2[i+1] = seg[i+1] - byte(pVal)
+				}
+				if sc := scoreBytes(p2); sc*100 < bestScore*90 {
+					bestScore = sc
+					bestMode = 4
+					bestBuf = p2
+				}
+				if n%4 == 0 {
+					p4 := make([]byte, n)
+					for i := 0; i < n; i += 4 {
+						prevOff := rawStart + i - 4
+						pVal := binary.BigEndian.Uint32(icc[prevOff : prevOff+4])
+						p4[i] = seg[i] - byte(pVal>>24)
+						p4[i+1] = seg[i+1] - byte(pVal>>16)
+						p4[i+2] = seg[i+2] - byte(pVal>>8)
+						p4[i+3] = seg[i+3] - byte(pVal)
+					}
+					if sc := scoreBytes(p4); sc*100 < bestScore*90 {
+						bestMode = 5
+						bestBuf = p4
+					}
+				}
+				switch bestMode {
+				case 4:
+					cmds = append(cmds, 4, 1)
+					cmds = appendVarint(cmds, uint64(n))
+					data = append(data, iccShuffle(bestBuf, 2)...)
+					rawStart = end
+					return
+				case 5:
+					cmds = append(cmds, 4, 3)
+					cmds = appendVarint(cmds, uint64(n))
+					data = append(data, iccShuffle(bestBuf, 4)...)
+					rawStart = end
+					return
+				}
+			}
+			cmds = append(cmds, 1)
+			cmds = appendVarint(cmds, uint64(n))
+			data = append(data, seg...)
+			rawStart = end
 		}
 		for pos := bodyPos; pos < len(icc); {
 			if pos+20 <= len(icc) && string(icc[pos:pos+4]) == "XYZ " && icc[pos+4] == 0 && icc[pos+5] == 0 && icc[pos+6] == 0 && icc[pos+7] == 0 {
@@ -631,5 +706,5 @@ func encodeICCProfile(bw *bitWriter, icc []byte) error {
 	for i := range configs {
 		configs[i] = hybridUintConfig{splitExponent: 8, split: 256}
 	}
-	return encodeEntropyStreamANS(bw, 41, tokens, clusters, configs)
+	return encodeEntropyStreamLZ77(bw, 41, tokens, clusters, configs, 0, true)
 }

@@ -896,6 +896,11 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*d
 			if len(dm.mats[idx][c]) != cols*rows {
 				return nil, formatErr("vardct", "dequant matrix dimension mismatch")
 			}
+			for _, v := range dm.mats[idx][c] {
+				if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > 1e8 {
+					return nil, formatErr("vardct", "dequant matrix entry out of range")
+				}
+			}
 		}
 	}
 	return dm, nil
@@ -937,7 +942,7 @@ func readHFPass(br *bitReader, numPresets, numBlockCtx int) (hfPassData, error) 
 		}
 	}
 	if edOrd != nil {
-		if err := edOrd.checkFinalState(); err != nil {
+		if err := edOrd.finish(br); err != nil {
 			return hp, err
 		}
 	}
@@ -1229,7 +1234,7 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 // applyAdaptiveLFSmoothing 对VarDCT解码后的低频平面执行自适应平滑滤波以抑制块间条带
 // 入参: vd VarDCT帧数据结构, fh 当前帧头
 func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
-	if fh.flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) != 0 || fh.doYCbCr || vd.anySub {
+	if fh.flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) != 0 {
 		return
 	}
 	invScale := 65536.0 / (float64(vd.quantizer.globalScale) * float64(vd.quantizer.quantLF))
@@ -1245,6 +1250,33 @@ func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
 		wAdj    = 0.20345139757231578
 		wDiag   = 0.0334829185968739
 	)
+	if vd.anySub {
+		for c := range 3 {
+			w, h := vd.lfBlocksW[c], vd.lfBlocksH[c]
+			if w < 3 || h < 3 {
+				continue
+			}
+			src := vd.lfPlanes[c]
+			dst := make([]float64, w*h)
+			copy(dst, src)
+			for y := 1; y < h-1; y++ {
+				for x := 1; x < w-1; x++ {
+					idx := y*w + x
+					s := src[idx]
+					adj := src[idx-1] + src[idx+1] + src[idx-w] + src[idx+w]
+					diag := src[idx-w-1] + src[idx-w+1] + src[idx+w-1] + src[idx+w+1]
+					wa := wCenter*s + wAdj*adj + wDiag*diag
+					gap := max(0.5, math.Abs(wa-s)*invDC[c])
+					f := 3.0 - 4.0*gap
+					if f > 0 {
+						dst[idx] = (wa-s)*f + s
+					}
+				}
+			}
+			vd.lfPlanes[c] = dst
+		}
+		return
+	}
 	w, h := vd.lfBlocksW[0], vd.lfBlocksH[0]
 	if w < 3 || h < 3 {
 		return
@@ -1451,7 +1483,7 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 			}
 		}
 	}
-	return ed.checkFinalState()
+	return ed.finish(br)
 }
 
 // reconstructVarDCTPlanes 并行执行反量化、CfL色度预测、低频合并与逆DCT重建三通道浮点平面

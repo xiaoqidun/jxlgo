@@ -154,7 +154,10 @@ func readRestorationFilter(br *bitReader, encoding Encoding) (RestorationFilter,
 					return rf, formatErr("frame", "negative EPF channel scale")
 				}
 			}
-			if _, err := br.readBits(32); err != nil {
+			if _, err := br.readF16(); err != nil {
+				return rf, err
+			}
+			if _, err := br.readF16(); err != nil {
 				return rf, err
 			}
 		}
@@ -190,8 +193,8 @@ func readRestorationFilter(br *bitReader, encoding Encoding) (RestorationFilter,
 			if err != nil {
 				return rf, err
 			}
-			if rf.EPFSigmaModular < 0 {
-				return rf, formatErr("frame", "negative EPF modular sigma")
+			if rf.EPFSigmaModular < 1e-8 {
+				return rf, formatErr("frame", "EPF modular sigma too small")
 			}
 		}
 	}
@@ -275,7 +278,7 @@ func readPassesInfo(br *bitReader) (PassesInfo, error) {
 			if err != nil {
 				return p, err
 			}
-			if i > 0 && p.Downsample[i] > p.Downsample[i-1] {
+			if i > 0 && p.Downsample[i] >= p.Downsample[i-1] {
 				return p, formatErr("frame", "non-decreasing pass downsample")
 			}
 		}
@@ -402,8 +405,15 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 			if fh.frameType == FrameLF && fh.ecUpsampling[i] != 1 {
 				return nil, formatErr("frame", "LF frame extra channel must use upsampling 1")
 			}
-			if (uint64(fh.ecUpsampling[i]) << hdr.extraChannels[i].DimShift) < uint64(fh.upsampling) {
+			totalECUp := uint64(fh.ecUpsampling[i]) << hdr.extraChannels[i].DimShift
+			if totalECUp < uint64(fh.upsampling) {
 				return nil, formatErr("frame", "extra channel effective upsampling less than colour upsampling")
+			}
+			if totalECUp > 8 {
+				return nil, formatErr("frame", "extra channel effective upsampling exceeds 8")
+			}
+			if fh.upsampling > 1 && fh.flags&FlagPatches != 0 && totalECUp != uint64(fh.upsampling) {
+				return nil, formatErr("frame", "extra channel effective upsampling must match colour upsampling when patches are enabled")
 			}
 		}
 	}
@@ -445,6 +455,9 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 			return nil, err
 		}
 	}
+	if isPreview && fh.haveCrop {
+		return nil, formatErr("frame", "preview frame forbids custom size or origin")
+	}
 	if fh.haveCrop {
 		if fh.frameType != FrameReferenceOnly {
 			ux0, err := br.readU32(0, 8, 256, 11, 2304, 14, 18688, 30)
@@ -481,11 +494,17 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 		if err != nil {
 			return nil, err
 		}
+		if isPreview && fh.blendingInfo.Mode != BlendReplace {
+			return nil, formatErr("frame", "preview frame must use replace blend mode")
+		}
 		fh.resetsCanvas = fh.fullFrame && fh.blendingInfo.Mode == BlendReplace
 		for i := range numExtra {
 			fh.ecBlendingInfo[i], err = readBlendingInfo(br, numExtra, fh.fullFrame)
 			if err != nil {
 				return nil, err
+			}
+			if isPreview && fh.ecBlendingInfo[i].Mode != BlendReplace {
+				return nil, formatErr("frame", "preview frame extra channel must use replace blend mode")
 			}
 		}
 		if hdr.haveAnimation {
@@ -519,6 +538,9 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 		fh.saveBeforeCT, err = br.readBool()
 		if err != nil {
 			return nil, err
+		}
+		if fh.frameType == FrameReferenceOnly && !fh.saveBeforeCT && (fh.width < imgW || fh.height < imgH) {
+			return nil, formatErr("frame", "post-color-transform reference frame forbids invalid crop")
 		}
 	}
 	nameLen, err := br.readU32(0, 0, 0, 4, 16, 5, 48, 10)
@@ -677,7 +699,7 @@ func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTO
 		if err != nil {
 			return nil, err
 		}
-		if err := ed.checkFinalState(); err != nil {
+		if err := ed.finish(br); err != nil {
 			return nil, err
 		}
 	}

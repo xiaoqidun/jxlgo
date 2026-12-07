@@ -68,5 +68,5 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 	if err != nil {
 		return image.Config{}, err
 	}
-	return configFromHeader(hdr, o.KeepOrientation), nil
+	return configFromHeader(hdr, o), nil
 }

@@ -457,7 +457,7 @@ func readExtraChannelInfo(br *bitReader) (ExtraChannelInfo, error) {
 	if err != nil {
 		return ExtraChannelInfo{}, err
 	}
-	if dimShift > 8 {
+	if dimShift > 3 {
 		return ExtraChannelInfo{}, formatErrf("header", "invalid extra channel dim_shift %d", dimShift)
 	}
 	nameLen, err := br.readU32(0, 0, 0, 4, 16, 5, 48, 10)
@@ -484,6 +484,9 @@ func readExtraChannelInfo(br *bitReader) (ExtraChannelInfo, error) {
 	}
 	if ec.Type == ExtraChannelNonOptional {
 		return ExtraChannelInfo{}, unsupportedErr("header", "non-optional extra channel")
+	}
+	if (tVal >= 7 && tVal <= 14) || tVal > 16 {
+		return ExtraChannelInfo{}, formatErrf("header", "invalid extra channel type %d", tVal)
 	}
 	if ec.Type == ExtraChannelAlpha {
 		ec.AlphaAssociated, err = br.readBool()

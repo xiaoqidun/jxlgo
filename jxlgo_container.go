@@ -106,6 +106,9 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 	var jxlpEnded bool
 	var expectedJxlpIdx uint32
 	var jxlpBuf bytes.Buffer
+	var jxlpParts map[uint32][]byte
+	var jxlpLastIdx uint32
+	var minorVer uint32
 	var seenJxll bool
 	var seenJxli bool
 	var seenJhgm bool
@@ -119,9 +122,12 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 		usedMem = sum
 		return checkLimitsMemory(limits, usedMem, detail)
 	}
+	hasPartialCS := func() bool {
+		return hasJxlc || jxlpBuf.Len() > 0 || len(jxlpParts) > 0
+	}
 	for pos < len(data) {
 		if pos+8 > len(data) {
-			if allowPartial && (hasJxlc || jxlpBuf.Len() > 0) {
+			if allowPartial && hasPartialCS() {
 				break
 			}
 			return nil, formatErr("container", "truncated box header")
@@ -138,7 +144,7 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 			payloadEnd = len(data)
 		case 1:
 			if pos+16 > len(data) {
-				if allowPartial && (hasJxlc || jxlpBuf.Len() > 0) {
+				if allowPartial && hasPartialCS() {
 					truncatedBox = true
 					break
 				}
@@ -160,7 +166,7 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 				if allowPartial && (boxType == [4]byte{'j', 'x', 'l', 'c'} || boxType == [4]byte{'j', 'x', 'l', 'p'}) {
 					payloadEnd = len(data)
 					truncatedBox = true
-				} else if allowPartial && (hasJxlc || jxlpBuf.Len() > 0) {
+				} else if allowPartial && hasPartialCS() {
 					truncatedBox = true
 				} else {
 					return nil, formatErr("container", "box extends past end of file")
@@ -181,6 +187,10 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 			if boxType != [4]byte{'f', 't', 'y', 'p'} || len(payload) < 12 || (len(payload)-8)%4 != 0 || !bytes.Equal(payload[:4], []byte("jxl ")) {
 				return nil, formatErr("container", "second box must be ftyp")
 			}
+			minorVer = binary.BigEndian.Uint32(payload[4:8])
+			if minorVer > 1 {
+				return nil, unsupportedErr("container", "unsupported ftyp minor version")
+			}
 			hasCompatJXL := false
 			for off := 8; off < len(payload); off += 4 {
 				if bytes.Equal(payload[off:off+4], []byte("jxl ")) {
@@ -192,18 +202,21 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 				return nil, formatErr("container", "ftyp box missing jxl compatible brand")
 			}
 		} else {
+			if boxType == [4]byte{'J', 'X', 'L', ' '} || boxType == [4]byte{'f', 't', 'y', 'p'} {
+				return nil, formatErr("container", "duplicate signature or ftyp box")
+			}
 			effType := boxType
 			effData := payload
 			compressed := false
 			if boxType == [4]byte{'b', 'r', 'o', 'b'} {
 				if len(payload) < 4 {
-					if allowPartial && (hasJxlc || jxlpBuf.Len() > 0) {
+					if allowPartial && hasPartialCS() {
 						break
 					}
 					return nil, formatErr("container", "truncated brob box")
 				}
 				copy(effType[:], payload[:4])
-				if effType == [4]byte{'b', 'r', 'o', 'b'} || effType == [4]byte{'j', 'b', 'r', 'd'} || effType == [4]byte{'f', 't', 'y', 'p'} || effType == [4]byte{'J', 'X', 'L', ' '} || (effType[0] == 'j' && effType[1] == 'x' && effType[2] == 'l') {
+				if isForbiddenBrobType(effType) {
 					return nil, formatErr("container", "forbidden payload box type inside brob")
 				}
 				brobLimits := limits
@@ -215,7 +228,7 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 				}
 				dec, err := brotliDecompress(payload[4:], brobLimits)
 				if err != nil {
-					if allowPartial && (hasJxlc || jxlpBuf.Len() > 0) {
+					if allowPartial && hasPartialCS() {
 						break
 					}
 					return nil, err
@@ -249,26 +262,46 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 				hasJxlc = true
 				res.codestream = effData
 			case [4]byte{'j', 'x', 'l', 'p'}:
-				if allowPartial && truncatedBox && len(effData) < 4 && jxlpBuf.Len() > 0 {
+				if allowPartial && truncatedBox && len(effData) < 4 && (jxlpBuf.Len() > 0 || len(jxlpParts) > 0) {
 					break
 				}
-				if hasJxlc || jxlpEnded || len(effData) < 4 {
+				if hasJxlc || len(effData) < 4 {
 					return nil, formatErr("container", "invalid jxlp box")
 				}
 				hasJxlp = true
 				idxRaw := binary.BigEndian.Uint32(effData[:4])
 				isLast := (idxRaw & 0x80000000) != 0
 				idx := idxRaw & 0x7fffffff
-				if idx != expectedJxlpIdx {
-					return nil, formatErr("container", "out-of-order jxlp index")
-				}
-				expectedJxlpIdx++
-				if err := addMem(uint64(len(effData)-4), "container jxlp payload exceeds memory limit"); err != nil {
-					return nil, err
-				}
-				jxlpBuf.Write(effData[4:])
-				if isLast {
-					jxlpEnded = true
+				if minorVer == 0 {
+					if jxlpEnded || idx != expectedJxlpIdx {
+						return nil, formatErr("container", "out-of-order jxlp index")
+					}
+					expectedJxlpIdx++
+					if err := addMem(uint64(len(effData)-4), "container jxlp payload exceeds memory limit"); err != nil {
+						return nil, err
+					}
+					jxlpBuf.Write(effData[4:])
+					if isLast {
+						jxlpEnded = true
+					}
+				} else {
+					if jxlpParts == nil {
+						jxlpParts = make(map[uint32][]byte)
+					}
+					if _, dup := jxlpParts[idx]; dup {
+						return nil, formatErr("container", "duplicate jxlp index")
+					}
+					if isLast {
+						if jxlpEnded {
+							return nil, formatErr("container", "duplicate terminating jxlp box")
+						}
+						jxlpEnded = true
+						jxlpLastIdx = idx
+					}
+					if err := addMem(uint64(len(effData)-4), "container jxlp payload exceeds memory limit"); err != nil {
+						return nil, err
+					}
+					jxlpParts[idx] = effData[4:]
 				}
 			case [4]byte{'E', 'x', 'i', 'f'}:
 				if len(effData) < 4 {
@@ -323,6 +356,28 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 		if !jxlpEnded && !allowPartial {
 			return nil, formatErr("container", "missing terminating jxlp box")
 		}
+		if minorVer != 0 {
+			if jxlpEnded {
+				if uint64(jxlpLastIdx)+1 != uint64(len(jxlpParts)) {
+					return nil, formatErr("container", "non-contiguous jxlp indices")
+				}
+				for i := uint32(0); i <= jxlpLastIdx; i++ {
+					part, ok := jxlpParts[i]
+					if !ok {
+						return nil, formatErr("container", "missing jxlp index")
+					}
+					jxlpBuf.Write(part)
+				}
+			} else {
+				for i := uint32(0); ; i++ {
+					part, ok := jxlpParts[i]
+					if !ok {
+						break
+					}
+					jxlpBuf.Write(part)
+				}
+			}
+		}
 		res.codestream = jxlpBuf.Bytes()
 	}
 	if !hasJxlc && !hasJxlp {
@@ -360,8 +415,10 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 			return false
 		}
 		var fe *FormatError
-		if errors.As(perr, &fe) && fe.Detail == "unexpected end of bitstream" {
-			return false
+		if errors.As(perr, &fe) {
+			if fe.Detail == "unexpected end of bitstream" || fe.Op == "icc" || fe.Op == "entropy" {
+				return false
+			}
 		}
 		return true
 	}
@@ -408,10 +465,14 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 	}
 	boxIdx := 1
 	var csBuf []byte
+	var minorVer uint32
 	var hasJxlc bool
 	var hasJxlp bool
 	var jxlpEnded bool
 	var expectedJxlpIdx uint32
+	var jxlpParts map[uint32][]byte
+	var jxlpLastIdx uint32
+	var jxlpBuffered uint64
 	chunkSize := 4096
 	for {
 		var bh [8]byte
@@ -472,6 +533,10 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 			if !bytes.Equal(ftyp[:4], []byte("jxl ")) {
 				return nil, formatErr("container", "second box must be ftyp")
 			}
+			minorVer = binary.BigEndian.Uint32(ftyp[4:8])
+			if minorVer > 1 {
+				return nil, unsupportedErr("container", "unsupported ftyp minor version")
+			}
 			hasCompat := false
 			for off := 8; off < len(ftyp); off += 4 {
 				if bytes.Equal(ftyp[off:off+4], []byte("jxl ")) {
@@ -485,6 +550,45 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 			boxIdx++
 			continue
 		}
+		if boxType == [4]byte{'J', 'X', 'L', ' '} || boxType == [4]byte{'f', 't', 'y', 'p'} {
+			return nil, formatErr("container", "duplicate signature or ftyp box")
+		}
+		if boxType == [4]byte{'j', 'x', 'l', 'l'} {
+			if boxIdx != 2 || unbounded || payloadLen != 1 {
+				return nil, formatErr("container", "invalid jxll box")
+			}
+			var lv [1]byte
+			if _, lerr := readExact(lv[:]); lerr != nil {
+				if lerr == io.EOF || lerr == io.ErrUnexpectedEOF {
+					return nil, formatErr("container", "truncated jxll box")
+				}
+				return nil, lerr
+			}
+			if lv[0] != 5 && lv[0] != 10 {
+				return nil, unsupportedErr("container", "unsupported jxll level")
+			}
+			boxIdx++
+			continue
+		}
+		if boxType == [4]byte{'b', 'r', 'o', 'b'} {
+			if !unbounded && payloadLen < 4 {
+				return nil, formatErr("container", "truncated brob box")
+			}
+			var innerType [4]byte
+			if _, berr := readExact(innerType[:]); berr != nil {
+				if berr == io.EOF || berr == io.ErrUnexpectedEOF {
+					return nil, formatErr("container", "truncated brob box")
+				}
+				return nil, berr
+			}
+			if isForbiddenBrobType(innerType) {
+				return nil, formatErr("container", "forbidden payload box type inside brob")
+			}
+			if unbounded {
+				return nil, formatErr("container", "container missing codestream box")
+			}
+			payloadLen -= 4
+		}
 		if boxType == [4]byte{'j', 'x', 'l', 'c'} || boxType == [4]byte{'j', 'x', 'l', 'p'} {
 			if boxType == [4]byte{'j', 'x', 'l', 'c'} {
 				if hasJxlc || hasJxlp {
@@ -492,7 +596,7 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 				}
 				hasJxlc = true
 			} else {
-				if hasJxlc || jxlpEnded || (!unbounded && payloadLen < 4) {
+				if hasJxlc || (!unbounded && payloadLen < 4) {
 					return nil, formatErr("container", "invalid jxlp box")
 				}
 				hasJxlp = true
@@ -504,12 +608,102 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 					return nil, ierr
 				}
 				idxRaw := binary.BigEndian.Uint32(idxBytes[:])
-				if (idxRaw & 0x7fffffff) != expectedJxlpIdx {
-					return nil, formatErr("container", "out-of-order jxlp index")
+				isLast := (idxRaw & 0x80000000) != 0
+				idx := idxRaw & 0x7fffffff
+				if unbounded && !isLast && (minorVer == 0 || !jxlpEnded) {
+					return nil, formatErr("container", "unbounded jxlp box must be terminating")
 				}
-				expectedJxlpIdx++
-				if (idxRaw & 0x80000000) != 0 {
-					jxlpEnded = true
+				if minorVer == 0 {
+					if jxlpEnded || idx != expectedJxlpIdx {
+						return nil, formatErr("container", "out-of-order jxlp index")
+					}
+					expectedJxlpIdx++
+					if isLast {
+						jxlpEnded = true
+					}
+				} else {
+					if jxlpParts == nil {
+						jxlpParts = make(map[uint32][]byte)
+					}
+					if _, dup := jxlpParts[idx]; idx < expectedJxlpIdx || dup {
+						return nil, formatErr("container", "duplicate jxlp index")
+					}
+					if isLast {
+						if jxlpEnded {
+							return nil, formatErr("container", "duplicate terminating jxlp box")
+						}
+						jxlpEnded = true
+						jxlpLastIdx = idx
+					}
+					if !unbounded {
+						payloadLen -= 4
+						if memErr := checkLimitsMemory(limits, uint64(len(csBuf))+jxlpBuffered+payloadLen, "streaming jxlp part"); memErr != nil {
+							return nil, memErr
+						}
+						part := make([]byte, payloadLen)
+						if _, perr := readExact(part); perr != nil {
+							if perr == io.EOF || perr == io.ErrUnexpectedEOF {
+								return nil, formatErr("container", "box extends past end of file")
+							}
+							return nil, perr
+						}
+						jxlpParts[idx] = part
+						jxlpBuffered += uint64(len(part))
+					} else {
+						var maxRead uint64
+						if limits.MaxInputBytes > 0 {
+							if totalRead >= limits.MaxInputBytes {
+								return nil, limitErr("input", limits.MaxInputBytes, totalRead+1, "input size exceeds limit")
+							}
+							maxRead = limits.MaxInputBytes - totalRead
+						}
+						if limits.MaxMemoryBytes > 0 {
+							used := uint64(len(csBuf)) + jxlpBuffered
+							if used >= limits.MaxMemoryBytes {
+								return nil, limitErr("memory", limits.MaxMemoryBytes, used+1, "streaming jxlp part")
+							}
+							remMem := limits.MaxMemoryBytes - used
+							if maxRead == 0 || remMem < maxRead {
+								maxRead = remMem
+							}
+						}
+						part, rerr := readAllWithLimit(r, maxRead)
+						if rerr != nil {
+							return nil, rerr
+						}
+						totalRead += uint64(len(part))
+						if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
+							return nil, limErr
+						}
+						jxlpParts[idx] = part
+						jxlpBuffered += uint64(len(part))
+					}
+					for {
+						nextPart, ok := jxlpParts[expectedJxlpIdx]
+						if !ok {
+							break
+						}
+						csBuf = append(csBuf, nextPart...)
+						jxlpBuffered -= uint64(len(nextPart))
+						delete(jxlpParts, expectedJxlpIdx)
+						expectedJxlpIdx++
+					}
+					if len(csBuf) > 0 {
+						br := newBitReader(csBuf)
+						hdr, perr := readCodestreamHeader(br, limits)
+						if perr == nil {
+							return hdr, nil
+						}
+						if shouldStopOnParseErr(br, perr) {
+							return nil, perr
+						}
+					}
+					if jxlpEnded && expectedJxlpIdx == jxlpLastIdx+1 && len(jxlpParts) == 0 {
+						br := newBitReader(csBuf)
+						return readCodestreamHeader(br, limits)
+					}
+					boxIdx++
+					continue
 				}
 				if !unbounded {
 					payloadLen -= 4
@@ -752,9 +946,6 @@ func parseGainMap(data []byte, limits Limits) (*GainMap, error) {
 	if altICCSize > uint64(len(data)-pos) {
 		return nil, formatErr("jhgm", "truncated gain map ICC")
 	}
-	if gm.HasAltColor && gm.AltColorEncoding.WantICC != (altICCSize > 0) {
-		return nil, formatErr("jhgm", "gain map alternate colour encoding ICC presence mismatch")
-	}
 	if altICCSize > 0 {
 		br := newBitReader(data[pos : pos+int(altICCSize)])
 		icc, err := decodeICCProfile(br, limits)
@@ -790,9 +981,6 @@ func encodeGainMap(gm *GainMap) ([]byte, error) {
 	}
 	if len(gm.Metadata) > 0xffff {
 		return nil, formatErr("jhgm", "gain map metadata exceeds 65535 bytes")
-	}
-	if gm.HasAltColor && gm.AltColorEncoding.WantICC != (len(gm.AltICC) > 0) {
-		return nil, formatErr("jhgm", "gain map alternate colour encoding ICC presence mismatch")
 	}
 	if len(gm.Codestream) > 0 && detectFormat(gm.Codestream) != FormatCodestream {
 		return nil, formatErr("jhgm", "gain map payload must be bare JXL codestream")
@@ -848,17 +1036,37 @@ func appendBox(dst []byte, boxType [4]byte, payload []byte) []byte {
 	return append(dst, payload...)
 }
 
+// isForbiddenBrobType 判断指定盒类型是否禁止嵌套在brob压缩盒中
+// 入参: boxType 4字节盒类型标识
+// 返回: bool 是否禁止嵌套在brob内
+func isForbiddenBrobType(boxType [4]byte) bool {
+	return boxType == [4]byte{'b', 'r', 'o', 'b'} || boxType == [4]byte{'j', 'b', 'r', 'd'} ||
+		boxType == [4]byte{'f', 't', 'y', 'p'} || boxType == [4]byte{'J', 'X', 'L', ' '} ||
+		(boxType[0] == 'j' && boxType[1] == 'x' && boxType[2] == 'l')
+}
+
+// isReservedCoreBoxType 判断指定盒类型是否为容器核心保留盒（禁止通过ExtraBoxes重复注入）
+// 入参: boxType 4字节盒类型标识
+// 返回: bool 是否为核心保留盒类型
+func isReservedCoreBoxType(boxType [4]byte) bool {
+	return isForbiddenBrobType(boxType) || boxType == [4]byte{'j', 'h', 'g', 'm'}
+}
+
 // appendMaybeCompressedBox 追加原始顶层盒或将其经Brotli压缩后包装为brob盒
-// 入参: dst 目标字节切片, boxType 4字节盒类型标识, payload 盒载荷字节, compress 是否启用Brotli压缩
-// 返回: []byte 追加后的字节切片, error 压缩失败时返回错误
-func appendMaybeCompressedBox(dst []byte, boxType [4]byte, payload []byte, compress bool) ([]byte, error) {
+// 入参: dst 目标字节切片, boxType 4字节盒类型标识, payload 盒载荷字节, compress 是否启用Brotli压缩, brotliEffort Brotli压缩等级（0使用默认等级）
+// 返回: []byte 追加后的字节切片, error 盒型非法或压缩失败时返回错误
+func appendMaybeCompressedBox(dst []byte, boxType [4]byte, payload []byte, compress bool, brotliEffort int) ([]byte, error) {
 	if !compress {
 		return appendBox(dst, boxType, payload), nil
 	}
-	if boxType == [4]byte{'b', 'r', 'o', 'b'} || boxType == [4]byte{'j', 'b', 'r', 'd'} || boxType == [4]byte{'f', 't', 'y', 'p'} || boxType == [4]byte{'J', 'X', 'L', ' '} || (boxType[0] == 'j' && boxType[1] == 'x' && boxType[2] == 'l') {
+	if isForbiddenBrobType(boxType) {
 		return nil, formatErr("container", "forbidden payload box type inside brob")
 	}
-	comp, err := brotliCompress(payload, brotli.DefaultCompression)
+	level := brotliEffort
+	if level <= 0 {
+		level = brotli.DefaultCompression
+	}
+	comp, err := brotliCompress(payload, level)
 	if err != nil {
 		return nil, err
 	}
@@ -869,9 +1077,9 @@ func appendMaybeCompressedBox(dst []byte, boxType [4]byte, payload []byte, compr
 }
 
 // buildContainer 按JXL容器规范封装签名盒、ftyp盒、元数据盒、jbrd盒与jxlc/jxlp码流盒
-// 入参: codestream 完整JXL码流, level jxll档次（0或5省略）, exif 主Exif数据, exifOffset 首条Exif的TIFF偏移, exifs 多条Exif列表, xmls XMP/XML列表, jumbfs JUMBF列表, fi 可选帧索引, gm 可选增益图, jbrd 可选JPEG重建数据, extraBoxes 自定义扩展盒列表, compressMeta 是否压缩元数据盒, partialSize jxlp分片字节大小（非正数使用jxlc）, headerLen 首个jxlp分片优先对齐的码流头长度
+// 入参: codestream 完整JXL码流, level jxll档次（0或5省略）, exif 主Exif数据, exifOffset 首条Exif的TIFF偏移, exifOffsets 多条Exif对应的TIFF偏移列表, exifs 多条Exif列表, xmls XMP/XML列表, jumbfs JUMBF列表, fi 可选帧索引, gm 可选增益图, jbrd 可选JPEG重建数据, extraBoxes 自定义扩展盒列表, compressMeta 是否压缩元数据盒, brotliEffort Brotli压缩等级, partialSize jxlp分片字节大小（非正数使用jxlc）, headerLen 首个jxlp分片优先对齐的码流头长度
 // 返回: []byte 封装完成的JXL容器字节切片, error 子盒序列化或压缩失败时返回错误
-func buildContainer(codestream []byte, level uint8, exif []byte, exifOffset uint32, exifs [][]byte, xmls [][]byte, jumbfs [][]byte, fi *FrameIndex, gm *GainMap, jbrd []byte, extraBoxes []Box, compressMeta bool, partialSize int, headerLen int) ([]byte, error) {
+func buildContainer(codestream []byte, level uint8, exif []byte, exifOffset uint32, exifOffsets []uint32, exifs [][]byte, xmls [][]byte, jumbfs [][]byte, fi *FrameIndex, gm *GainMap, jbrd []byte, extraBoxes []Box, compressMeta bool, brotliEffort int, partialSize int, headerLen int) ([]byte, error) {
 	if level != 0 && level != 5 && level != 10 {
 		return nil, unsupportedErr("container", "unsupported jxll level")
 	}
@@ -912,26 +1120,34 @@ func buildContainer(codestream []byte, level uint8, exif []byte, exifOffset uint
 		out = appendBox(out, [4]byte{'j', 'b', 'r', 'd'}, jbrd)
 	}
 	var allExifs [][]byte
-	if len(exif) > 0 {
+	var allOffsets []uint32
+	if len(exif) > 0 && (len(exifs) == 0 || !bytes.Equal(exif, exifs[0])) {
 		allExifs = append(allExifs, exif)
+		allOffsets = append(allOffsets, exifOffset)
 	}
-	allExifs = append(allExifs, exifs...)
+	for i, ex := range exifs {
+		allExifs = append(allExifs, ex)
+		var off uint32
+		if i < len(exifOffsets) {
+			off = exifOffsets[i]
+		} else if i == 0 && len(allOffsets) == 0 {
+			off = exifOffset
+		}
+		allOffsets = append(allOffsets, off)
+	}
 	for i, ex := range allExifs {
 		if len(ex) == 0 {
 			continue
 		}
-		off := uint32(0)
-		if i == 0 {
-			if uint64(exifOffset) > uint64(len(ex)) {
-				return nil, formatErr("container", "Exif tiff_header_offset exceeds payload")
-			}
-			off = exifOffset
+		off := allOffsets[i]
+		if uint64(off) > uint64(len(ex)) {
+			return nil, formatErr("container", "Exif tiff_header_offset exceeds payload")
 		}
 		exifBuf := make([]byte, 4+len(ex))
 		binary.BigEndian.PutUint32(exifBuf[:4], off)
 		copy(exifBuf[4:], ex)
 		var err error
-		out, err = appendMaybeCompressedBox(out, [4]byte{'E', 'x', 'i', 'f'}, exifBuf, compressMeta)
+		out, err = appendMaybeCompressedBox(out, [4]byte{'E', 'x', 'i', 'f'}, exifBuf, compressMeta, brotliEffort)
 		if err != nil {
 			return nil, err
 		}
@@ -941,7 +1157,7 @@ func buildContainer(codestream []byte, level uint8, exif []byte, exifOffset uint
 			continue
 		}
 		var err error
-		out, err = appendMaybeCompressedBox(out, [4]byte{'x', 'm', 'l', ' '}, x, compressMeta)
+		out, err = appendMaybeCompressedBox(out, [4]byte{'x', 'm', 'l', ' '}, x, compressMeta, brotliEffort)
 		if err != nil {
 			return nil, err
 		}
@@ -951,7 +1167,7 @@ func buildContainer(codestream []byte, level uint8, exif []byte, exifOffset uint
 			continue
 		}
 		var err error
-		out, err = appendMaybeCompressedBox(out, [4]byte{'j', 'u', 'm', 'b'}, j, compressMeta)
+		out, err = appendMaybeCompressedBox(out, [4]byte{'j', 'u', 'm', 'b'}, j, compressMeta, brotliEffort)
 		if err != nil {
 			return nil, err
 		}
@@ -985,8 +1201,11 @@ func buildContainer(codestream []byte, level uint8, exif []byte, exifOffset uint
 		out = appendBox(out, [4]byte{'j', 'x', 'l', 'c'}, codestream)
 	}
 	for _, b := range extraBoxes {
+		if isReservedCoreBoxType(b.Type) {
+			return nil, formatErr("container", "reserved core box type not allowed in ExtraBoxes")
+		}
 		var err error
-		out, err = appendMaybeCompressedBox(out, b.Type, b.Data, b.Compressed)
+		out, err = appendMaybeCompressedBox(out, b.Type, b.Data, b.Compressed, brotliEffort)
 		if err != nil {
 			return nil, err
 		}

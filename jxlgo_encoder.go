@@ -389,21 +389,13 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 		if o.IncludeIndex && hdr.haveAnimation {
 			isVisible := f.Duration > 0 || isLast
 			if i == 0 || (isVisible && isKeyCandidate(i)) {
-				var entry FrameIndexEntry
-				if len(idxEntries) == 0 {
-					entry = FrameIndexEntry{
-						OffsetDelta: frameOffset,
-						Duration:    0,
-						FrameCount:  0,
-					}
-				} else {
-					entry = FrameIndexEntry{
-						OffsetDelta: frameOffset - prevOffset,
-						Duration:    accDur,
-						FrameCount:  accFrames,
-					}
+				if len(idxEntries) > 0 {
+					idxEntries[len(idxEntries)-1].Duration = accDur
+					idxEntries[len(idxEntries)-1].FrameCount = accFrames
 				}
-				idxEntries = append(idxEntries, entry)
+				idxEntries = append(idxEntries, FrameIndexEntry{
+					OffsetDelta: frameOffset - prevOffset,
+				})
 				prevOffset = frameOffset
 				accDur = 0
 				accFrames = 0
@@ -416,6 +408,8 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 	}
 	var fi *FrameIndex
 	if o.IncludeIndex && hdr.haveAnimation && len(idxEntries) > 0 {
+		idxEntries[len(idxEntries)-1].Duration = accDur
+		idxEntries[len(idxEntries)-1].FrameCount = accFrames
 		fi = &FrameIndex{
 			TNum:    hdr.animation.TPSDenominator,
 			TDen:    hdr.animation.TPSNumerator,
@@ -536,25 +530,54 @@ func chromaSubsamplingToJXL(sub ChromaSubsampling) [3]uint8 {
 	}
 }
 
-// resolveCodestreamLevel 根据码流头是否超出Level 5规范限制自动推导目标档次
-// 入参: hdr 码流头配置, requested 用户请求的档次（0表示自动）
-// 返回: uint8 目标档次（5或10）
-func resolveCodestreamLevel(hdr *codestreamHeader, requested uint8) uint8 {
-	if requested != 0 {
-		return requested
+// level5BitDepthOK 判断指定位深是否满足ISO/IEC 18181-1 Level 5约束（16位以内整型或IEEE Float16）
+// 入参: bd 待校验位深配置
+// 返回: bool 是否满足Level 5位深要求
+func level5BitDepthOK(bd BitDepth) bool {
+	if bd.FloatSample {
+		return bd.BitsPerSample == 16 && bd.ExpBits == 5
 	}
-	if hdr == nil {
-		return 5
+	return bd.BitsPerSample <= 16
+}
+
+// resolveCodestreamLevel 根据ISO/IEC 18181-1 Annex M校验Level 5与Level 10规范限制并推导目标档次
+// 入参: hdr 码流头配置, requested 用户请求的档次（0表示自动，5或10表示显式指定）
+// 返回: uint8 目标档次（5或10）, error 超出Level 10硬上限或请求档次非法/不满足约束时返回错误
+func resolveCodestreamLevel(hdr *codestreamHeader, requested uint8) (uint8, error) {
+	if requested != 0 && requested != 5 && requested != 10 {
+		return 0, formatErrf("encoder", "unsupported codestream level %d", requested)
 	}
-	if uint64(hdr.width)*uint64(hdr.height) > 1<<28 || hdr.width > 1<<18 || hdr.height > 1<<18 || hdr.bitDepth.FloatSample || hdr.bitDepth.BitsPerSample > 12 || len(hdr.extraChannels) > 4 {
-		return 10
+	pixels := uint64(hdr.width) * uint64(hdr.height)
+	if hdr.width > 1<<30 || hdr.height > 1<<30 || pixels > 1<<40 || len(hdr.extraChannels) > 256 || len(hdr.iccProfile) > 1<<28 {
+		return 0, formatErr("encoder", "codestream exceeds Level 10 limits")
 	}
-	for _, ec := range hdr.extraChannels {
-		if ec.BitDepth.FloatSample || ec.BitDepth.BitsPerSample > 12 {
-			return 10
+	fitsLevel5 := pixels <= 1<<28 && hdr.width <= 1<<18 && hdr.height <= 1<<18 &&
+		hdr.modular16Bit && level5BitDepthOK(hdr.bitDepth) &&
+		len(hdr.extraChannels) <= 4 && len(hdr.iccProfile) <= 1<<22
+	if fitsLevel5 && hdr.havePreview && (hdr.preview.Width > 1024 || hdr.preview.Height > 1024) {
+		fitsLevel5 = false
+	}
+	if fitsLevel5 && hdr.haveAnimation && hdr.animation.TPSDenominator > 0 && uint64(hdr.animation.TPSNumerator) > 120*uint64(hdr.animation.TPSDenominator) {
+		fitsLevel5 = false
+	}
+	if fitsLevel5 {
+		for _, ec := range hdr.extraChannels {
+			if ec.Type == ExtraChannelBlack || !level5BitDepthOK(ec.BitDepth) {
+				fitsLevel5 = false
+				break
+			}
 		}
 	}
-	return 5
+	if requested == 5 && !fitsLevel5 {
+		return 0, formatErr("encoder", "codestream exceeds Level 5 limits")
+	}
+	if requested != 0 {
+		return requested, nil
+	}
+	if fitsLevel5 {
+		return 5, nil
+	}
+	return 10, nil
 }
 
 // writeEncodedOutput 按选项决定输出JXL裸码流或ISOBMFF容器并写入目标写入器
@@ -562,7 +585,10 @@ func resolveCodestreamLevel(hdr *codestreamHeader, requested uint8) uint8 {
 // 返回: error 封装或写入错误
 func writeEncodedOutput(w io.Writer, cs []byte, hdr *codestreamHeader, frameIdx *FrameIndex, o EncodeOptions) error {
 	out := cs
-	level := resolveCodestreamLevel(hdr, o.Level)
+	level, err := resolveCodestreamLevel(hdr, o.Level)
+	if err != nil {
+		return err
+	}
 	needContainer := o.Format == FormatContainer ||
 		len(o.Exif) > 0 ||
 		len(o.Exifs) > 0 ||
@@ -572,15 +598,14 @@ func writeEncodedOutput(w io.Writer, cs []byte, hdr *codestreamHeader, frameIdx 
 		o.GainMap != nil ||
 		len(o.ExtraBoxes) > 0 ||
 		o.PartialCodestreamSize > 0 ||
-		(level != 0 && level != 5)
+		level != 5
 	if needContainer {
-		var err error
-		out, err = buildContainer(cs, level, o.Exif, o.ExifTIFFOffset, o.Exifs, o.XML, o.JUMBF, frameIdx, o.GainMap, nil, o.ExtraBoxes, o.CompressMeta, o.PartialCodestreamSize, 0)
+		out, err = buildContainer(cs, level, o.Exif, o.ExifTIFFOffset, o.ExifTIFFOffsets, o.Exifs, o.XML, o.JUMBF, frameIdx, o.GainMap, nil, o.ExtraBoxes, o.CompressMeta, o.BrotliEffort, o.PartialCodestreamSize, 0)
 		if err != nil {
 			return err
 		}
 	}
-	_, err := w.Write(out)
+	_, err = w.Write(out)
 	return err
 }
 
@@ -683,7 +708,10 @@ func buildCodestreamHeaderFromRaster(raster *Raster, opts EncodeOptions, xyb boo
 	if opts.OpsinInverseMatrix != nil {
 		om = *opts.OpsinInverseMatrix
 	}
-	mod16 := !bd.FloatSample && bd.BitsPerSample <= 12 && !opts.Progressive && !xyb
+	mod16 := true
+	if !xyb && (bd.FloatSample || bd.BitsPerSample > 12 || opts.Progressive) {
+		mod16 = false
+	}
 	for _, ec := range raster.ExtraChannels {
 		if ec.BitDepth.FloatSample || ec.BitDepth.BitsPerSample > 12 {
 			mod16 = false
@@ -841,7 +869,7 @@ func buildFrameHeaderForRaster(
 	}
 	if opts.RestorationFilter != nil {
 		fh.restoration = *opts.RestorationFilter
-	} else if doYCbCr && (jpegUp[0] != 0 || jpegUp[1] != 0 || jpegUp[2] != 0) {
+	} else if doYCbCr {
 		fh.restoration.Gaborish = false
 		fh.restoration.EPFIters = 1
 	} else {
@@ -1018,8 +1046,8 @@ func quantStepFromDistance(dist float64, bd BitDepth) int32 {
 	if bps == 0 {
 		bps = 8
 	}
-	if bps > 32 {
-		bps = 32
+	if bps >= 31 {
+		return 1
 	}
 	scale := float64((uint64(1)<<bps)-1) / 255.0
 	raw := math.Round(dist * 3.0 * scale)
@@ -1242,7 +1270,10 @@ func encodeModularFrameSections(
 			var sub []modularChannel
 			var subQ []int32
 			for ci, ch := range remChans {
-				if ch.hshift < 3 || ch.vshift < 3 {
+				if ch.hshift < 3 || ch.vshift < 3 || ch.hshift > 30 || ch.vshift > 30 {
+					continue
+				}
+				if (lfgd>>ch.hshift) <= 0 || (lfgd>>ch.vshift) <= 0 {
 					continue
 				}
 				cx := x0 >> ch.hshift
@@ -1297,11 +1328,14 @@ func encodeModularFrameSections(
 			var sub []modularChannel
 			var subQ []int32
 			for ci, ch := range remChans {
-				if ch.hshift >= 3 && ch.vshift >= 3 {
+				if ch.hshift > 30 || ch.vshift > 30 || (ch.hshift >= 3 && ch.vshift >= 3) {
 					continue
 				}
 				ms := min(ch.hshift, ch.vshift)
 				if ms < minShift || ms >= maxShift {
+					continue
+				}
+				if (gd>>ch.hshift) <= 0 || (gd>>ch.vshift) <= 0 {
 					continue
 				}
 				cx := x0 >> ch.hshift

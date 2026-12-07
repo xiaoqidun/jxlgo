@@ -878,7 +878,7 @@ func readContextMap(br *bitReader, numDist int, allowLZ77 bool) ([]uint8, int, e
 			}
 			clusters[i] = uint8(v)
 		}
-		if err := subDec.checkFinalState(); err != nil {
+		if err := subDec.finish(br); err != nil {
 			return nil, 0, err
 		}
 		if useMTF {
@@ -1193,6 +1193,24 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 		ed.numDecoded++
 	}
 	return r, nil
+}
+
+// finish 在必要时初始化0符号rANS流的32位状态并校验终态签名与LZ77余额
+// 入参: br 源位读取器
+// 返回: error 读取或终态校验错误
+func (ed *entropyDecoder) finish(br *bitReader) error {
+	if !ed.usePrefix && !ed.stateInited {
+		s, err := br.readBits(32)
+		if err != nil {
+			return err
+		}
+		if s < (1 << 16) {
+			return formatErr("entropy", "invalid initial ANS state")
+		}
+		ed.state = uint32(s)
+		ed.stateInited = true
+	}
+	return ed.checkFinalState()
 }
 
 // checkFinalState 校验熵解码结束时LZ77未消费长度归零且rANS状态等于标准终态签名
@@ -1994,9 +2012,6 @@ func (ee *entropyEncoder) encodeStream(bw *bitWriter, tokens []entropyToken) {
 		}
 		return
 	}
-	if len(tokens) == 0 {
-		return
-	}
 	type bitChunk struct {
 		val  uint32
 		bits uint8
@@ -2093,20 +2108,29 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 			configs[i] = hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
 		}
 	}
-	const minSymbol = uint32(224)
+	minSymbol := uint32(224)
 	const minLength = uint32(3)
 	lzLenConf := hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
 	distConf := hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+	var maxTok uint32
 	for _, t := range tokens {
 		cl := clusters[t.ctx]
 		tok, _, _ := encodeHybridUintToken(configs[cl], t.val)
-		if uint32(tok) >= minSymbol {
-			if preferANS {
-				return encodeEntropyStreamANS(bw, numDist, tokens, clusters, configs)
-			}
-			encodeEntropyStreamPrefix(bw, numDist, tokens, clusters, configs)
-			return nil
+		if uint32(tok) > maxTok {
+			maxTok = uint32(tok)
 		}
+	}
+	if maxTok >= 256 {
+		if preferANS {
+			return encodeEntropyStreamANS(bw, numDist, tokens, clusters, configs)
+		}
+		encodeEntropyStreamPrefix(bw, numDist, tokens, clusters, configs)
+		return nil
+	}
+	maxLZSym := uint32(256)
+	if maxTok >= minSymbol {
+		minSymbol = 256
+		maxLZSym = 512
 	}
 	const hashBits = 15
 	const hashSize = 1 << hashBits
@@ -2164,7 +2188,7 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 			lTok, lNb, lEb := encodeHybridUintToken(lzLenConf, uint32(bestLen)-minLength)
 			dCode := encodeLZ77DistCode(bestDist, distMultiplier)
 			dTok, dNb, dEb := encodeHybridUintToken(distConf, dCode)
-			if minSymbol+uint32(lTok) < 256 && uint32(dTok) < 256 {
+			if minSymbol+uint32(lTok) < maxLZSym && uint32(dTok) < 256 {
 				syms = append(syms, rawEncSym{cluster: cl, sym: minSymbol + uint32(lTok), nb: lNb, eb: lEb})
 				syms = append(syms, rawEncSym{cluster: distCluster, sym: uint32(dTok), nb: dNb, eb: dEb})
 				matchedCount += bestLen

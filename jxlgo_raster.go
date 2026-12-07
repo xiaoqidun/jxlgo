@@ -197,11 +197,15 @@ func (r *Raster) Image() image.Image {
 					rowOff := y * r.Width
 					dstOff := y * img.Stride
 					for x := range r.Width {
-						kv := clamp01(float64(kPlane[rowOff+x]))
+						af := clamp01(float64(aPlane[rowOff+x]))
 						av := floatToUint16(aPlane[rowOff+x])
-						rv := min(floatToUint16(float32(clamp01(float64(cPlane[rowOff+x]))*kv)), av)
-						gv := min(floatToUint16(float32(clamp01(float64(mPlane[rowOff+x]))*kv)), av)
-						bv := min(floatToUint16(float32(clamp01(float64(yPlane[rowOff+x]))*kv)), av)
+						var rv, gv, bv uint16
+						if af > 1e-6 {
+							kv := clamp01(float64(kPlane[rowOff+x]) / af)
+							rv = min(floatToUint16(float32(clamp01(float64(cPlane[rowOff+x]))*kv)), av)
+							gv = min(floatToUint16(float32(clamp01(float64(mPlane[rowOff+x]))*kv)), av)
+							bv = min(floatToUint16(float32(clamp01(float64(yPlane[rowOff+x]))*kv)), av)
+						}
 						o := dstOff + x*8
 						img.Pix[o] = byte(rv >> 8)
 						img.Pix[o+1] = byte(rv)
@@ -247,12 +251,15 @@ func (r *Raster) Image() image.Image {
 				rowOff := y * r.Width
 				dstOff := y * img.Stride
 				for x := range r.Width {
-					kv := clamp01(float64(kPlane[rowOff+x]))
+					af := clamp01(float64(aPlane[rowOff+x]))
 					av := floatToUint8(aPlane[rowOff+x])
 					o := dstOff + x*4
-					img.Pix[o] = min(floatToUint8(float32(clamp01(float64(cPlane[rowOff+x]))*kv)), av)
-					img.Pix[o+1] = min(floatToUint8(float32(clamp01(float64(mPlane[rowOff+x]))*kv)), av)
-					img.Pix[o+2] = min(floatToUint8(float32(clamp01(float64(yPlane[rowOff+x]))*kv)), av)
+					if af > 1e-6 {
+						kv := clamp01(float64(kPlane[rowOff+x]) / af)
+						img.Pix[o] = min(floatToUint8(float32(clamp01(float64(cPlane[rowOff+x]))*kv)), av)
+						img.Pix[o+1] = min(floatToUint8(float32(clamp01(float64(mPlane[rowOff+x]))*kv)), av)
+						img.Pix[o+2] = min(floatToUint8(float32(clamp01(float64(yPlane[rowOff+x]))*kv)), av)
+					}
 					img.Pix[o+3] = av
 				}
 			}

@@ -378,6 +378,7 @@ type GainMap struct {
 
 // GainMapMetadata 描述ISO/IEC 21496-1 HDR增益图元数据参数
 type GainMapMetadata struct {
+	MinimumVersion    uint16
 	Version           uint16
 	MultiChannel      bool
 	UseBaseColorSpace bool
@@ -391,6 +392,7 @@ type GainMapMetadata struct {
 }
 
 // ColorManagementSystem 定义外部色彩管理系统转换接口，用于处理CLUT或CMYK等复杂ICC配置
+// Transform将输入通道平面（前numColor个为主色通道）从源色彩配置转换至目标色彩配置，返回转换后的平面切片及是否完成转换
 type ColorManagementSystem interface {
 	Transform(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncoding, dstICC []byte, planes [][]float32, numColor int) ([][]float32, bool)
 }
@@ -476,7 +478,7 @@ type Diagnostic struct {
 // Workers限制并发Goroutine数量（零值自动按GOMAXPROCS选择），Limits指定输入、像素与内存上限，KeepOrientation为真时保留原始编码方向不旋转翻转
 // SkipPreview为真时跳过内嵌预览帧解码，RenderSpotColor为真时将专色通道叠加合成至主画面，Uncoalesced为真时输出未合成的原始图层或帧
 // UnpremultiplyAlpha为真时将预乘Alpha色彩还原为非预乘Alpha，AllowPartialFiles为真时允许容错解码截断或不完整码流，MaxPasses限制渐进帧最多解码Pass数，Downsampling按目标下采样倍率（2、4或8）提前停止解码
-// OutputColorEncoding、DisplayNits与CMS控制目标色彩空间转换、HDR色调映射及外部色彩管理系统，Warning接收非致命诊断回调
+// OutputColorEncoding、OutputICCProfile、DisplayNits与CMS控制目标色彩空间转换、目标ICC输出、HDR色调映射及外部色彩管理系统，Warning接收非致命诊断回调
 type DecodeOptions struct {
 	Workers             int
 	Limits              Limits
@@ -489,6 +491,7 @@ type DecodeOptions struct {
 	MaxPasses           int
 	Downsampling        uint32
 	OutputColorEncoding *ColorEncoding
+	OutputICCProfile    []byte
 	DisplayNits         float32
 	CMS                 ColorManagementSystem
 	Warning             func(Diagnostic)
@@ -522,7 +525,7 @@ type PatchSpec struct {
 // Format选择裸码流或容器封装（携带元数据或特定选项时自动封装为容器），Lossless、Modular、ModularXYB与ChromaSubsampling控制无损、Modular及色彩编码模式
 // Distance、AlphaDistance、Quality与Effort调节压缩质量与算力，Progressive、ProgressiveDC、UseLFFrame、CenterFirst与CenterPoint控制渐进解码与中心优先顺序
 // GroupSize、GroupSizeShift、Upsampling、ECUpsampling、AlreadyDownsampled、UpsamplingMode与UpsamplingWeights设置分组与上采样，DiscardInvisible与PremultiplyAlpha控制透明通道预处理
-// ColorEncoding、ICCProfile、ToneMapping、Preview、Splines与Patches配置色彩与编码特性，Level、Exif、Exifs、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，Workers与Limits限制并发和资源上限
+// ColorEncoding、ICCProfile、ToneMapping、Preview、Splines与Patches配置色彩与编码特性，Level、Exif、Exifs、ExifTIFFOffset、ExifTIFFOffsets、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、BrotliEffort、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，Workers与Limits限制并发和资源上限
 type EncodeOptions struct {
 	Format                Format
 	Lossless              bool
@@ -565,9 +568,11 @@ type EncodeOptions struct {
 	Exif                  []byte
 	Exifs                 [][]byte
 	ExifTIFFOffset        uint32
+	ExifTIFFOffsets       []uint32
 	XML                   [][]byte
 	JUMBF                 [][]byte
 	CompressMeta          bool
+	BrotliEffort          int
 	GainMap               *GainMap
 	ExtraBoxes            []Box
 	IncludeIndex          bool
@@ -578,12 +583,13 @@ type EncodeOptions struct {
 
 // JPEGTranscodeOptions 指定JPEG比特级无损转码为JXL容器的选项
 // UseCfL对4:4:4 JPEG启用色度亮度相关性预测压缩，SkipReconstruction省略jbrd重建盒仅输出无损像素转码流
-// CompressMeta控制是否使用Brotli压缩提取出的EXIF与XMP等元数据盒，ExtraBoxes附加自定义顶层容器盒，PartialCodestreamSize大于0时按分片写入jxlp盒
+// CompressMeta控制是否使用Brotli压缩提取出的EXIF与XMP元数据盒，BrotliEffort指定jbrd重建盒、压缩元数据盒及压缩扩展盒的Brotli压缩等级（0使用默认等级），ExtraBoxes附加自定义顶层容器盒，PartialCodestreamSize大于0时按分片写入jxlp盒
 // Workers限制VarDCT重建编码并发Goroutine数量（零值自动选择），Limits限制输入字节、像素数与工作内存上限
 type JPEGTranscodeOptions struct {
 	UseCfL                bool
 	SkipReconstruction    bool
 	CompressMeta          bool
+	BrotliEffort          int
 	ExtraBoxes            []Box
 	PartialCodestreamSize int
 	Workers               int
