@@ -1188,7 +1188,11 @@ func encodeVarDCTCore(
 // 入参: ctx 控制取消的Context, raster 输入光栅图像, hdr 码流头, fh 当前帧头, opts 编码选项, feat 帧全局特征配置
 // 返回: [][]byte 编码生成的帧分段字节列表, *vardctFrameData 编码过程中的VarDCT帧数据, error 编码错误
 func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamHeader, fh *frameHeader, opts EncodeOptions, feat *frameFeaturesEncode) ([][]byte, *vardctFrameData, error) {
-	w, h := raster.Width, raster.Height
+	colorRaster := raster
+	if fh.upsampling > 1 {
+		colorRaster = downsampleRasterColor(raster, int(fh.upsampling))
+	}
+	w, h := colorRaster.Width, colorRaster.Height
 	dist := distanceFromOptions(opts)
 	if dist < 0.01 {
 		dist = 0.01
@@ -1197,7 +1201,7 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 	if effort <= 0 {
 		effort = 7
 	}
-	xP, yP, bP := rasterToXYBPlanes(raster, hdr.colorEncoding, hdr.iccProfile, hdr.opsinMatrix, hdr.toneMapping.IntensityTarget)
+	xP, yP, bP := rasterToXYBPlanes(colorRaster, hdr.colorEncoding, hdr.iccProfile, hdr.opsinMatrix, hdr.toneMapping.IntensityTarget)
 	bw := (w + 7) / 8
 	bh := (h + 7) / 8
 	padW := bw * 8
@@ -1285,6 +1289,8 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 			cx, cy := 1, 1
 			if effort >= 5 {
 				switch {
+				case effort >= 8 && isFreeRect(bx, by, 8, 8) && blockRectVariance(padded[1], padW, bx*8, by*8, 64, 64) < 0.00004*dist:
+					dt, cx, cy = dct64x64, 8, 8
 				case isFreeRect(bx, by, 4, 4) && blockRectVariance(padded[1], padW, bx*8, by*8, 32, 32) < 0.00015*dist:
 					dt, cx, cy = dct32x32, 4, 4
 				case effort >= 7 && isFreeRect(bx, by, 4, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 32, 16) < 0.00025*dist:
@@ -1309,6 +1315,24 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 					dt = dct4x8
 				} else if vl+vr < v8*0.8 {
 					dt = dct8x4
+				} else if effort >= 9 {
+					q0 := blockRectVariance(padded[1], padW, bx*8, by*8, 4, 4)
+					q1 := blockRectVariance(padded[1], padW, bx*8+4, by*8, 4, 4)
+					q2 := blockRectVariance(padded[1], padW, bx*8, by*8+4, 4, 4)
+					q3 := blockRectVariance(padded[1], padW, bx*8+4, by*8+4, 4, 4)
+					qs := [4]float64{q0, q1, q2, q3}
+					maxQ := 0
+					sumQ := q0 + q1 + q2 + q3
+					for qi := 1; qi < 4; qi++ {
+						if qs[qi] > qs[maxQ] {
+							maxQ = qi
+						}
+					}
+					if qs[maxQ] > 0.02 && qs[maxQ] > sumQ*0.65 {
+						dt = uint8(dctAFV0 + maxQ)
+					} else if v8 > 0.09 {
+						dt = dct4x4
+					}
 				} else if v8 > 0.09 {
 					dt = dct4x4
 				}
@@ -1538,7 +1562,7 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 	var extraChans []modularChannel
 	var extraQuant []int32
 	if len(raster.ExtraChannels) > 0 {
-		allChans := rasterToModularChannels(raster, hdr.bitDepth)
+		allChans := rasterToModularChannels(raster, hdr.bitDepth, fh.upsampling, fh.ecUpsampling)
 		extraChans = allChans[raster.ColorChannels:]
 		extraQuant = computeExtraQuantSteps(raster.ExtraChannels, opts)
 	}
@@ -1611,7 +1635,7 @@ func encodeLFFrameFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *code
 		chans = append(chans, modularChannel{w: ew, h: eh, hshift: ds, vshift: ds, data: make([]int32, ew*eh)})
 	}
 	cfg := modularEncodeConfig{predictor: 5, useANS: true}
-	sections, err := encodeModularFrameSections(ctx, chans, cw, ch, lfFH.groupSizeShift, cfg, lfFH, hdr, nil, workers)
+	sections, err := encodeModularFrameSections(ctx, chans, cfg, lfFH, hdr, nil, workers)
 	if err != nil {
 		return nil, err
 	}

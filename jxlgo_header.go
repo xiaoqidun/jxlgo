@@ -1214,6 +1214,9 @@ func writeCodestreamHeader(bw *bitWriter, hdr *codestreamHeader) error {
 		}
 	}
 	if ce.WantICC {
+		if len(hdr.iccProfile) == 0 {
+			return formatErr("header", "WantICC set without ICC profile")
+		}
 		if err := encodeICCProfile(bw, hdr.iccProfile); err != nil {
 			return err
 		}

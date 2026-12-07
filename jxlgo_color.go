@@ -663,6 +663,8 @@ func applyTransferOETF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 					r *= s
 					g *= s
 					b *= s
+				} else {
+					r, g, b = 0, 0, 0
 				}
 				rPlane[i] = float32(linearToHLGChannel(r))
 				gPlane[i] = float32(linearToHLGChannel(g))
@@ -674,6 +676,8 @@ func applyTransferOETF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 			v := float64(rPlane[i])
 			if v > 1e-12 {
 				v = math.Pow(v, invGamma)
+			} else {
+				v = 0
 			}
 			rPlane[i] = float32(linearToHLGChannel(v))
 		}

@@ -263,6 +263,13 @@ type OpsinInverseMatrix struct {
 	QuantBiasNumerator float32
 }
 
+// UpsamplingWeights 描述码流头中的自定义2x、4x与8x上采样滤波器权重
+type UpsamplingWeights struct {
+	Up2 [15]float32
+	Up4 [55]float32
+	Up8 [210]float32
+}
+
 // AnimationHeader 描述动画时基与循环次数
 type AnimationHeader struct {
 	TPSNumerator   uint32
@@ -363,6 +370,7 @@ type Info struct {
 	ICCProfile         []byte
 	ToneMapping        ToneMapping
 	OpsinInverseMatrix OpsinInverseMatrix
+	UpsamplingWeights  *UpsamplingWeights
 	ExtraChannels      []ExtraChannelInfo
 	HavePreview        bool
 	Preview            PreviewHeader
@@ -457,7 +465,7 @@ type PatchSpec struct {
 
 // EncodeOptions 指定图像编码模式、质量、封装格式与元数据配置
 // Format选择裸码流或容器封装（携带元数据或特定选项时自动封装为容器），Lossless与Modular控制无损及Modular编码，Distance、AlphaDistance、Quality与Effort调节压缩质量与算力
-// Progressive与CenterFirst控制渐进Pass与中心优先分组顺序，GroupSize、GroupSizeShift与Upsampling设置分组与上采样，ColorEncoding、ICCProfile、ToneMapping、Preview、Splines、Patches与UseLFFrame配置色彩与编码特性
+// Progressive与CenterFirst控制渐进Pass与中心优先分组顺序，GroupSize、GroupSizeShift、Upsampling、ECUpsampling与UpsamplingWeights设置分组与上采样，ColorEncoding、ICCProfile、ToneMapping、Preview、Splines、Patches与UseLFFrame配置色彩与编码特性
 // Level指定jxll档次，Exif、Exifs、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，Workers与Limits限制并发和资源上限
 type EncodeOptions struct {
 	Format                Format
@@ -471,6 +479,8 @@ type EncodeOptions struct {
 	GroupSize             int
 	GroupSizeShift        int
 	Upsampling            uint32
+	ECUpsampling          []uint32
+	UpsamplingWeights     *UpsamplingWeights
 	BitDepth              BitDepth
 	Orientation           Orientation
 	IntrinsicWidth        int
@@ -513,16 +523,18 @@ type JPEGTranscodeOptions struct {
 	Limits                Limits
 }
 
-// Frame 表示动画或多图层图像中的单帧数据与时序
+// Frame 表示动画或多图层图像中的单帧数据、时序与混合配置
 type Frame struct {
-	Raster   *Raster
-	Image    image.Image
-	Duration uint32
-	Timecode uint32
-	Name     string
-	Blend    BlendingInfo
-	X0       int
-	Y0       int
+	Raster          *Raster
+	Image           image.Image
+	Duration        uint32
+	Timecode        uint32
+	Name            string
+	Blend           BlendingInfo
+	ECBlend         []BlendingInfo
+	SaveAsReference uint8
+	X0              int
+	Y0              int
 }
 
 // Animation 表示完整的多帧JXL动画序列

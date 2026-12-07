@@ -150,6 +150,14 @@ func newDecoderFromBytes(ctx context.Context, data []byte, opts DecodeOptions) (
 			intrW, intrH = intrH, intrW
 		}
 	}
+	var upWeights *UpsamplingWeights
+	if hdr.up2Weights != defaultUp2Weights || hdr.up4Weights != defaultUp4Weights || hdr.up8Weights != defaultUp8Weights {
+		upWeights = &UpsamplingWeights{
+			Up2: hdr.up2Weights,
+			Up4: hdr.up4Weights,
+			Up8: hdr.up8Weights,
+		}
+	}
 	info := Info{
 		Format:             pc.format,
 		Level:              pc.level,
@@ -167,6 +175,7 @@ func newDecoderFromBytes(ctx context.Context, data []byte, opts DecodeOptions) (
 		ICCProfile:         append([]byte(nil), hdr.iccProfile...),
 		ToneMapping:        hdr.toneMapping,
 		OpsinInverseMatrix: hdr.opsinMatrix,
+		UpsamplingWeights:  upWeights,
 		ExtraChannels:      append([]ExtraChannelInfo(nil), hdr.extraChannels...),
 		HavePreview:        hdr.havePreview,
 		Preview:            hdr.preview,
@@ -653,14 +662,16 @@ func decodeCodestreamFramesStream(ctx context.Context, data []byte, hdr *codestr
 				img = raster.Image()
 			}
 			if err := fn(Frame{
-				Raster:   raster,
-				Image:    img,
-				Duration: fh.duration,
-				Timecode: fh.timecode,
-				Name:     fh.name,
-				Blend:    fh.blendingInfo,
-				X0:       int(fh.x0),
-				Y0:       int(fh.y0),
+				Raster:          raster,
+				Image:           img,
+				Duration:        fh.duration,
+				Timecode:        fh.timecode,
+				Name:            fh.name,
+				Blend:           fh.blendingInfo,
+				ECBlend:         append([]BlendingInfo(nil), fh.ecBlendingInfo...),
+				SaveAsReference: fh.saveAsReference,
+				X0:              int(fh.x0),
+				Y0:              int(fh.y0),
 			}); err != nil {
 				return err
 			}
@@ -1196,6 +1207,10 @@ func decodeSingleFrame(
 // 返回: Info 深拷贝后的独立副本
 func cloneInfo(info Info) Info {
 	cp := info
+	if info.UpsamplingWeights != nil {
+		uw := *info.UpsamplingWeights
+		cp.UpsamplingWeights = &uw
+	}
 	if info.ICCProfile != nil {
 		cp.ICCProfile = append([]byte(nil), info.ICCProfile...)
 	}

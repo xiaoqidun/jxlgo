@@ -138,6 +138,7 @@ type wpState struct {
 // modularEncodeConfig 表示Modular子流编码时启用的变换、预测、量化与熵编码开关配置
 type modularEncodeConfig struct {
 	useRCT         bool
+	autoRCT        bool
 	usePalette     bool
 	useSqueeze     bool
 	useWP          bool
@@ -1803,27 +1804,124 @@ func floatToModularInt(v float32, bd BitDepth) int32 {
 	return signExtend((sign << (bps - 1)) | (uint32(e) << mantBits) | m)
 }
 
-// forwardRCTYCoCg 对RGB三通道执行可逆YCoCg正变换
-// 入参: r 红色通道样本, g 绿色通道样本, b 蓝色通道样本
-// 返回: []int32 变换后的Y亮度通道, []int32 变换后的Co色度通道, []int32 变换后的Cg色度通道
-func forwardRCTYCoCg(r, g, b []int32) ([]int32, []int32, []int32) {
-	n := len(r)
-	yCh := make([]int32, n)
-	coCh := make([]int32, n)
-	cgCh := make([]int32, n)
-	for i := range n {
-		rv := int64(r[i])
-		gv := int64(g[i])
-		bv := int64(b[i])
-		co := rv - bv
-		t := bv + (co >> 1)
-		cg := gv - t
-		y := t + (cg >> 1)
-		yCh[i] = int32(y)
-		coCh[i] = int32(co)
-		cgCh[i] = int32(cg)
+// rctForwardPixel 按指定类型与通道置换索引对单个像素三通道执行可逆颜色正变换
+// 入参: r 首个通道值, g 第二通道值, b 第三通道值, typ RCT子类型（0至6）, i0 首置换索引, i1 次置换索引, i2 末置换索引
+// 返回: int64 变换后的第0分量, int64 变换后的第1分量, int64 变换后的第2分量
+func rctForwardPixel(r, g, b int64, typ, i0, i1, i2 int) (int64, int64, int64) {
+	v := [3]int64{r, g, b}
+	d, e, f := v[i0], v[i1], v[i2]
+	if typ == 6 {
+		bv := d - f
+		tmp := f + (bv >> 1)
+		c := e - tmp
+		return tmp + (c >> 1), bv, c
 	}
-	return yCh, coCh, cgCh
+	c := f
+	if typ&1 != 0 {
+		c = f - d
+	}
+	bv := e
+	switch typ >> 1 {
+	case 1:
+		bv = e - d
+	case 2:
+		bv = e - ((d + f) >> 1)
+	}
+	return d, bv, c
+}
+
+// forwardRCT 对三通道执行指定编号的JXL可逆颜色正变换（0至41）
+// 入参: r 首个通道样本, g 第二通道样本, b 第三通道样本, rctType RCT变换编号（0至41）
+// 返回: []int32 变换后的第0通道, []int32 变换后的第1通道, []int32 变换后的第2通道
+func forwardRCT(r, g, b []int32, rctType int) ([]int32, []int32, []int32) {
+	n := len(r)
+	c0 := make([]int32, n)
+	c1 := make([]int32, n)
+	c2 := make([]int32, n)
+	if rctType <= 0 || rctType >= 42 {
+		copy(c0, r)
+		copy(c1, g)
+		copy(c2, b)
+		return c0, c1, c2
+	}
+	perm := rctType / 7
+	typ := rctType % 7
+	i0 := perm % 3
+	i1 := (perm + 1 + perm/3) % 3
+	i2 := (perm + 2 - perm/3) % 3
+	for i := range n {
+		a, bv, c := rctForwardPixel(int64(r[i]), int64(g[i]), int64(b[i]), typ, i0, i1, i2)
+		c0[i] = int32(a)
+		c1[i] = int32(bv)
+		c2[i] = int32(c)
+	}
+	return c0, c1, c2
+}
+
+// selectBestRCT 通过采样评估候选可逆颜色变换的邻域梯度残差能量并选出最优RCT编号
+// 入参: r 首个通道样本, g 第二通道样本, b 第三通道样本, w 通道宽度, h 通道高度
+// 返回: int 最优RCT变换编号（0表示不应用RCT）
+func selectBestRCT(r, g, b []int32, w, h int) int {
+	cands := [8]int{0, 6, 3, 10, 17, 5, 12, 19}
+	stride := 1
+	if w*h > 4096 {
+		stride = max(1, int(math.Sqrt(float64(w*h)/4096.0)))
+	}
+	bestType := 0
+	bestCost := int64(math.MaxInt64)
+	for _, rt := range cands {
+		perm := rt / 7
+		typ := rt % 7
+		i0 := perm % 3
+		i1 := (perm + 1 + perm/3) % 3
+		i2 := (perm + 2 - perm/3) % 3
+		var cost int64
+		for y := 0; y < h; y += stride {
+			row := y * w
+			for x := 0; x < w; x += stride {
+				idx := row + x
+				a, bv, c := rctForwardPixel(int64(r[idx]), int64(g[idx]), int64(b[idx]), typ, i0, i1, i2)
+				if x > 0 {
+					wa, wb, wc := rctForwardPixel(int64(r[idx-1]), int64(g[idx-1]), int64(b[idx-1]), typ, i0, i1, i2)
+					cost += abs64(a-wa) + abs64(bv-wb) + abs64(c-wc)
+				}
+				if y > 0 {
+					na, nb, nc := rctForwardPixel(int64(r[idx-w]), int64(g[idx-w]), int64(b[idx-w]), typ, i0, i1, i2)
+					cost += abs64(a-na) + abs64(bv-nb) + abs64(c-nc)
+				}
+			}
+		}
+		if cost < bestCost {
+			bestCost = cost
+			bestType = rt
+		}
+	}
+	return bestType
+}
+
+// applyForwardRCT 在前三通道同尺寸同移位时选择并就地应用可逆颜色正变换
+// 入参: mi 待变换的Modular图像, autoRCT 是否自动优选最优RCT编号
+// 返回: modularTransform 应用的RCT变换描述, bool 是否实际执行了非恒等RCT变换
+func applyForwardRCT(mi *modularImage, autoRCT bool) (modularTransform, bool) {
+	if len(mi.channels) < 3 ||
+		mi.channels[0].w != mi.channels[1].w || mi.channels[0].h != mi.channels[1].h ||
+		mi.channels[0].w != mi.channels[2].w || mi.channels[0].h != mi.channels[2].h ||
+		mi.channels[0].hshift != mi.channels[1].hshift || mi.channels[0].vshift != mi.channels[1].vshift ||
+		mi.channels[0].hshift != mi.channels[2].hshift || mi.channels[0].vshift != mi.channels[2].vshift {
+		return modularTransform{}, false
+	}
+	rctType := 6
+	if autoRCT {
+		rctType = selectBestRCT(mi.channels[0].data, mi.channels[1].data, mi.channels[2].data, mi.channels[0].w, mi.channels[0].h)
+	}
+	if rctType == 0 {
+		return modularTransform{}, false
+	}
+	c0, c1, c2 := forwardRCT(mi.channels[0].data, mi.channels[1].data, mi.channels[2].data, rctType)
+	mi.channels[0].data = c0
+	mi.channels[1].data = c1
+	mi.channels[2].data = c2
+	return modularTransform{id: modTransformRCT, beginC: 0, rctType: rctType}, true
 }
 
 // horizFSqueeze 对单通道执行水平方向Squeeze正向小波分解
@@ -2209,54 +2307,10 @@ func writeModularTransform(bw *bitWriter, tr modularTransform) error {
 	return nil
 }
 
-// encodeModularSubstreamEx 按完整编码配置对通道执行正向变换、预测残差量化及熵编码并写入子流
-// 入参: bw 目标位写入器, channels 待编码Modular通道列表, cfg Modular编码配置
+// encodeModularChannelsBody 写入Modular子流头、变换序列、决策树与前numCh个通道的预测残差熵流
+// 入参: bw 目标位写入器, mi 已应用正向变换的Modular图像, transforms 待写入的变换序列, numCh 需在当前子流编码的通道数量, rootCount Squeeze分解前的原始通道数, usedPalette 是否应用了调色板变换, usedSqueeze 是否应用了Squeeze变换, cfg Modular编码配置
 // 返回: error 编码或写入错误
-func encodeModularSubstreamEx(bw *bitWriter, channels []modularChannel, cfg modularEncodeConfig) error {
-	if len(channels) == 0 {
-		return nil
-	}
-	mi := &modularImage{
-		channels: make([]modularChannel, len(channels)),
-		wp:       defaultWPParams(),
-	}
-	for i, ch := range channels {
-		cp := make([]int32, len(ch.data))
-		copy(cp, ch.data)
-		mi.channels[i] = modularChannel{w: ch.w, h: ch.h, hshift: ch.hshift, vshift: ch.vshift, data: cp}
-	}
-	quantActive := false
-	for _, q := range cfg.quantSteps {
-		if q > 1 {
-			quantActive = true
-			break
-		}
-	}
-	var transforms []modularTransform
-	usedPalette := false
-	if cfg.usePalette && !quantActive {
-		if palCh, idxCh, tr, ok := tryForwardPalette(mi.channels, 256); ok {
-			mi.nbMetaChannels = 1
-			mi.channels = []modularChannel{palCh, idxCh}
-			transforms = append(transforms, tr)
-			usedPalette = true
-		}
-	}
-	if !usedPalette && cfg.useRCT && len(mi.channels) >= 3 &&
-		mi.channels[0].w == mi.channels[1].w && mi.channels[0].h == mi.channels[1].h &&
-		mi.channels[0].w == mi.channels[2].w && mi.channels[0].h == mi.channels[2].h {
-		yCh, coCh, cgCh := forwardRCTYCoCg(mi.channels[0].data, mi.channels[1].data, mi.channels[2].data)
-		mi.channels[0].data = yCh
-		mi.channels[1].data = coCh
-		mi.channels[2].data = cgCh
-		transforms = append(transforms, modularTransform{id: modTransformRCT, beginC: 0, rctType: 6})
-	}
-	usedSqueeze := false
-	if cfg.useSqueeze && !usedPalette && len(mi.channels) > mi.nbMetaChannels && (mi.channels[mi.nbMetaChannels].w > 8 || mi.channels[mi.nbMetaChannels].h > 8) {
-		applyForwardDefaultSqueeze(mi)
-		transforms = append(transforms, modularTransform{id: modTransformSqueeze})
-		usedSqueeze = true
-	}
+func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []modularTransform, numCh, rootCount int, usedPalette, usedSqueeze bool, cfg modularEncodeConfig) error {
 	bw.writeBool(false)
 	bw.writeBool(true)
 	if err := bw.writeU32(uint32(len(transforms)), 0, 0, 1, 0, 2, 4, 18, 8); err != nil {
@@ -2267,7 +2321,18 @@ func encodeModularSubstreamEx(bw *bitWriter, channels []modularChannel, cfg modu
 			return err
 		}
 	}
-	numCh := len(mi.channels)
+	if numCh <= 0 {
+		encodeModularSingleTree(bw, cfg.predictor)
+		encodeEntropyStreamPrefix(bw, 1, nil, []uint8{0}, nil)
+		return nil
+	}
+	quantActive := false
+	for _, q := range cfg.quantSteps {
+		if q > 1 {
+			quantActive = true
+			break
+		}
+	}
 	preds := make([]uint8, numCh)
 	qSteps := make([]int32, numCh)
 	for i := range numCh {
@@ -2277,7 +2342,7 @@ func encodeModularSubstreamEx(bw *bitWriter, channels []modularChannel, cfg modu
 			continue
 		}
 		if usedSqueeze {
-			if i == mi.nbMetaChannels {
+			if i < mi.nbMetaChannels+rootCount {
 				preds[i] = 5
 			} else {
 				preds[i] = 0
@@ -2320,7 +2385,8 @@ func encodeModularSubstreamEx(bw *bitWriter, channels []modularChannel, cfg modu
 	}
 	totalPix := 0
 	maxW := uint32(0)
-	for _, ch := range mi.channels {
+	for i := range numCh {
+		ch := &mi.channels[i]
 		totalPix += ch.w * ch.h
 		if uint32(ch.w) > maxW {
 			maxW = uint32(ch.w)
@@ -2422,6 +2488,54 @@ func encodeModularSubstreamEx(bw *bitWriter, channels []modularChannel, cfg modu
 	}
 	encodeEntropyStreamPrefix(bw, numLeaves, tokens, clusters, configs)
 	return nil
+}
+
+// encodeModularSubstreamEx 按完整编码配置对通道执行正向变换、预测残差量化及熵编码并写入子流
+// 入参: bw 目标位写入器, channels 待编码Modular通道列表, cfg Modular编码配置
+// 返回: error 编码或写入错误
+func encodeModularSubstreamEx(bw *bitWriter, channels []modularChannel, cfg modularEncodeConfig) error {
+	if len(channels) == 0 {
+		return nil
+	}
+	mi := &modularImage{
+		channels: make([]modularChannel, len(channels)),
+		wp:       defaultWPParams(),
+	}
+	for i, ch := range channels {
+		cp := make([]int32, len(ch.data))
+		copy(cp, ch.data)
+		mi.channels[i] = modularChannel{w: ch.w, h: ch.h, hshift: ch.hshift, vshift: ch.vshift, data: cp}
+	}
+	quantActive := false
+	for _, q := range cfg.quantSteps {
+		if q > 1 {
+			quantActive = true
+			break
+		}
+	}
+	var transforms []modularTransform
+	usedPalette := false
+	if cfg.usePalette && !quantActive {
+		if palCh, idxCh, tr, ok := tryForwardPalette(mi.channels, 256); ok {
+			mi.nbMetaChannels = 1
+			mi.channels = []modularChannel{palCh, idxCh}
+			transforms = append(transforms, tr)
+			usedPalette = true
+		}
+	}
+	if !usedPalette && cfg.useRCT {
+		if tr, ok := applyForwardRCT(mi, cfg.autoRCT); ok {
+			transforms = append(transforms, tr)
+		}
+	}
+	rootCount := len(mi.channels) - mi.nbMetaChannels
+	usedSqueeze := false
+	if cfg.useSqueeze && !usedPalette && len(mi.channels) > mi.nbMetaChannels && (mi.channels[mi.nbMetaChannels].w > 8 || mi.channels[mi.nbMetaChannels].h > 8) {
+		applyForwardDefaultSqueeze(mi)
+		transforms = append(transforms, modularTransform{id: modTransformSqueeze})
+		usedSqueeze = true
+	}
+	return encodeModularChannelsBody(bw, mi, transforms, len(mi.channels), rootCount, usedPalette, usedSqueeze, cfg)
 }
 
 // encodeModularSubstream 使用简化参数调用encodeModularSubstreamEx编码Modular子流
