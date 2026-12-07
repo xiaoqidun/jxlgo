@@ -14,6 +14,8 @@
 
 package jxlgo
 
+import "math"
+
 // frameHeader 保存解码后的JXL帧头全部控制字段与派生状态标志
 type frameHeader struct {
 	frameType       FrameType
@@ -48,16 +50,14 @@ type frameHeader struct {
 	canReference    bool
 }
 
-// frameTOC 保存帧目录中的分段置换表、各分段字节大小、偏移及总长度
+// frameTOC 保存帧目录中各分段字节大小、偏移及总长度
 type frameTOC struct {
-	permuted bool
-	perm     []int
 	sizes    []uint32
 	offsets  []uint64
 	totalLen uint64
 }
 
-// defaultRestorationFilter 返回ISO/IEC 18181-1规定的默认恢复滤波器参数
+// defaultRestorationFilter 返回ISO/IEC 18181-1 Table F.12规定的默认恢复滤波器参数
 // 返回: RestorationFilter 默认恢复滤波器配置
 func defaultRestorationFilter() RestorationFilter {
 	return RestorationFilter{
@@ -111,6 +111,9 @@ func readRestorationFilter(br *bitReader, encoding Encoding) (RestorationFilter,
 				if err != nil {
 					return rf, err
 				}
+				if math.Abs(1.0+4.0*float64(rf.GabWeights[c][0])+4.0*float64(rf.GabWeights[c][1])) < 1e-6 {
+					return rf, formatErr("frame", "degenerate gaborish weights")
+				}
 			}
 		}
 	}
@@ -131,6 +134,9 @@ func readRestorationFilter(br *bitReader, encoding Encoding) (RestorationFilter,
 					if err != nil {
 						return rf, err
 					}
+					if rf.EPFSharpLUT[i] < 0 {
+						return rf, formatErr("frame", "negative EPF sharp LUT entry")
+					}
 				}
 			}
 		}
@@ -143,6 +149,9 @@ func readRestorationFilter(br *bitReader, encoding Encoding) (RestorationFilter,
 				rf.EPFChannelScale[i], err = br.readF16()
 				if err != nil {
 					return rf, err
+				}
+				if rf.EPFChannelScale[i] < 0 {
+					return rf, formatErr("frame", "negative EPF channel scale")
 				}
 			}
 			if _, err := br.readBits(32); err != nil {
@@ -172,11 +181,17 @@ func readRestorationFilter(br *bitReader, encoding Encoding) (RestorationFilter,
 			if err != nil {
 				return rf, err
 			}
+			if rf.EPFQuantMul < 0 || rf.EPFPass0Scale < 0 || rf.EPFPass2Scale < 0 || rf.EPFBorderSADMul < 0 {
+				return rf, formatErr("frame", "negative EPF sigma parameter")
+			}
 		}
 		if encoding == EncodingModular {
 			rf.EPFSigmaModular, err = br.readF16()
 			if err != nil {
 				return rf, err
+			}
+			if rf.EPFSigmaModular < 0 {
+				return rf, formatErr("frame", "negative EPF modular sigma")
 			}
 		}
 	}
@@ -186,46 +201,43 @@ func readRestorationFilter(br *bitReader, encoding Encoding) (RestorationFilter,
 	return rf, nil
 }
 
-// readBlendingInfo 从位流解析主通道或扩展通道的帧混合配置并更新画布重置状态
-// 入参: br 位流读取器, numExtra 扩展通道数量, fullFrame 当前帧是否覆盖整个画布, isMain 是否为主颜色通道混合配置, resetsCanvas 当前画布重置标志
-// 返回: BlendingInfo 解析得到的混合配置, bool 更新后的画布重置标志, error 位流读取或格式错误
-func readBlendingInfo(br *bitReader, numExtra int, fullFrame, isMain, resetsCanvas bool) (BlendingInfo, bool, error) {
+// readBlendingInfo 从位流解析主通道或扩展通道的帧混合配置
+// 入参: br 位流读取器, numExtra 扩展通道数量, fullFrame 当前帧是否覆盖整个画布
+// 返回: BlendingInfo 解析得到的混合配置, error 位流读取或格式错误
+func readBlendingInfo(br *bitReader, numExtra int, fullFrame bool) (BlendingInfo, error) {
 	var bi BlendingInfo
 	mode, err := br.readU32(0, 0, 1, 0, 2, 0, 3, 2)
 	if err != nil {
-		return bi, resetsCanvas, err
+		return bi, err
 	}
 	if mode > 4 {
-		return bi, resetsCanvas, formatErrf("frame", "invalid blend mode %d", mode)
+		return bi, formatErrf("frame", "invalid blend mode %d", mode)
 	}
 	bi.Mode = BlendMode(mode)
-	if isMain {
-		resetsCanvas = fullFrame && bi.Mode == BlendReplace
-	}
 	extra := numExtra > 0
 	if extra && (bi.Mode == BlendBlend || bi.Mode == BlendMulAdd) {
 		bi.AlphaChannel, err = br.readU32(0, 0, 1, 0, 2, 0, 3, 3)
 		if err != nil {
-			return bi, resetsCanvas, err
+			return bi, err
 		}
 		if int(bi.AlphaChannel) >= numExtra {
-			return bi, resetsCanvas, formatErr("frame", "blend alpha channel out of range")
+			return bi, formatErr("frame", "blend alpha channel out of range")
 		}
 	}
 	if (extra && (bi.Mode == BlendBlend || bi.Mode == BlendMulAdd)) || bi.Mode == BlendMul {
 		bi.Clamp, err = br.readBool()
 		if err != nil {
-			return bi, resetsCanvas, err
+			return bi, err
 		}
 	}
-	if !resetsCanvas {
+	if !fullFrame || bi.Mode != BlendReplace {
 		src, err := br.readBits(2)
 		if err != nil {
-			return bi, resetsCanvas, err
+			return bi, err
 		}
 		bi.Source = uint8(src)
 	}
-	return bi, resetsCanvas, nil
+	return bi, nil
 }
 
 // readPassesInfo 从位流解析渐进编码的Pass数量、位移及下采样配置
@@ -245,8 +257,8 @@ func readPassesInfo(br *bitReader) (PassesInfo, error) {
 	if err != nil {
 		return p, err
 	}
-	if p.NumDS >= p.NumPasses {
-		return p, formatErr("frame", "num_ds >= num_passes")
+	if p.NumDS > p.NumPasses {
+		return p, formatErr("frame", "num_ds > num_passes")
 	}
 	p.Shift = make([]uint8, p.NumPasses)
 	for i := range p.NumPasses - 1 {
@@ -263,6 +275,9 @@ func readPassesInfo(br *bitReader) (PassesInfo, error) {
 			if err != nil {
 				return p, err
 			}
+			if i > 0 && p.Downsample[i] > p.Downsample[i-1] {
+				return p, formatErr("frame", "non-decreasing pass downsample")
+			}
 		}
 		p.LastPass = make([]uint32, p.NumDS)
 		for i := range p.NumDS {
@@ -272,6 +287,9 @@ func readPassesInfo(br *bitReader) (PassesInfo, error) {
 			}
 			if p.LastPass[i] >= p.NumPasses {
 				return p, formatErr("frame", "last_pass >= num_passes")
+			}
+			if i > 0 && p.LastPass[i] <= p.LastPass[i-1] {
+				return p, formatErr("frame", "non-increasing last_pass")
 			}
 		}
 	}
@@ -343,6 +361,16 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 		return nil, err
 	}
 	fh.flags = FrameFlags(flags)
+	const validFrameFlags = FlagNoise | FlagPatches | FlagSplines | FlagUseLFFrame | FlagSkipAdaptiveLFSmoothing
+	if fh.flags&^validFrameFlags != 0 {
+		return nil, unsupportedErr("frame", "unsupported frame flags")
+	}
+	if !hdr.xybEncoded && (fh.flags&(FlagNoise|FlagSplines)) != 0 {
+		return nil, formatErr("frame", "noise and splines require XYB encoding")
+	}
+	if fh.frameType == FrameLF && (fh.flags&(FlagNoise|FlagPatches|FlagSplines)) != 0 {
+		return nil, formatErr("frame", "LF frame forbids noise, patches and splines")
+	}
 	if !hdr.xybEncoded {
 		fh.doYCbCr, err = br.readBool()
 		if err != nil {
@@ -363,10 +391,16 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 		if err != nil {
 			return nil, err
 		}
+		if fh.frameType == FrameLF && fh.upsampling != 1 {
+			return nil, formatErr("frame", "LF frame must use upsampling 1")
+		}
 		for i := range numExtra {
 			fh.ecUpsampling[i], err = br.readU32(1, 0, 2, 0, 4, 0, 8, 0)
 			if err != nil {
 				return nil, err
+			}
+			if (uint64(fh.ecUpsampling[i]) << hdr.extraChannels[i].DimShift) < uint64(fh.upsampling) {
+				return nil, formatErr("frame", "extra channel effective upsampling less than colour upsampling")
 			}
 		}
 	}
@@ -440,12 +474,13 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 	fh.fullFrame = !fh.haveCrop || (fh.x0 <= 0 && fh.y0 <= 0 && int64(fh.x0)+int64(fh.width) >= int64(imgW) && int64(fh.y0)+int64(fh.height) >= int64(imgH))
 	fh.isLast = fh.frameType == FrameRegular
 	if fh.normalFrame {
-		fh.blendingInfo, fh.resetsCanvas, err = readBlendingInfo(br, numExtra, fh.fullFrame, true, false)
+		fh.blendingInfo, err = readBlendingInfo(br, numExtra, fh.fullFrame)
 		if err != nil {
 			return nil, err
 		}
+		fh.resetsCanvas = fh.fullFrame && fh.blendingInfo.Mode == BlendReplace
 		for i := range numExtra {
-			fh.ecBlendingInfo[i], _, err = readBlendingInfo(br, numExtra, fh.fullFrame, false, fh.resetsCanvas)
+			fh.ecBlendingInfo[i], err = readBlendingInfo(br, numExtra, fh.fullFrame)
 			if err != nil {
 				return nil, err
 			}
@@ -619,23 +654,22 @@ func readFrameTOC(br *bitReader, numSections int) (*frameTOC, error) {
 		return nil, err
 	}
 	toc := &frameTOC{
-		permuted: permuted,
-		sizes:    make([]uint32, numSections),
-		offsets:  make([]uint64, numSections),
+		sizes:   make([]uint32, numSections),
+		offsets: make([]uint64, numSections),
 	}
+	var perm []int
 	if permuted {
 		ed, err := newEntropyDecoder(br, 8)
 		if err != nil {
 			return nil, err
 		}
-		perm, err := readPermutation(br, ed, numSections, 0)
+		perm, err = readPermutation(br, ed, numSections, 0)
 		if err != nil {
 			return nil, err
 		}
 		if err := ed.checkFinalState(); err != nil {
 			return nil, err
 		}
-		toc.perm = perm
 	}
 	if err := br.zeroPadToByte(); err != nil {
 		return nil, err
@@ -655,7 +689,7 @@ func readFrameTOC(br *bitReader, numSections int) (*frameTOC, error) {
 	toc.totalLen = sum
 	if permuted {
 		for i := range numSections {
-			p := toc.perm[i]
+			p := perm[i]
 			toc.offsets[i] = rawOffsets[p]
 			toc.sizes[i] = rawSizes[p]
 		}

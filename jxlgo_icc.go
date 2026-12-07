@@ -194,8 +194,8 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 	if err != nil {
 		return nil, formatErr("icc", "invalid ICC output size")
 	}
-	if outSize64 > uint64(int(^uint(0)>>1)) {
-		return nil, formatErr("icc", "decoded ICC size overflow")
+	if outSize64 == 0 || outSize64 > 0xffffffff || outSize64 > uint64(int(^uint(0)>>1)) {
+		return nil, formatErr("icc", "invalid ICC output size")
 	}
 	if err := checkLimitsMemory(limits, outSize64, "decoded ICC profile"); err != nil {
 		return nil, err
@@ -237,15 +237,24 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 		cmdPos += n
 		if v != 0 {
 			numTags := v - 1
+			if outSize < 132 || numTags > 0xffffffff || numTags > uint64(outSize-132)/12 {
+				return nil, formatErr("icc", "ICC tag count exceeds output_size")
+			}
 			out = binary.BigEndian.AppendUint32(out, uint32(numTags))
 			prevTagStart := numTags*12 + 128
 			prevTagSize := uint64(0)
+			emitted := uint64(0)
+			terminated := false
 			for cmdPos < len(cmds) {
 				cmd := cmds[cmdPos]
 				cmdPos++
+				if cmd == 0 {
+					terminated = true
+					break
+				}
 				tagcode := cmd & 63
 				if tagcode == 0 {
-					break
+					return nil, formatErr("icc", "invalid ICC tag terminator flags")
 				}
 				var tag [4]byte
 				switch {
@@ -286,11 +295,15 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 					cmdPos += n
 					tagSize = ts
 				}
+				if tagStart > 0xffffffff || tagSize > 0xffffffff {
+					return nil, formatErr("icc", "ICC tag offset or size overflows uint32")
+				}
 				prevTagStart = tagStart
 				prevTagSize = tagSize
 				out = append(out, tag[:]...)
 				out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
 				out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+				emitted++
 				if tagcode == 2 {
 					out = append(out, 'g', 'T', 'R', 'C')
 					out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
@@ -298,17 +311,29 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 					out = append(out, 'b', 'T', 'R', 'C')
 					out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
 					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+					emitted += 2
 				} else if tagcode == 3 {
+					if tagSize > (0xffffffff-tagStart)/2 {
+						return nil, formatErr("icc", "ICC XYZ tag offsets overflow uint32")
+					}
 					out = append(out, 'g', 'X', 'Y', 'Z')
 					out = binary.BigEndian.AppendUint32(out, uint32(tagStart+tagSize))
 					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
 					out = append(out, 'b', 'X', 'Y', 'Z')
 					out = binary.BigEndian.AppendUint32(out, uint32(tagStart+2*tagSize))
 					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+					prevTagStart = tagStart + 2*tagSize
+					emitted += 2
 				}
-				if len(out) > outSize {
+				if len(out) > outSize || emitted > numTags {
 					return nil, formatErr("icc", "ICC tag list exceeds output_size")
 				}
+			}
+			if !terminated {
+				return nil, formatErr("icc", "missing ICC tag list terminator")
+			}
+			if emitted != numTags {
+				return nil, formatErr("icc", "ICC tag count mismatch")
 			}
 		}
 	}
@@ -350,6 +375,9 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 			}
 			flags := cmds[cmdPos]
 			cmdPos++
+			if flags&0xe0 != 0 {
+				return nil, formatErr("icc", "invalid ICC predict reserved flags")
+			}
 			width := int(flags&3) + 1
 			order := int(flags&12) >> 2
 			if width == 3 || order == 3 {
@@ -364,7 +392,7 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 				cmdPos += n
 				strideU = st
 			}
-			if strideU < uint64(width) || strideU > uint64(len(out))/4 || strideU*4 >= uint64(len(out)) {
+			if strideU < uint64(width) || strideU > uint64(len(out))/uint64(order+1) {
 				return nil, formatErr("icc", "invalid ICC predict stride bounds")
 			}
 			stride := int(strideU)
@@ -468,6 +496,9 @@ func findICCTypeCmd(b []byte) (byte, bool) {
 // 入参: bw 比特流写入器, icc 原始ICC配置文件字节
 // 返回: error 熵编码失败时返回错误
 func encodeICCProfile(bw *bitWriter, icc []byte) error {
+	if len(icc) == 0 || uint64(len(icc)) > 0xffffffff {
+		return formatErr("icc", "invalid ICC profile size")
+	}
 	outSize := uint64(len(icc))
 	var cmds []byte
 	var data []byte
@@ -536,7 +567,11 @@ func encodeICCProfile(bw *bitWriter, icc []byte) error {
 					if cmd&128 != 0 {
 						cmds = appendVarint(cmds, tSize)
 					}
-					prevStart = tStart
+					if tagcode == 3 {
+						prevStart = tStart + 2*tSize
+					} else {
+						prevStart = tStart
+					}
 					prevSize = tSize
 					ti += step
 				}

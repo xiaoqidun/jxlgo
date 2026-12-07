@@ -108,8 +108,8 @@ func (br *bitReader) readBits(n int) (uint64, error) {
 	if n == 0 {
 		return 0, nil
 	}
-	if n > 64 {
-		return 0, formatErr("bitstream", "readBits width exceeds 64")
+	if n < 0 || n > 64 {
+		return 0, formatErr("bitstream", "readBits width out of range")
 	}
 	if n <= 56 {
 		if br.bits < n {
@@ -169,6 +169,9 @@ func (br *bitReader) readU32(c0, b0, c1, b1, c2, b2, c3, b3 uint32) (uint32, err
 	v, err := br.readBits(int(b))
 	if err != nil {
 		return 0, err
+	}
+	if uint64(c)+v > math.MaxUint32 {
+		return 0, formatErr("bitstream", "U32 value overflows uint32")
 	}
 	return c + uint32(v), nil
 }
@@ -254,6 +257,9 @@ func (br *bitReader) readF16() (float32, error) {
 // zeroPadToByte 读取至下一个字节边界并校验填充比特全为零
 // 返回: error 填充非零或输入不足时返回错误
 func (br *bitReader) zeroPadToByte() error {
+	if err := br.checkOverrun(); err != nil {
+		return err
+	}
 	rem := br.bitPos() & 7
 	if rem == 0 {
 		return nil
@@ -272,6 +278,9 @@ func (br *bitReader) zeroPadToByte() error {
 // 入参: n 跳过的比特数
 // 返回: error 超出剩余比特时返回错误
 func (br *bitReader) skipBits(n uint64) error {
+	if err := br.checkOverrun(); err != nil {
+		return err
+	}
 	if n == 0 {
 		return nil
 	}
@@ -304,11 +313,17 @@ func (br *bitReader) byteOffset() int {
 // 入参: n 读取字节数
 // 返回: []byte 切片视图, error 未字节对齐或数据不足时返回错误
 func (br *bitReader) readBytesAligned(n int) ([]byte, error) {
+	if err := br.checkOverrun(); err != nil {
+		return nil, err
+	}
+	if n < 0 {
+		return nil, formatErr("bitstream", "negative byte read length")
+	}
 	if br.bitPos()&7 != 0 {
 		return nil, formatErr("bitstream", "unaligned byte read")
 	}
 	pos := br.byteOffset()
-	if pos+n > len(br.data) {
+	if n > len(br.data)-pos {
 		return nil, formatErr("bitstream", "unexpected end of bitstream")
 	}
 	out := br.data[pos : pos+n]
@@ -354,25 +369,56 @@ func f16ToF32(bits uint16) float32 {
 	return math.Float32frombits(sign | ((exp + 112) << 23) | (mant << 13))
 }
 
-// f32ToF16 将单精度float32按偶舍入转换为半精度浮点位模式，无穷大与溢出饱和至最大有限值
+// f32ToF16 将单精度float32按偶舍入转换为JXL头字段半精度浮点位模式，NaN归零且无穷大与溢出饱和至最大有限值
 // 入参: v 单精度浮点值
 // 返回: uint16 16位半精度浮点位模式
 func f32ToF16(v float32) uint16 {
+	return f32ToF16Bits(v, false)
+}
+
+// f32ToF16IEEE 将单精度float32按IEEE 754偶舍入规则转换为半精度浮点位模式并保留Inf与NaN
+// 入参: v 单精度浮点值
+// 返回: uint16 16位半精度浮点位模式
+func f32ToF16IEEE(v float32) uint16 {
+	return f32ToF16Bits(v, true)
+}
+
+// f32ToF16Bits 将单精度float32按偶舍入转换为16位半精度浮点位模式，ieee为真时保留Inf与NaN，否则NaN归零且溢出饱和至最大有限值
+// 入参: v 单精度浮点值, ieee 是否保留IEEE 754无穷大与NaN编码
+// 返回: uint16 16位半精度浮点位模式
+func f32ToF16Bits(v float32, ieee bool) uint16 {
 	bits := math.Float32bits(v)
 	sign := uint16((bits >> 16) & 0x8000)
 	exp := int((bits >> 23) & 0xff)
 	mant := bits & 0x7fffff
+	overflow := sign | 0x7bff
+	if ieee {
+		overflow = sign | 0x7c00
+	}
 	if exp == 0xff {
 		if mant != 0 {
-			return sign | 0x7e00
+			if !ieee {
+				return 0
+			}
+			hm := uint16(mant >> 13)
+			if hm == 0 {
+				hm = 0x200
+			}
+			return sign | 0x7c00 | hm
 		}
-		return sign | 0x7bff
+		return overflow
 	}
 	unbiased := exp - 127
 	if unbiased > 15 {
-		return sign | 0x7bff
+		return overflow
 	}
-	if unbiased < -24 {
+	if unbiased < -25 {
+		return sign
+	}
+	if unbiased == -25 {
+		if mant != 0 {
+			return sign | 1
+		}
 		return sign
 	}
 	if unbiased < -14 {
@@ -394,7 +440,7 @@ func f32ToF16(v float32) uint16 {
 			hMant = 0
 			hExp++
 			if hExp >= 31 {
-				return sign | 0x7bff
+				return overflow
 			}
 		}
 	}
@@ -560,23 +606,30 @@ func (bw *bitWriter) bytes() []byte {
 	return bw.data
 }
 
-// readVarint 从字节切片解码小端LEB128无符号变长整数（最多63位）
+// readVarint 从字节切片解码小端LEB128无符号变长整数（最多64位）
 // 入参: b 源字节切片
 // 返回: uint64 解码数值, int 消费字节数, error 数据截断或位宽超限时返回错误
 func readVarint(b []byte) (uint64, int, error) {
 	var val uint64
-	for shift := uint(0); shift <= 56; shift += 7 {
+	for shift := uint(0); shift <= 63; shift += 7 {
 		idx := int(shift / 7)
 		if idx >= len(b) {
 			return 0, 0, formatErr("varint", "unexpected end of data")
 		}
 		c := b[idx]
+		if shift == 63 {
+			if c > 1 {
+				return 0, 0, formatErr("varint", "varint exceeds 64 bits")
+			}
+			val |= uint64(c) << 63
+			return val, idx + 1, nil
+		}
 		val |= uint64(c&0x7f) << shift
 		if c < 0x80 {
 			return val, idx + 1, nil
 		}
 	}
-	return 0, 0, formatErr("varint", "varint exceeds 63 bits")
+	return 0, 0, formatErr("varint", "varint exceeds 64 bits")
 }
 
 // appendVarint 将无符号64位整数编码为小端LEB128变长字节并追加至目标切片

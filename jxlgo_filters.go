@@ -138,8 +138,8 @@ func applyJPEGUpsampling(planes [][]float32, ws, hs []int, jpegUp [3]uint8, targ
 	}
 }
 
-// applyGaborish 对前三通道就地应用3x3对称Gaborish去模糊卷积恢复滤波
-// 入参: planes 通道平面切片, w 平面宽度, h 平面高度, rf 恢复滤波器配置
+// applyGaborish 对三通道平面就地应用3x3对称Gaborish去模糊卷积恢复滤波
+// 入参: planes 三通道浮点平面切片, w 平面宽度, h 平面高度, rf 恢复滤波器配置
 func applyGaborish(planes [][]float32, w, h int, rf RestorationFilter) {
 	if !rf.Gaborish || len(planes) < 3 || w <= 0 || h <= 0 {
 		return
@@ -148,7 +148,11 @@ func applyGaborish(planes [][]float32, w, h int, rf RestorationFilter) {
 	for c := range 3 {
 		w1 := float64(rf.GabWeights[c][0])
 		w2 := float64(rf.GabWeights[c][1])
-		invSum := 1.0 / (1.0 + 4.0*w1 + 4.0*w2)
+		denom := 1.0 + 4.0*w1 + 4.0*w2
+		if math.Abs(denom) < 1e-6 {
+			continue
+		}
+		invSum := 1.0 / denom
 		wc := invSum
 		wa := w1 * invSum
 		wd := w2 * invSum
@@ -170,25 +174,25 @@ func applyGaborish(planes [][]float32, w, h int, rf RestorationFilter) {
 	}
 }
 
-// applyEPF 对前三通道就地执行多步边缘保持滤波以抑制块效应与振铃伪影
-// 入参: planes 通道平面切片, w 平面宽度, h 平面高度, rf 恢复滤波器配置, isVarDCT 是否为VarDCT编码帧, sigmaMap 按8x8块存储的滤波强度图, sigmaW 强度图块列数
+// applyEPF 对三通道平面就地执行多步边缘保持滤波以抑制块效应与振铃伪影
+// 入参: planes 三通道浮点平面切片, w 平面宽度, h 平面高度, rf 恢复滤波器配置, isVarDCT 是否为VarDCT编码帧, sigmaMap 按8x8块存储的滤波强度图, sigmaW 强度图块列数
 func applyEPF(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool, sigmaMap []float32, sigmaW int) {
 	if rf.EPFIters == 0 || len(planes) < 3 || w <= 0 || h <= 0 {
 		return
 	}
 	stepMul := [3]float64{
-		1.65 * float64(rf.EPFPass0Scale),
+		1.65 * max(0.0, float64(rf.EPFPass0Scale)),
 		1.65,
-		1.65 * float64(rf.EPFPass2Scale),
+		1.65 * max(0.0, float64(rf.EPFPass2Scale)),
 	}
 	fourOneMinusInvSqrt2 := 4.0 * (1.0 - math.Sqrt(0.5))
 	scale := [3]float64{
-		float64(rf.EPFChannelScale[0]),
-		float64(rf.EPFChannelScale[1]),
-		float64(rf.EPFChannelScale[2]),
+		max(0.0, float64(rf.EPFChannelScale[0])),
+		max(0.0, float64(rf.EPFChannelScale[1])),
+		max(0.0, float64(rf.EPFChannelScale[2])),
 	}
-	borderMul := float64(rf.EPFBorderSADMul)
-	modSigma := float64(rf.EPFSigmaModular)
+	borderMul := max(0.0, float64(rf.EPFBorderSADMul))
+	modSigma := max(0.0, float64(rf.EPFSigmaModular))
 	out := [3][]float32{
 		make([]float32, w*h),
 		make([]float32, w*h),
@@ -198,9 +202,11 @@ func applyEPF(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool,
 		if !isVarDCT {
 			return modSigma
 		}
-		bx := x >> 3
-		by := y >> 3
-		return float64(sigmaMap[by*sigmaW+bx])
+		idx := (y>>3)*sigmaW + (x >> 3)
+		if idx >= len(sigmaMap) {
+			return 0
+		}
+		return float64(sigmaMap[idx])
 	}
 	runStep := func(step int, coords [][2]int) {
 		sm := stepMul[step] * fourOneMinusInvSqrt2
@@ -210,9 +216,9 @@ func applyEPF(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool,
 			for x := range w {
 				sigma := getSigma(x, y)
 				if sigma < 0.3 {
-					out[0][rowOff+x] = planes[0][rowOff+x]
-					out[1][rowOff+x] = planes[1][rowOff+x]
-					out[2][rowOff+x] = planes[2][rowOff+x]
+					for c := range 3 {
+						out[c][rowOff+x] = planes[c][rowOff+x]
+					}
 					continue
 				}
 				posMul := 1.0
@@ -238,11 +244,9 @@ func applyEPF(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool,
 								math.Abs(float64(planes[2][ia])-float64(planes[2][ib]))*scale[2]
 						}
 					} else {
-						ax := x
-						ay := y
 						bx := mirrorCoord(x+kx, w)
 						by := mirrorCoord(y+ky, h)
-						ia := ay*w + ax
+						ia := rowOff + x
 						ib := by*w + bx
 						dist = math.Abs(float64(planes[0][ia])-float64(planes[0][ib]))*scale[0] +
 							math.Abs(float64(planes[1][ia])-float64(planes[1][ib]))*scale[1] +
@@ -256,19 +260,25 @@ func applyEPF(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool,
 					px := mirrorCoord(x+kx, w)
 					py := mirrorCoord(y+ky, h)
 					pi := py*w + px
-					sumC[0] += float64(planes[0][pi]) * wt
-					sumC[1] += float64(planes[1][pi]) * wt
-					sumC[2] += float64(planes[2][pi]) * wt
+					for c := range 3 {
+						sumC[c] += float64(planes[c][pi]) * wt
+					}
+				}
+				if sumW <= 0 {
+					for c := range 3 {
+						out[c][rowOff+x] = planes[c][rowOff+x]
+					}
+					continue
 				}
 				invW := 1.0 / sumW
-				out[0][rowOff+x] = float32(sumC[0] * invW)
-				out[1][rowOff+x] = float32(sumC[1] * invW)
-				out[2][rowOff+x] = float32(sumC[2] * invW)
+				for c := range 3 {
+					out[c][rowOff+x] = float32(sumC[c] * invW)
+				}
 			}
 		}
-		copy(planes[0], out[0])
-		copy(planes[1], out[1])
-		copy(planes[2], out[2])
+		for c := range 3 {
+			copy(planes[c], out[c])
+		}
 	}
 	if rf.EPFIters == 3 {
 		runStep(0, epfStep0Coords[:])

@@ -18,6 +18,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"math/bits"
 )
 
 // Raster 表示解码或待编码的高精度多通道像素平面
@@ -45,8 +46,13 @@ func NewRaster(width, height, colorChannels int, extra []ExtraChannelInfo) (*Ras
 	if colorChannels != 1 && colorChannels != 3 {
 		return nil, formatErr("raster", "color channels must be 1 or 3")
 	}
+	hi, nPixU := bits.Mul(uint(width), uint(height))
+	maxIntU := uint(int(^uint(0) >> 1))
+	if hi != 0 || nPixU > maxIntU {
+		return nil, formatErr("raster", "raster pixel count overflow")
+	}
 	total := colorChannels + len(extra)
-	nPix := width * height
+	nPix := int(nPixU)
 	planes := make([][]float32, total)
 	for i := range total {
 		planes[i] = make([]float32, nPix)
@@ -121,6 +127,11 @@ func (r *Raster) Image() image.Image {
 	if r == nil || r.Width <= 0 || r.Height <= 0 || len(r.Planes) == 0 {
 		return image.NewNRGBA(image.Rectangle{})
 	}
+	hi, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
+	if hi != 0 || nPixU > uint(int(^uint(0)>>1)) {
+		return image.NewNRGBA(image.Rectangle{})
+	}
+	nPix := int(nPixU)
 	rect := image.Rect(0, 0, r.Width, r.Height)
 	alphaIdx := r.AlphaIndex()
 	blackIdx := r.BlackIndex()
@@ -130,6 +141,9 @@ func (r *Raster) Image() image.Image {
 		mPlane := r.Planes[1]
 		yPlane := r.Planes[2]
 		kPlane := r.Planes[3+blackIdx]
+		if len(cPlane) < nPix || len(mPlane) < nPix || len(yPlane) < nPix || len(kPlane) < nPix {
+			return image.NewNRGBA(image.Rectangle{})
+		}
 		if alphaIdx < 0 && !highDepth {
 			img := image.NewCMYK(rect)
 			for y := range r.Height {
@@ -146,7 +160,7 @@ func (r *Raster) Image() image.Image {
 			return img
 		}
 		var aPlane []float32
-		if alphaIdx >= 0 && 3+alphaIdx < len(r.Planes) {
+		if alphaIdx >= 0 && 3+alphaIdx < len(r.Planes) && len(r.Planes[3+alphaIdx]) >= nPix {
 			aPlane = r.Planes[3+alphaIdx]
 		}
 		if highDepth {
@@ -155,10 +169,10 @@ func (r *Raster) Image() image.Image {
 				rowOff := y * r.Width
 				dstOff := y * img.Stride
 				for x := range r.Width {
-					kv := kPlane[rowOff+x]
-					rv := floatToUint16(cPlane[rowOff+x] * kv)
-					gv := floatToUint16(mPlane[rowOff+x] * kv)
-					bv := floatToUint16(yPlane[rowOff+x] * kv)
+					kv := clamp01(float64(kPlane[rowOff+x]))
+					rv := floatToUint16(float32(clamp01(float64(cPlane[rowOff+x])) * kv))
+					gv := floatToUint16(float32(clamp01(float64(mPlane[rowOff+x])) * kv))
+					bv := floatToUint16(float32(clamp01(float64(yPlane[rowOff+x])) * kv))
 					av := uint16(0xffff)
 					if aPlane != nil {
 						av = floatToUint16(aPlane[rowOff+x])
@@ -181,11 +195,11 @@ func (r *Raster) Image() image.Image {
 			rowOff := y * r.Width
 			dstOff := y * img.Stride
 			for x := range r.Width {
-				kv := kPlane[rowOff+x]
+				kv := clamp01(float64(kPlane[rowOff+x]))
 				o := dstOff + x*4
-				img.Pix[o] = floatToUint8(cPlane[rowOff+x] * kv)
-				img.Pix[o+1] = floatToUint8(mPlane[rowOff+x] * kv)
-				img.Pix[o+2] = floatToUint8(yPlane[rowOff+x] * kv)
+				img.Pix[o] = floatToUint8(float32(clamp01(float64(cPlane[rowOff+x])) * kv))
+				img.Pix[o+1] = floatToUint8(float32(clamp01(float64(mPlane[rowOff+x])) * kv))
+				img.Pix[o+2] = floatToUint8(float32(clamp01(float64(yPlane[rowOff+x])) * kv))
 				if aPlane != nil {
 					img.Pix[o+3] = floatToUint8(aPlane[rowOff+x])
 				} else {
@@ -196,9 +210,12 @@ func (r *Raster) Image() image.Image {
 		return img
 	}
 	if r.ColorChannels == 1 && alphaIdx < 0 {
+		yPlane := r.Planes[0]
+		if len(yPlane) < nPix {
+			return image.NewNRGBA(image.Rectangle{})
+		}
 		if highDepth {
 			img := image.NewGray16(rect)
-			yPlane := r.Planes[0]
 			for y := range r.Height {
 				rowOff := y * r.Width
 				dstOff := y * img.Stride
@@ -211,7 +228,6 @@ func (r *Raster) Image() image.Image {
 			return img
 		}
 		img := image.NewGray(rect)
-		yPlane := r.Planes[0]
 		for y := range r.Height {
 			rowOff := y * r.Width
 			dstOff := y * img.Stride
@@ -231,8 +247,11 @@ func (r *Raster) Image() image.Image {
 		gPlane = r.Planes[1]
 		bPlane = r.Planes[2]
 	}
+	if len(rPlane) < nPix || len(gPlane) < nPix || len(bPlane) < nPix {
+		return image.NewNRGBA(image.Rectangle{})
+	}
 	var premul bool
-	if alphaIdx >= 0 && r.ColorChannels+alphaIdx < len(r.Planes) {
+	if alphaIdx >= 0 && r.ColorChannels+alphaIdx < len(r.Planes) && len(r.Planes[r.ColorChannels+alphaIdx]) >= nPix {
 		aPlane = r.Planes[r.ColorChannels+alphaIdx]
 		premul = r.ExtraChannels[alphaIdx].AlphaAssociated
 	}
@@ -243,10 +262,10 @@ func (r *Raster) Image() image.Image {
 				rowOff := y * r.Width
 				dstOff := y * img.Stride
 				for x := range r.Width {
-					rv := floatToUint16(rPlane[rowOff+x])
-					gv := floatToUint16(gPlane[rowOff+x])
-					bv := floatToUint16(bPlane[rowOff+x])
 					av := floatToUint16(aPlane[rowOff+x])
+					rv := min(floatToUint16(rPlane[rowOff+x]), av)
+					gv := min(floatToUint16(gPlane[rowOff+x]), av)
+					bv := min(floatToUint16(bPlane[rowOff+x]), av)
 					o := dstOff + x*8
 					img.Pix[o] = byte(rv >> 8)
 					img.Pix[o+1] = byte(rv)
@@ -292,10 +311,11 @@ func (r *Raster) Image() image.Image {
 			dstOff := y * img.Stride
 			for x := range r.Width {
 				o := dstOff + x*4
-				img.Pix[o] = floatToUint8(rPlane[rowOff+x])
-				img.Pix[o+1] = floatToUint8(gPlane[rowOff+x])
-				img.Pix[o+2] = floatToUint8(bPlane[rowOff+x])
-				img.Pix[o+3] = floatToUint8(aPlane[rowOff+x])
+				av := floatToUint8(aPlane[rowOff+x])
+				img.Pix[o] = min(floatToUint8(rPlane[rowOff+x]), av)
+				img.Pix[o+1] = min(floatToUint8(gPlane[rowOff+x]), av)
+				img.Pix[o+2] = min(floatToUint8(bPlane[rowOff+x]), av)
+				img.Pix[o+3] = av
 			}
 		}
 		return img
@@ -332,9 +352,16 @@ func RasterFromImage(m image.Image) (*Raster, error) {
 	if w <= 0 || h <= 0 {
 		return nil, formatErr("raster", "empty image bounds")
 	}
-	nPix := w * h
+	hi, nPixU := bits.Mul(uint(w), uint(h))
+	if hi != 0 || nPixU > uint(int(^uint(0)>>1)) {
+		return nil, formatErr("raster", "image pixel count overflow")
+	}
+	nPix := int(nPixU)
 	switch img := m.(type) {
 	case *image.Gray:
+		if err := checkPixBounds(w, h, 1, bounds, img.Rect, img.Stride, len(img.Pix)); err != nil {
+			return nil, err
+		}
 		r := &Raster{
 			Width:         w,
 			Height:        h,
@@ -356,6 +383,9 @@ func RasterFromImage(m image.Image) (*Raster, error) {
 		}
 		return r, nil
 	case *image.Gray16:
+		if err := checkPixBounds(w, h, 2, bounds, img.Rect, img.Stride, len(img.Pix)); err != nil {
+			return nil, err
+		}
 		r := &Raster{
 			Width:         w,
 			Height:        h,
@@ -377,6 +407,9 @@ func RasterFromImage(m image.Image) (*Raster, error) {
 		}
 		return r, nil
 	case *image.NRGBA:
+		if err := checkPixBounds(w, h, 4, bounds, img.Rect, img.Stride, len(img.Pix)); err != nil {
+			return nil, err
+		}
 		hasAlpha := false
 		for y := range h {
 			srcOff := (y+bounds.Min.Y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X-img.Rect.Min.X)*4
@@ -392,6 +425,9 @@ func RasterFromImage(m image.Image) (*Raster, error) {
 		}
 		return rasterFromRGBA8(w, h, bounds, img.Rect, img.Stride, img.Pix, hasAlpha, false), nil
 	case *image.RGBA:
+		if err := checkPixBounds(w, h, 4, bounds, img.Rect, img.Stride, len(img.Pix)); err != nil {
+			return nil, err
+		}
 		hasAlpha := false
 		for y := range h {
 			srcOff := (y+bounds.Min.Y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X-img.Rect.Min.X)*4
@@ -407,6 +443,9 @@ func RasterFromImage(m image.Image) (*Raster, error) {
 		}
 		return rasterFromRGBA8(w, h, bounds, img.Rect, img.Stride, img.Pix, hasAlpha, hasAlpha), nil
 	case *image.NRGBA64:
+		if err := checkPixBounds(w, h, 8, bounds, img.Rect, img.Stride, len(img.Pix)); err != nil {
+			return nil, err
+		}
 		hasAlpha := false
 		for y := range h {
 			srcOff := (y+bounds.Min.Y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X-img.Rect.Min.X)*8
@@ -422,6 +461,9 @@ func RasterFromImage(m image.Image) (*Raster, error) {
 		}
 		return rasterFromRGBA16(w, h, bounds, img.Rect, img.Stride, img.Pix, hasAlpha, false), nil
 	case *image.RGBA64:
+		if err := checkPixBounds(w, h, 8, bounds, img.Rect, img.Stride, len(img.Pix)); err != nil {
+			return nil, err
+		}
 		hasAlpha := false
 		for y := range h {
 			srcOff := (y+bounds.Min.Y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X-img.Rect.Min.X)*8
@@ -437,6 +479,9 @@ func RasterFromImage(m image.Image) (*Raster, error) {
 		}
 		return rasterFromRGBA16(w, h, bounds, img.Rect, img.Stride, img.Pix, hasAlpha, hasAlpha), nil
 	case *image.CMYK:
+		if err := checkPixBounds(w, h, 4, bounds, img.Rect, img.Stride, len(img.Pix)); err != nil {
+			return nil, err
+		}
 		planes := [][]float32{
 			make([]float32, nPix),
 			make([]float32, nPix),
@@ -483,6 +528,9 @@ func RasterFromImage(m image.Image) (*Raster, error) {
 			IntPlanes: intPlanes,
 		}, nil
 	case *image.YCbCr:
+		if err := checkYCbCrBounds(img, bounds); err != nil {
+			return nil, err
+		}
 		planes := [][]float32{
 			make([]float32, nPix),
 			make([]float32, nPix),
@@ -516,6 +564,284 @@ func RasterFromImage(m image.Image) (*Raster, error) {
 			ColorChannels: 3,
 			BitDepth:      BitDepth{BitsPerSample: 8},
 			ColorEncoding: defaultColorEncoding(false),
+			Planes:        planes,
+			IntPlanes:     intPlanes,
+		}, nil
+	case *image.NYCbCrA:
+		if err := checkYCbCrBounds(&img.YCbCr, bounds); err != nil {
+			return nil, err
+		}
+		if err := checkPixBounds(w, h, 1, bounds, img.Rect, img.AStride, len(img.A)); err != nil {
+			return nil, err
+		}
+		hasAlpha := false
+		for y := range h {
+			sy := y + bounds.Min.Y
+			for x := range w {
+				if img.A[img.AOffset(x+bounds.Min.X, sy)] != 255 {
+					hasAlpha = true
+					break
+				}
+			}
+			if hasAlpha {
+				break
+			}
+		}
+		ch := 3
+		var extra []ExtraChannelInfo
+		if hasAlpha {
+			ch = 4
+			extra = []ExtraChannelInfo{{
+				Type:     ExtraChannelAlpha,
+				BitDepth: BitDepth{BitsPerSample: 8},
+			}}
+		}
+		planes := make([][]float32, ch)
+		intPlanes := make([][]int32, ch)
+		for i := range ch {
+			planes[i] = make([]float32, nPix)
+			intPlanes[i] = make([]int32, nPix)
+		}
+		const inv255 = 1.0 / 255.0
+		for y := range h {
+			sy := y + bounds.Min.Y
+			dstOff := y * w
+			for x := range w {
+				sx := x + bounds.Min.X
+				yi := img.YOffset(sx, sy)
+				ci := img.COffset(sx, sy)
+				rr, gg, bb := color.YCbCrToRGB(img.Y[yi], img.Cb[ci], img.Cr[ci])
+				intPlanes[0][dstOff+x] = int32(rr)
+				intPlanes[1][dstOff+x] = int32(gg)
+				intPlanes[2][dstOff+x] = int32(bb)
+				planes[0][dstOff+x] = float32(rr) * inv255
+				planes[1][dstOff+x] = float32(gg) * inv255
+				planes[2][dstOff+x] = float32(bb) * inv255
+				if hasAlpha {
+					av := img.A[img.AOffset(sx, sy)]
+					intPlanes[3][dstOff+x] = int32(av)
+					planes[3][dstOff+x] = float32(av) * inv255
+				}
+			}
+		}
+		return &Raster{
+			Width:         w,
+			Height:        h,
+			ColorChannels: 3,
+			BitDepth:      BitDepth{BitsPerSample: 8},
+			ColorEncoding: defaultColorEncoding(false),
+			ExtraChannels: extra,
+			Planes:        planes,
+			IntPlanes:     intPlanes,
+		}, nil
+	case *image.Paletted:
+		if err := checkPixBounds(w, h, 1, bounds, img.Rect, img.Stride, len(img.Pix)); err != nil {
+			return nil, err
+		}
+		if len(img.Palette) == 0 {
+			return nil, formatErr("raster", "empty palette")
+		}
+		pal := make([]color.NRGBA64, len(img.Palette))
+		hasAlpha := false
+		is8Bit := true
+		for i, c := range img.Palette {
+			var nc color.NRGBA64
+			switch v := c.(type) {
+			case color.NRGBA:
+				nc = color.NRGBA64{
+					R: uint16(v.R) * 0x101,
+					G: uint16(v.G) * 0x101,
+					B: uint16(v.B) * 0x101,
+					A: uint16(v.A) * 0x101,
+				}
+			case color.NRGBA64:
+				nc = v
+			case color.Gray:
+				g := uint16(v.Y) * 0x101
+				nc = color.NRGBA64{R: g, G: g, B: g, A: 0xffff}
+			case color.Gray16:
+				nc = color.NRGBA64{R: v.Y, G: v.Y, B: v.Y, A: 0xffff}
+			default:
+				nc = color.NRGBA64Model.Convert(c).(color.NRGBA64)
+			}
+			pal[i] = nc
+			if nc.A != 0xffff {
+				hasAlpha = true
+			}
+			if (nc.R>>8) != (nc.R&0xff) || (nc.G>>8) != (nc.G&0xff) || (nc.B>>8) != (nc.B&0xff) || (nc.A>>8) != (nc.A&0xff) {
+				is8Bit = false
+			}
+		}
+		ch := 3
+		bps := uint32(16)
+		if is8Bit {
+			bps = 8
+		}
+		var extra []ExtraChannelInfo
+		if hasAlpha {
+			ch = 4
+			extra = []ExtraChannelInfo{{
+				Type:     ExtraChannelAlpha,
+				BitDepth: BitDepth{BitsPerSample: bps},
+			}}
+		}
+		planes := make([][]float32, ch)
+		intPlanes := make([][]int32, ch)
+		for i := range ch {
+			planes[i] = make([]float32, nPix)
+			intPlanes[i] = make([]int32, nPix)
+		}
+		const inv65535 = 1.0 / 65535.0
+		for y := range h {
+			srcOff := (y+bounds.Min.Y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X - img.Rect.Min.X)
+			dstOff := y * w
+			for x := range w {
+				idx := int(img.Pix[srcOff+x])
+				if idx >= len(pal) {
+					return nil, formatErr("raster", "palette index out of range")
+				}
+				c := pal[idx]
+				if is8Bit {
+					intPlanes[0][dstOff+x] = int32(c.R >> 8)
+					intPlanes[1][dstOff+x] = int32(c.G >> 8)
+					intPlanes[2][dstOff+x] = int32(c.B >> 8)
+				} else {
+					intPlanes[0][dstOff+x] = int32(c.R)
+					intPlanes[1][dstOff+x] = int32(c.G)
+					intPlanes[2][dstOff+x] = int32(c.B)
+				}
+				planes[0][dstOff+x] = float32(c.R) * inv65535
+				planes[1][dstOff+x] = float32(c.G) * inv65535
+				planes[2][dstOff+x] = float32(c.B) * inv65535
+				if hasAlpha {
+					if is8Bit {
+						intPlanes[3][dstOff+x] = int32(c.A >> 8)
+					} else {
+						intPlanes[3][dstOff+x] = int32(c.A)
+					}
+					planes[3][dstOff+x] = float32(c.A) * inv65535
+				}
+			}
+		}
+		return &Raster{
+			Width:         w,
+			Height:        h,
+			ColorChannels: 3,
+			BitDepth:      BitDepth{BitsPerSample: bps},
+			ColorEncoding: defaultColorEncoding(false),
+			ExtraChannels: extra,
+			Planes:        planes,
+			IntPlanes:     intPlanes,
+		}, nil
+	case *image.Alpha:
+		if err := checkPixBounds(w, h, 1, bounds, img.Rect, img.Stride, len(img.Pix)); err != nil {
+			return nil, err
+		}
+		hasAlpha := false
+		for y := range h {
+			srcOff := (y+bounds.Min.Y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X - img.Rect.Min.X)
+			for x := range w {
+				if img.Pix[srcOff+x] != 255 {
+					hasAlpha = true
+					break
+				}
+			}
+			if hasAlpha {
+				break
+			}
+		}
+		ch := 3
+		var extra []ExtraChannelInfo
+		if hasAlpha {
+			ch = 4
+			extra = []ExtraChannelInfo{{
+				Type:            ExtraChannelAlpha,
+				BitDepth:        BitDepth{BitsPerSample: 8},
+				AlphaAssociated: true,
+			}}
+		}
+		planes := make([][]float32, ch)
+		intPlanes := make([][]int32, ch)
+		for i := range ch {
+			planes[i] = make([]float32, nPix)
+			intPlanes[i] = make([]int32, nPix)
+		}
+		const inv255 = 1.0 / 255.0
+		for y := range h {
+			srcOff := (y+bounds.Min.Y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X - img.Rect.Min.X)
+			dstOff := y * w
+			for x := range w {
+				av := img.Pix[srcOff+x]
+				fv := float32(av) * inv255
+				for c := range ch {
+					intPlanes[c][dstOff+x] = int32(av)
+					planes[c][dstOff+x] = fv
+				}
+			}
+		}
+		return &Raster{
+			Width:         w,
+			Height:        h,
+			ColorChannels: 3,
+			BitDepth:      BitDepth{BitsPerSample: 8},
+			ColorEncoding: defaultColorEncoding(false),
+			ExtraChannels: extra,
+			Planes:        planes,
+			IntPlanes:     intPlanes,
+		}, nil
+	case *image.Alpha16:
+		if err := checkPixBounds(w, h, 2, bounds, img.Rect, img.Stride, len(img.Pix)); err != nil {
+			return nil, err
+		}
+		hasAlpha := false
+		for y := range h {
+			srcOff := (y+bounds.Min.Y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X-img.Rect.Min.X)*2
+			for x := range w {
+				if img.Pix[srcOff+x*2] != 255 || img.Pix[srcOff+x*2+1] != 255 {
+					hasAlpha = true
+					break
+				}
+			}
+			if hasAlpha {
+				break
+			}
+		}
+		ch := 3
+		var extra []ExtraChannelInfo
+		if hasAlpha {
+			ch = 4
+			extra = []ExtraChannelInfo{{
+				Type:            ExtraChannelAlpha,
+				BitDepth:        BitDepth{BitsPerSample: 16},
+				AlphaAssociated: true,
+			}}
+		}
+		planes := make([][]float32, ch)
+		intPlanes := make([][]int32, ch)
+		for i := range ch {
+			planes[i] = make([]float32, nPix)
+			intPlanes[i] = make([]int32, nPix)
+		}
+		const inv65535 = 1.0 / 65535.0
+		for y := range h {
+			srcOff := (y+bounds.Min.Y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X-img.Rect.Min.X)*2
+			dstOff := y * w
+			for x := range w {
+				av := uint16(img.Pix[srcOff+x*2])<<8 | uint16(img.Pix[srcOff+x*2+1])
+				fv := float32(av) * inv65535
+				for c := range ch {
+					intPlanes[c][dstOff+x] = int32(av)
+					planes[c][dstOff+x] = fv
+				}
+			}
+		}
+		return &Raster{
+			Width:         w,
+			Height:        h,
+			ColorChannels: 3,
+			BitDepth:      BitDepth{BitsPerSample: 16},
+			ColorEncoding: defaultColorEncoding(false),
+			ExtraChannels: extra,
 			Planes:        planes,
 			IntPlanes:     intPlanes,
 		}, nil
@@ -710,26 +1036,68 @@ func rasterFromRGBA16(w, h int, bounds, rect image.Rectangle, stride int, pix []
 // 入参: v 浮点样本值
 // 返回: uint8 量化后的8位像素值
 func floatToUint8(v float32) uint8 {
-	if math.IsNaN(float64(v)) || v <= 0 {
+	fv := float64(v)
+	if math.IsNaN(fv) || fv <= 0 {
 		return 0
 	}
-	if v >= 1 {
+	if fv >= 1 {
 		return 255
 	}
-	return uint8(v*255.0 + 0.5)
+	return uint8(fv*255.0 + 0.5)
 }
 
 // floatToUint16 将单位区间浮点样本裁剪并四舍五入量化为16位无符号整数
 // 入参: v 浮点样本值
 // 返回: uint16 量化后的16位像素值
 func floatToUint16(v float32) uint16 {
-	if math.IsNaN(float64(v)) || v <= 0 {
+	fv := float64(v)
+	if math.IsNaN(fv) || fv <= 0 {
 		return 0
 	}
-	if v >= 1 {
+	if fv >= 1 {
 		return 65535
 	}
-	return uint16(v*65535.0 + 0.5)
+	return uint16(fv*65535.0 + 0.5)
+}
+
+// checkPixBounds 校验切片图像的矩形范围、行步长与像素缓冲长度是否足以安全访问全部像素
+// 入参: w 裁剪宽度, h 裁剪高度, bpp 每像素字节数, bounds 裁剪边界, rect 源图像矩形, stride 源行步长, pixLen 源像素切片长度
+// 返回: error 边界非法或像素切片不足时返回错误
+func checkPixBounds(w, h, bpp int, bounds, rect image.Rectangle, stride, pixLen int) error {
+	if !bounds.In(rect) || stride < 0 {
+		return formatErr("raster", "image bounds or stride out of range")
+	}
+	dx := int64(bounds.Min.X - rect.Min.X)
+	dy := int64(bounds.Min.Y - rect.Min.Y)
+	rowBytes := int64(w) * int64(bpp)
+	if int64(stride) < rowBytes {
+		return formatErr("raster", "image stride smaller than row width")
+	}
+	firstOff := dy*int64(stride) + dx*int64(bpp)
+	lastEnd := (dy+int64(h-1))*int64(stride) + dx*int64(bpp) + rowBytes
+	if firstOff < 0 || lastEnd > int64(pixLen) {
+		return formatErr("raster", "image pixel buffer truncated")
+	}
+	return nil
+}
+
+// checkYCbCrBounds 校验YCbCr图像的亮度与色度平面缓冲长度是否足以覆盖目标裁剪边界
+// 入参: img 源YCbCr图像, bounds 目标裁剪边界
+// 返回: error 边界非法或平面缓冲不足时返回错误
+func checkYCbCrBounds(img *image.YCbCr, bounds image.Rectangle) error {
+	if !bounds.In(img.Rect) || img.YStride < 0 || img.CStride < 0 {
+		return formatErr("raster", "YCbCr bounds or stride out of range")
+	}
+	minX, minY := bounds.Min.X, bounds.Min.Y
+	maxX, maxY := bounds.Max.X-1, bounds.Max.Y-1
+	y0 := img.YOffset(minX, minY)
+	y1 := img.YOffset(maxX, maxY)
+	c0 := img.COffset(minX, minY)
+	c1 := img.COffset(maxX, maxY)
+	if y0 < 0 || y1 < 0 || y1 >= len(img.Y) || c0 < 0 || c1 < 0 || c1 >= len(img.Cb) || c1 >= len(img.Cr) {
+		return formatErr("raster", "YCbCr plane buffer truncated")
+	}
+	return nil
 }
 
 // defaultColorEncoding 生成默认D65/sRGB色彩编码配置

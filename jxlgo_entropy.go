@@ -15,6 +15,7 @@
 package jxlgo
 
 import (
+	"math"
 	"math/bits"
 	"sort"
 )
@@ -147,8 +148,8 @@ type entropyDecoder struct {
 	stateInited     bool
 	window          []uint32
 	numToCopy       uint32
-	copyPos         uint32
-	numDecoded      uint32
+	copyPos         uint64
+	numDecoded      uint64
 	distMultiplier  uint32
 }
 
@@ -174,13 +175,12 @@ type huffEncCode struct {
 
 // entropyEncoder 表示支持多流共享码表的哈夫曼与rANS熵编码器
 type entropyEncoder struct {
-	clusters    []uint8
-	numClusters int
-	configs     []hybridUintConfig
-	usePrefix   bool
-	huffEnc     [][]huffEncCode
-	allCounts   [][]uint32
-	invAlias    [][][]uint16
+	clusters  []uint8
+	configs   []hybridUintConfig
+	usePrefix bool
+	huffEnc   [][]huffEncCode
+	allCounts [][]uint32
+	invAlias  [][][]uint16
 }
 
 // rawEncSym 表示LZ77匹配转换后的单个原始熵编码符号及其附加位
@@ -551,6 +551,9 @@ func readPrefixCode(br *bitReader, alphabetSize int) (huffTable, error) {
 			}
 			oldRepeat := repeat
 			if repeat > 0 {
+				if repeat > alphabetSize {
+					return huffTable{}, formatErr("entropy", "prefix code repeat overflow")
+				}
 				repeat = (repeat - 2) << extraBits
 			}
 			v, err := br.readBits(extraBits)
@@ -559,7 +562,7 @@ func readPrefixCode(br *bitReader, alphabetSize int) (huffTable, error) {
 			}
 			repeat += int(v) + 3
 			delta := repeat - oldRepeat
-			if sym+delta > alphabetSize {
+			if delta <= 0 || delta > alphabetSize-sym {
 				return huffTable{}, formatErr("entropy", "prefix code repeat exceeds alphabet")
 			}
 			if repeatCodeLen != 0 {
@@ -696,6 +699,9 @@ func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error)
 					if err != nil {
 						return ansDist{}, err
 					}
+					if i == 0 || i+int(rle)+3 >= alphabetSize {
+						return ansDist{}, formatErr("entropy", "ANS RLE exceeds alphabet size")
+					}
 					same[i] = int(rle) + 5
 					i += int(rle) + 3
 					continue
@@ -741,8 +747,8 @@ func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error)
 				}
 				totalCount += counts[i]
 			}
-			if totalCount > ansTabSize {
-				return ansDist{}, formatErr("entropy", "ANS distribution total exceeds 4096")
+			if omitLog <= 0 || totalCount >= ansTabSize {
+				return ansDist{}, formatErr("entropy", "invalid ANS distribution total")
 			}
 			counts[omitPos] = ansTabSize - totalCount
 		}
@@ -899,7 +905,7 @@ func readContextMap(br *bitReader, numDist int, allowLZ77 bool) ([]uint8, int, e
 		}
 	}
 	numClusters := maxCluster + 1
-	if numClusters > numDist || numClusters > 255 {
+	if numClusters > numDist || numClusters > 256 {
 		return nil, 0, formatErr("entropy", "invalid number of clusters")
 	}
 	return clusters, numClusters, nil
@@ -1058,6 +1064,9 @@ func (ed *entropyDecoder) readSymbol(br *bitReader, cluster uint8) (uint32, erro
 		if err != nil {
 			return 0, err
 		}
+		if s < (1 << 16) {
+			return 0, formatErr("entropy", "invalid initial ANS state")
+		}
 		ed.state = uint32(s)
 		ed.stateInited = true
 	}
@@ -1132,9 +1141,15 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 		return 0, err
 	}
 	if ed.lz77.enabled && token >= ed.lz77.minSymbol {
+		if ed.numDecoded == 0 {
+			return 0, formatErr("entropy", "LZ77 copy with empty window")
+		}
 		nCopy, err := readHybridUintValue(br, ed.lzLenConf, token-ed.lz77.minSymbol)
 		if err != nil {
 			return 0, err
+		}
+		if uint64(nCopy)+uint64(ed.lz77.minLength) > math.MaxUint32 {
+			return 0, formatErr("entropy", "LZ77 copy length overflow")
 		}
 		ed.numToCopy = nCopy + ed.lz77.minLength
 		distCluster := ed.clusters[ed.lzDistCtx]
@@ -1158,11 +1173,11 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 		} else {
 			d64 = int64(dist) - 119
 		}
-		maxDist := int64(min(ed.numDecoded, lz77WinSize))
+		maxDist := int64(min(ed.numDecoded, uint64(lz77WinSize)))
 		if d64 > maxDist {
 			d64 = maxDist
 		}
-		ed.copyPos = ed.numDecoded - uint32(d64)
+		ed.copyPos = ed.numDecoded - uint64(d64)
 		r := ed.window[ed.copyPos&lz77WinMask]
 		ed.copyPos++
 		ed.numToCopy--
@@ -1884,10 +1899,9 @@ func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, s
 	bw.writeBool(false)
 	writeContextMap(bw, clusters, numClusters)
 	ee := &entropyEncoder{
-		clusters:    clusters,
-		numClusters: numClusters,
-		configs:     configs,
-		usePrefix:   !useANS,
+		clusters:  clusters,
+		configs:   configs,
+		usePrefix: !useANS,
 	}
 	if !useANS {
 		bw.writeBool(true)
@@ -2063,6 +2077,13 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 		if int(c)+1 > numClusters {
 			numClusters = int(c) + 1
 		}
+	}
+	if numClusters >= 255 {
+		if preferANS {
+			return encodeEntropyStreamANS(bw, numDist, tokens, clusters, configs)
+		}
+		encodeEntropyStreamPrefix(bw, numDist, tokens, clusters, configs)
+		return nil
 	}
 	if len(configs) != numClusters {
 		configs = make([]hybridUintConfig, numClusters)

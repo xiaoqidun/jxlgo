@@ -90,6 +90,7 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 		o = *opts
 	}
 	rasters := make([]*Raster, len(anim.Frames))
+	var protoAlpha *ExtraChannelInfo
 	for i, f := range anim.Frames {
 		if f.Raster != nil {
 			rasters[i] = f.Raster
@@ -101,6 +102,49 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			rasters[i] = r
 		} else {
 			return formatErrf("encoder", "frame %d has neither Raster nor Image", i)
+		}
+		if rasters[i].Width <= 0 || rasters[i].Height <= 0 {
+			return formatErrf("encoder", "frame %d has invalid dimensions", i)
+		}
+		if ai := rasters[i].AlphaIndex(); ai >= 0 && protoAlpha == nil {
+			ec := rasters[i].ExtraChannels[ai]
+			protoAlpha = &ec
+		}
+	}
+	if protoAlpha != nil {
+		for i, r := range rasters {
+			if r.AlphaIndex() >= 0 {
+				continue
+			}
+			cp := r.Clone()
+			ec := *protoAlpha
+			if ec.BitDepth.BitsPerSample == 0 {
+				ec.BitDepth = cp.BitDepth
+				if ec.BitDepth.BitsPerSample == 0 {
+					ec.BitDepth.BitsPerSample = 8
+				}
+			}
+			nPix := cp.Width * cp.Height
+			ap := make([]float32, nPix)
+			for k := range nPix {
+				ap[k] = 1.0
+			}
+			cp.ExtraChannels = append(cp.ExtraChannels, ec)
+			cp.Planes = append(cp.Planes, ap)
+			if len(cp.IntPlanes) == cp.ColorChannels+len(cp.ExtraChannels)-1 && !ec.BitDepth.FloatSample {
+				ai := make([]int32, nPix)
+				maxVal := floatToModularInt(1.0, ec.BitDepth)
+				for k := range nPix {
+					ai[k] = maxVal
+				}
+				cp.IntPlanes = append(cp.IntPlanes, ai)
+			}
+			rasters[i] = cp
+		}
+	}
+	for i := 1; i < len(rasters); i++ {
+		if rasters[i].ColorChannels != rasters[0].ColorChannels || len(rasters[i].ExtraChannels) != len(rasters[0].ExtraChannels) {
+			return formatErrf("encoder", "frame %d channel layout mismatch", i)
 		}
 	}
 	canvasW := anim.Info.Width
@@ -135,8 +179,35 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			return err
 		}
 	}
+	nFrames := len(anim.Frames)
+	frameCrop := make([]bool, nFrames)
+	frameBlend := make([]BlendingInfo, nFrames)
+	frameSaveRef := make([]uint8, nFrames)
+	alphaIdx := rasters[0].AlphaIndex()
+	for i, f := range anim.Frames {
+		r := rasters[i]
+		frameCrop[i] = f.X0 != 0 || f.Y0 != 0 || r.Width != canvasW || r.Height != canvasH
+		bi := f.Blend
+		if (bi.Mode == BlendBlend || bi.Mode == BlendMulAdd) && len(hdr.extraChannels) > 0 && int(bi.AlphaChannel) >= len(hdr.extraChannels) {
+			return formatErrf("encoder", "frame %d blend alpha channel out of range", i)
+		}
+		if (bi.Mode == BlendBlend || bi.Mode == BlendMulAdd) && bi.AlphaChannel == 0 && alphaIdx > 0 && hdr.extraChannels[0].Type != ExtraChannelAlpha {
+			bi.AlphaChannel = uint32(alphaIdx)
+		}
+		if (frameCrop[i] || bi.Mode != BlendReplace) && i > 0 {
+			if bi.Source == 0 && anim.Frames[i-1].Duration > 0 {
+				bi.Source = 1
+			}
+			if bi.Source != 0 && frameSaveRef[i-1] == 0 {
+				frameSaveRef[i-1] = bi.Source
+			}
+		}
+		frameBlend[i] = bi
+	}
 	var idxEntries []FrameIndexEntry
 	var prevOffset uint64
+	var accDur uint64
+	var accFrames uint64
 	for i, f := range anim.Frames {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -144,25 +215,10 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 		bw.zeroPadToByte()
 		frameOffset := uint64(len(bw.data))
 		r := rasters[i]
-		isLast := i == len(anim.Frames)-1
-		haveCrop := f.X0 != 0 || f.Y0 != 0 || r.Width != canvasW || r.Height != canvasH
-		blend := f.Blend
-		nextNeedsRef := false
-		if !isLast {
-			nf := anim.Frames[i+1]
-			nr := rasters[i+1]
-			nCrop := nf.X0 != 0 || nf.Y0 != 0 || nr.Width != canvasW || nr.Height != canvasH
-			if nCrop || nf.Blend.Mode != BlendReplace {
-				nextNeedsRef = true
-			}
-		}
-		if (haveCrop || blend.Mode != BlendReplace) && blend.Source == 0 && i > 0 {
-			blend.Source = 1
-		}
-		saveRef := uint8(0)
-		if nextNeedsRef {
-			saveRef = 1
-		}
+		isLast := i == nFrames-1
+		haveCrop := frameCrop[i]
+		blend := frameBlend[i]
+		saveRef := frameSaveRef[i]
 		fh := buildFrameHeaderForRaster(r, hdr, o, useModular, isLast, f.Duration, f.Timecode, f.Name, blend, haveCrop, int32(f.X0), int32(f.Y0), saveRef)
 		var sections [][]byte
 		var err error
@@ -188,13 +244,29 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			return err
 		}
 		if o.IncludeIndex && hdr.haveAnimation {
-			delta := frameOffset - prevOffset
-			idxEntries = append(idxEntries, FrameIndexEntry{
-				OffsetDelta: delta,
-				Duration:    uint64(f.Duration),
-				FrameCount:  1,
-			})
-			prevOffset = frameOffset
+			isKey := !haveCrop && blend.Mode == BlendReplace
+			if i == 0 || isKey {
+				var entry FrameIndexEntry
+				if len(idxEntries) == 0 {
+					entry = FrameIndexEntry{
+						OffsetDelta: frameOffset,
+						Duration:    0,
+						FrameCount:  0,
+					}
+				} else {
+					entry = FrameIndexEntry{
+						OffsetDelta: frameOffset - prevOffset,
+						Duration:    accDur,
+						FrameCount:  accFrames,
+					}
+				}
+				idxEntries = append(idxEntries, entry)
+				prevOffset = frameOffset
+				accDur = 0
+				accFrames = 0
+			}
+			accDur += uint64(f.Duration)
+			accFrames++
 		}
 	}
 	var fi *FrameIndex
@@ -263,17 +335,20 @@ func writeEncodedOutput(w io.Writer, cs []byte, frameIdx *FrameIndex, o EncodeOp
 }
 
 // writeBlendingInfo 将帧或扩展通道的混合信息按JXL码流语法写入位写入器
-// 入参: bw 目标位写入器, bi 混合配置信息, numExtra 扩展通道数量, fullFrame 是否覆盖完整画布, isMain 是否为主色彩通道混合信息, resetsCanvas 是否重置画布
+// 入参: bw 目标位写入器, bi 混合配置信息, numExtra 扩展通道数量, fullFrame 是否覆盖完整画布
 // 返回: error 编码写入错误
-func writeBlendingInfo(bw *bitWriter, bi BlendingInfo, numExtra int, fullFrame, isMain, resetsCanvas bool) error {
+func writeBlendingInfo(bw *bitWriter, bi BlendingInfo, numExtra int, fullFrame bool) error {
+	if bi.Mode > BlendMul {
+		return formatErrf("frame", "invalid blend mode %d", bi.Mode)
+	}
 	if err := bw.writeU32(uint32(bi.Mode), 0, 0, 1, 0, 2, 0, 3, 2); err != nil {
 		return err
 	}
-	if isMain {
-		resetsCanvas = fullFrame && bi.Mode == BlendReplace
-	}
 	extra := numExtra > 0
 	if extra && (bi.Mode == BlendBlend || bi.Mode == BlendMulAdd) {
+		if int(bi.AlphaChannel) >= numExtra {
+			return formatErr("frame", "blend alpha channel out of range")
+		}
 		if err := bw.writeU32(bi.AlphaChannel, 0, 0, 1, 0, 2, 0, 3, 3); err != nil {
 			return err
 		}
@@ -281,7 +356,7 @@ func writeBlendingInfo(bw *bitWriter, bi BlendingInfo, numExtra int, fullFrame, 
 	if (extra && (bi.Mode == BlendBlend || bi.Mode == BlendMulAdd)) || bi.Mode == BlendMul {
 		bw.writeBool(bi.Clamp)
 	}
-	if !resetsCanvas {
+	if !fullFrame || bi.Mode != BlendReplace {
 		bw.writeBits(uint64(bi.Source), 2)
 	}
 	return nil
@@ -358,7 +433,7 @@ func buildCodestreamHeaderFromRaster(raster *Raster, opts EncodeOptions, xyb boo
 	if opts.OpsinInverseMatrix != nil {
 		om = *opts.OpsinInverseMatrix
 	}
-	mod16 := !bd.FloatSample && bd.BitsPerSample <= 12
+	mod16 := !bd.FloatSample && bd.BitsPerSample <= 12 && !opts.Progressive
 	for _, ec := range raster.ExtraChannels {
 		if ec.BitDepth.FloatSample || ec.BitDepth.BitsPerSample > 12 {
 			mod16 = false
@@ -498,6 +573,10 @@ func downsampleRaster(src *Raster, factor int) *Raster {
 	for c := range total {
 		sp := src.Planes[c]
 		dp := make([]float32, dw*dh)
+		if len(sp) < src.Width*src.Height {
+			planes[c] = dp
+			continue
+		}
 		for y := range dh {
 			sy0 := y * factor
 			sy1 := min(sy0+factor, src.Height)
@@ -539,8 +618,13 @@ func rasterToModularChannels(raster *Raster, bd BitDepth) []modularChannel {
 	w, h := raster.Width, raster.Height
 	totalCh := raster.ColorChannels + len(raster.ExtraChannels)
 	chans := make([]modularChannel, totalCh)
+	baseSrcBD := raster.BitDepth
+	if baseSrcBD.BitsPerSample == 0 {
+		baseSrcBD.BitsPerSample = 8
+	}
 	for c := range totalCh {
 		chBD := bd
+		srcBD := baseSrcBD
 		ds := 0
 		if c >= raster.ColorChannels {
 			ec := raster.ExtraChannels[c-raster.ColorChannels]
@@ -548,13 +632,16 @@ func rasterToModularChannels(raster *Raster, bd BitDepth) []modularChannel {
 			if chBD.BitsPerSample == 0 {
 				chBD = bd
 			}
+			if ec.BitDepth.BitsPerSample > 0 {
+				srcBD = ec.BitDepth
+			}
 			ds = int(ec.DimShift)
 		}
 		cw := (w + (1 << ds) - 1) >> ds
 		chh := (h + (1 << ds) - 1) >> ds
 		data := make([]int32, cw*chh)
 		if ds == 0 {
-			if !chBD.FloatSample && c < len(raster.IntPlanes) && len(raster.IntPlanes[c]) == w*h && chBD.BitsPerSample == raster.BitDepth.BitsPerSample {
+			if !chBD.FloatSample && !srcBD.FloatSample && c < len(raster.IntPlanes) && len(raster.IntPlanes[c]) == w*h && chBD.BitsPerSample == srcBD.BitsPerSample {
 				copy(data, raster.IntPlanes[c])
 			} else if c < len(raster.Planes) && len(raster.Planes[c]) == w*h {
 				for i, v := range raster.Planes[c] {
@@ -593,19 +680,25 @@ func rasterToModularChannels(raster *Raster, bd BitDepth) []modularChannel {
 // 入参: dist 目标视觉距离, bd 通道位深
 // 返回: int32 计算得到的量化步长
 func quantStepFromDistance(dist float64, bd BitDepth) int32 {
-	if dist <= 0 || bd.FloatSample {
+	if dist <= 0 || bd.FloatSample || math.IsNaN(dist) || math.IsInf(dist, 0) {
 		return 1
 	}
 	bps := bd.BitsPerSample
 	if bps == 0 {
 		bps = 8
 	}
-	scale := float64((uint64(1)<<bps)-1) / 255.0
-	step := int32(math.Round(dist * 3.0 * scale))
-	if step < 1 {
-		step = 1
+	if bps > 32 {
+		bps = 32
 	}
-	return step
+	scale := float64((uint64(1)<<bps)-1) / 255.0
+	raw := math.Round(dist * 3.0 * scale)
+	if raw < 1 {
+		return 1
+	}
+	if raw > float64(math.MaxInt32) {
+		return math.MaxInt32
+	}
+	return int32(raw)
 }
 
 // computeExtraQuantSteps 为各扩展通道计算对应的Modular量化步长列表
@@ -689,7 +782,7 @@ func encodeModularFrameSections(
 	lfx := (w + lfgd - 1) / lfgd
 	lfy := (h + lfgd - 1) / lfgd
 	numLFGroups := lfx * lfy
-	if numGroups == 1 {
+	if numGroups == 1 && (fh == nil || fh.passes.NumPasses <= 1) {
 		bw := newBitWriter(w * h)
 		if err := writeFrameGlobalFeatures(bw, fh, hdr, feat, 0.0, 1.0); err != nil {
 			return nil, err
@@ -872,6 +965,9 @@ func writeFrameWithSections(bw *bitWriter, fh *frameHeader, hdr *codestreamHeade
 // 入参: ctx 取消与超时控制Context, bw 目标位写入器, preview 预览光栅图像, hdr 主码流头, useModular 是否采用Modular模式, opts 编码选项
 // 返回: error 编码或写入错误
 func writePreviewFrame(ctx context.Context, bw *bitWriter, preview *Raster, hdr *codestreamHeader, useModular bool, opts EncodeOptions) error {
+	if preview.ColorChannels != hdr.colorChannels() || len(preview.ExtraChannels) != len(hdr.extraChannels) {
+		return formatErr("encoder", "preview channel layout mismatch")
+	}
 	prevHdr := *hdr
 	prevHdr.width = uint32(preview.Width)
 	prevHdr.height = uint32(preview.Height)
@@ -922,6 +1018,13 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 		}
 		numColor := hdr.colorChannels()
 		numExtra := len(hdr.extraChannels)
+		alphaCh := uint32(0)
+		for i, ec := range hdr.extraChannels {
+			if ec.Type == ExtraChannelAlpha {
+				alphaCh = uint32(i)
+				break
+			}
+		}
 		atlas, err := NewRaster(totalW, maxH, numColor, hdr.extraChannels)
 		if err != nil {
 			return nil, nil, err
@@ -931,13 +1034,32 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 		xOff := 0
 		for _, ps := range opts.Patches {
 			src := ps.Source
-			for c := range min(len(atlas.Planes), len(src.Planes)) {
-				for y := range src.Height {
-					copy(atlas.Planes[c][y*totalW+xOff:y*totalW+xOff+src.Width], src.Planes[c][y*src.Width:(y+1)*src.Width])
+			srcPixels := src.Width * src.Height
+			for c := range len(atlas.Planes) {
+				if c < len(src.Planes) && len(src.Planes[c]) >= srcPixels {
+					for y := range src.Height {
+						copy(atlas.Planes[c][y*totalW+xOff:y*totalW+xOff+src.Width], src.Planes[c][y*src.Width:(y+1)*src.Width])
+					}
+				} else if c < len(src.IntPlanes) && len(src.IntPlanes[c]) >= srcPixels {
+					chBD := src.BitDepth
+					if chBD.BitsPerSample == 0 {
+						chBD = hdr.bitDepth
+					}
+					if c >= numColor && c-numColor < len(hdr.extraChannels) && hdr.extraChannels[c-numColor].BitDepth.BitsPerSample > 0 {
+						chBD = hdr.extraChannels[c-numColor].BitDepth
+					}
+					for y := range src.Height {
+						for x := range src.Width {
+							atlas.Planes[c][y*totalW+xOff+x] = modularIntToFloat(src.IntPlanes[c][y*src.Width+x], chBD)
+						}
+					}
 				}
 			}
 			positions := make([]patchPosition, len(ps.Placements))
 			for j, pl := range ps.Placements {
+				if pl.X < 0 || pl.Y < 0 || int64(pl.X)+int64(src.Width) > int64(fh.width) || int64(pl.Y)+int64(src.Height) > int64(fh.height) {
+					return nil, nil, formatErr("patches", "patch placement out of frame bounds")
+				}
 				pmode := uint32(1)
 				switch pl.Blend {
 				case BlendReplace:
@@ -953,7 +1075,7 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 				}
 				blends := make([]patchBlend, numExtra+1)
 				for k := range blends {
-					blends[k] = patchBlend{mode: pmode, clamp: pl.Clamp}
+					blends[k] = patchBlend{mode: pmode, alphaChannel: alphaCh, clamp: pl.Clamp}
 				}
 				positions[j] = patchPosition{x: int32(pl.X), y: int32(pl.Y), blending: blends}
 			}
@@ -972,16 +1094,25 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 		hasFeat = true
 	}
 	if len(opts.Splines) > 0 {
+		if !hdr.xybEncoded {
+			return nil, nil, formatErr("splines", "splines require XYB encoding")
+		}
 		feat.splines = opts.Splines
 		fh.flags |= FlagSplines
 		hasFeat = true
 	}
 	if opts.NoiseLUT != nil {
+		if !hdr.xybEncoded {
+			return nil, nil, formatErr("noise", "noise requires XYB encoding")
+		}
 		np := noiseParams{lut: *opts.NoiseLUT}
 		feat.noise = &np
 		fh.flags |= FlagNoise
 		hasFeat = true
 	} else if opts.PhotonNoiseISO > 0 {
+		if !hdr.xybEncoded {
+			return nil, nil, formatErr("noise", "noise requires XYB encoding")
+		}
 		np := noiseParams{lut: noiseLUTFromISO(opts.PhotonNoiseISO)}
 		feat.noise = &np
 		fh.flags |= FlagNoise
@@ -1102,7 +1233,7 @@ func encodeVarDCTCodestream(ctx context.Context, raster *Raster, opts EncodeOpti
 		return nil, err
 	}
 	if fh.flags&FlagUseLFFrame != 0 {
-		lfBytes, err := encodeLFFrameFromVarDCT(ctx, vd, hdr, fh, opts.Workers)
+		lfBytes, err := encodeLFFrameFromVarDCT(ctx, vd, hdr, opts.Workers)
 		if err != nil {
 			return nil, err
 		}

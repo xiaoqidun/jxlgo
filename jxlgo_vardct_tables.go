@@ -577,6 +577,37 @@ func samplesToTransformCoeffs(samp []float64, dctType int) []float64 {
 		coeffs[1] = dcs[1]
 		coeffs[8] = dcs[8]
 		coeffs[9] = dcs[9]
+	case dctHornuss:
+		var dcs [64]float64
+		for y := range 2 {
+			for x := range 2 {
+				center := samp[(4*y+1)*8+(4*x+1)]
+				sum16 := 0.0
+				for iy := range 4 {
+					for ix := range 4 {
+						sum16 += samp[(4*y+iy)*8+(4*x+ix)]
+					}
+				}
+				dcs[y*8+x] = sum16 / 16.0
+				for iy := range 4 {
+					for ix := range 4 {
+						if ix == 0 && iy == 0 {
+							continue
+						}
+						if ix == 1 && iy == 1 {
+							coeffs[(y+2)*8+(x+2)] = samp[(4*y)*8+(4*x)] - center
+							continue
+						}
+						coeffs[(y+iy*2)*8+(x+ix*2)] = samp[(4*y+iy)*8+(4*x+ix)] - center
+					}
+				}
+			}
+		}
+		auxDCT2x2(dcs[:], 8, 2)
+		coeffs[0] = dcs[0]
+		coeffs[1] = dcs[1]
+		coeffs[8] = dcs[8]
+		coeffs[9] = dcs[9]
 	case dct8x4:
 		var dcs [2]float64
 		var sp [32]float64
@@ -623,6 +654,88 @@ func samplesToTransformCoeffs(samp []float64, dctType int) []float64 {
 		}
 		coeffs[0] = 0.5 * (dcs[0] + dcs[1])
 		coeffs[8] = 0.5 * (dcs[0] - dcs[1])
+	case dctAFV0, dctAFV1, dctAFV2, dctAFV3:
+		n := dctType - dctAFV0
+		flipX := n & 1
+		flipY := n >> 1
+		var sAFV [16]float64
+		for iy := range 4 {
+			sy := iy
+			if flipY == 1 {
+				sy = 3 - iy
+			}
+			for ix := range 4 {
+				sx := ix
+				if flipX == 1 {
+					sx = 3 - ix
+				}
+				sAFV[sy*4+sx] = samp[(flipY*4+iy)*8+(flipX*4+ix)]
+			}
+		}
+		var cAFV [16]float64
+		for j := range 16 {
+			sum := 0.0
+			for pos := range 16 {
+				sum += sAFV[pos] * afvBasis[j][pos]
+			}
+			cAFV[j] = sum
+		}
+		dcAFV := cAFV[0] * 0.25
+		for iy := range 4 {
+			startX := 0
+			if iy == 0 {
+				startX = 1
+			}
+			for ix := startX; ix < 4; ix++ {
+				coeffs[(iy*2)*8+(ix*2)] = cAFV[iy*4+ix]
+			}
+		}
+		offX := 4
+		if flipX == 1 {
+			offX = 0
+		}
+		var s44 [16]float64
+		for iy := range 4 {
+			for ix := range 4 {
+				s44[iy*4+ix] = samp[(flipY*4+iy)*8+(offX+ix)]
+			}
+		}
+		c44 := dct2D(s44[:], 4, 4)
+		dc44 := c44[0]
+		for iy := range 4 {
+			startX := 0
+			if iy == 0 {
+				startX = 1
+			}
+			for ix := startX; ix < 4; ix++ {
+				coeffs[(iy*2)*8+(ix*2+1)] = c44[iy*4+ix]
+			}
+		}
+		offY := 4
+		if flipY == 1 {
+			offY = 0
+		}
+		var s48 [32]float64
+		for iy := range 4 {
+			for ix := range 8 {
+				s48[iy*8+ix] = samp[(offY+iy)*8+ix]
+			}
+		}
+		c48 := dct2D(s48[:], 4, 8)
+		dc48 := c48[0]
+		for iy := range 4 {
+			startX := 0
+			if iy == 0 {
+				startX = 1
+			}
+			for ix := startX; ix < 8; ix++ {
+				coeffs[(1+iy*2)*8+ix] = c48[iy*8+ix]
+			}
+		}
+		coeffs[1] = 0.5 * (dcAFV - dc44)
+		c0PlusC8 := 0.5 * (dcAFV + dc44)
+		coeffs[0] = 0.5 * (c0PlusC8 + dc48)
+		coeffs[8] = 0.5 * (c0PlusC8 - dc48)
 	default:
 		return dct2D(samp, 8, 8)
 	}

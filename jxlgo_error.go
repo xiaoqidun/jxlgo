@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 )
 
 // ErrInvalid 表示码流、容器或参数不符合规范
@@ -118,6 +120,12 @@ func (e *LimitError) Error() string {
 		}
 		return fmt.Sprintf("jxl %s limit exceeded (%d > %d)", e.Resource, e.Required, e.Limit)
 	}
+	if e.Resource != "" {
+		if e.Detail != "" {
+			return fmt.Sprintf("jxl %s limit exceeded: %s", e.Resource, e.Detail)
+		}
+		return fmt.Sprintf("jxl %s limit exceeded", e.Resource)
+	}
 	if e.Detail != "" {
 		return "jxl limit exceeded: " + e.Detail
 	}
@@ -178,8 +186,13 @@ func checkLimitsPixels(limits Limits, width, height uint64) error {
 	if limits.MaxPixels == 0 {
 		return nil
 	}
-	if width > 0 && height > limits.MaxPixels/width {
-		return limitErr("pixels", limits.MaxPixels, width*height, "image dimensions exceed limit")
+	hi, lo := bits.Mul64(width, height)
+	if hi != 0 || lo > limits.MaxPixels {
+		req := lo
+		if hi != 0 {
+			req = math.MaxUint64
+		}
+		return limitErr("pixels", limits.MaxPixels, req, "image dimensions exceed limit")
 	}
 	return nil
 }

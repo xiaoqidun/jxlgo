@@ -151,25 +151,25 @@ func (h *codestreamHeader) orientedSize() (int, int) {
 
 // aspectRatioWidth 根据高度与JXL标准宽高比编号推算图像宽度
 // 入参: height 图像高度, ratio 标准宽高比枚举编号
-// 返回: uint32 推算得到的图像宽度
-func aspectRatioWidth(height, ratio uint32) uint32 {
+// 返回: uint64 推算得到的图像宽度
+func aspectRatioWidth(height, ratio uint32) uint64 {
 	switch ratio {
 	case 1:
-		return height
+		return uint64(height)
 	case 2:
-		return uint32((uint64(height) * 6) / 5)
+		return (uint64(height) * 6) / 5
 	case 3:
-		return uint32((uint64(height) * 4) / 3)
+		return (uint64(height) * 4) / 3
 	case 4:
-		return uint32((uint64(height) * 3) / 2)
+		return (uint64(height) * 3) / 2
 	case 5:
-		return uint32((uint64(height) * 16) / 9)
+		return (uint64(height) * 16) / 9
 	case 6:
-		return uint32((uint64(height) * 5) / 4)
+		return (uint64(height) * 5) / 4
 	case 7:
-		return uint32(uint64(height) * 2)
+		return uint64(height) * 2
 	default:
-		return height
+		return uint64(height)
 	}
 }
 
@@ -201,7 +201,11 @@ func readSizeHeader(br *bitReader) (uint32, uint32, error) {
 	ratio := uint32(ratioVal)
 	var width uint32
 	if ratio != 0 {
-		width = aspectRatioWidth(height, ratio)
+		w64 := aspectRatioWidth(height, ratio)
+		if w64 == 0 || w64 > (1<<30) {
+			return 0, 0, formatErr("header", "aspect ratio width out of range")
+		}
+		width = uint32(w64)
 	} else if div8 {
 		v, err := br.readBits(5)
 		if err != nil {
@@ -214,8 +218,8 @@ func readSizeHeader(br *bitReader) (uint32, uint32, error) {
 			return 0, 0, err
 		}
 	}
-	if width == 0 || height == 0 {
-		return 0, 0, formatErr("header", "zero image dimension")
+	if width == 0 || height == 0 || width > (1<<30) || height > (1<<30) {
+		return 0, 0, formatErr("header", "invalid image dimension")
 	}
 	return width, height, nil
 }
@@ -272,7 +276,11 @@ func readPreviewHeader(br *bitReader) (PreviewHeader, error) {
 	ratio := uint32(ratioVal)
 	var width uint32
 	if ratio != 0 {
-		width = aspectRatioWidth(height, ratio)
+		w64 := aspectRatioWidth(height, ratio)
+		if w64 == 0 || w64 > (1<<30) {
+			return PreviewHeader{}, formatErr("header", "preview aspect ratio width out of range")
+		}
+		width = uint32(w64)
 	} else if div8 {
 		v, err := br.readU32(16, 0, 32, 0, 1, 5, 33, 9)
 		if err != nil {
@@ -367,7 +375,7 @@ func readBitDepth(br *bitReader) (BitDepth, error) {
 		if err != nil {
 			return BitDepth{}, err
 		}
-		if bps < 1 || bps > 31 {
+		if bps < 1 || bps > 32 {
 			return BitDepth{}, formatErrf("header", "invalid integer bits_per_sample %d", bps)
 		}
 		return BitDepth{FloatSample: false, BitsPerSample: bps}, nil
@@ -398,10 +406,21 @@ func writeBitDepth(bw *bitWriter, bd BitDepth) error {
 	if bd.BitsPerSample == 0 {
 		bd.BitsPerSample = 8
 	}
-	bw.writeBool(bd.FloatSample)
 	if !bd.FloatSample {
+		if bd.BitsPerSample < 1 || bd.BitsPerSample > 32 {
+			return formatErrf("header", "invalid integer bits_per_sample %d", bd.BitsPerSample)
+		}
+		bw.writeBool(false)
 		return bw.writeU32(bd.BitsPerSample, 8, 0, 10, 0, 12, 0, 1, 6)
 	}
+	if bd.BitsPerSample < 5 || bd.BitsPerSample > 32 || bd.ExpBits < 2 || bd.ExpBits > 8 {
+		return formatErrf("header", "invalid float bit depth %d exp %d", bd.BitsPerSample, bd.ExpBits)
+	}
+	mantBits := int(bd.BitsPerSample) - int(bd.ExpBits) - 1
+	if mantBits < 2 || mantBits > 23 {
+		return formatErrf("header", "invalid float mantissa bits %d", mantBits)
+	}
+	bw.writeBool(true)
 	if err := bw.writeU32(bd.BitsPerSample, 32, 0, 16, 0, 24, 0, 1, 6); err != nil {
 		return err
 	}
@@ -435,6 +454,9 @@ func readExtraChannelInfo(br *bitReader) (ExtraChannelInfo, error) {
 	if err != nil {
 		return ExtraChannelInfo{}, err
 	}
+	if dimShift > 8 {
+		return ExtraChannelInfo{}, formatErrf("header", "invalid extra channel dim_shift %d", dimShift)
+	}
 	nameLen, err := br.readU32(0, 0, 0, 4, 16, 5, 48, 10)
 	if err != nil {
 		return ExtraChannelInfo{}, err
@@ -452,11 +474,13 @@ func readExtraChannelInfo(br *bitReader) (ExtraChannelInfo, error) {
 		name = string(nb)
 	}
 	ec := ExtraChannelInfo{
-		Type:       ExtraChannelType(tVal),
-		BitDepth:   bd,
-		DimShift:   dimShift,
-		Name:       name,
-		CFAChannel: 1,
+		Type:     ExtraChannelType(tVal),
+		BitDepth: bd,
+		DimShift: dimShift,
+		Name:     name,
+	}
+	if ec.Type == ExtraChannelNonOptional {
+		return ExtraChannelInfo{}, unsupportedErr("header", "non-optional extra channel")
 	}
 	if ec.Type == ExtraChannelAlpha {
 		ec.AlphaAssociated, err = br.readBool()
@@ -583,6 +607,11 @@ func readColorEncoding(br *bitReader) (ColorEncoding, error) {
 		return ce, err
 	}
 	ce.ColorSpace = ColorSpace(cs)
+	switch ce.ColorSpace {
+	case ColorSpaceRGB, ColorSpaceGray, ColorSpaceXYB, ColorSpaceUnknown:
+	default:
+		return ce, formatErrf("header", "invalid colour space %d", cs)
+	}
 	useDesc := !ce.WantICC
 	notXYB := ce.ColorSpace != ColorSpaceXYB
 	if useDesc && notXYB {
@@ -591,6 +620,11 @@ func readColorEncoding(br *bitReader) (ColorEncoding, error) {
 			return ce, err
 		}
 		ce.WhitePoint = WhitePoint(wp)
+		switch ce.WhitePoint {
+		case WhitePointD65, WhitePointCustom, WhitePointE, WhitePointDCI:
+		default:
+			return ce, formatErrf("header", "invalid white point %d", wp)
+		}
 		if ce.WhitePoint == WhitePointCustom {
 			ce.CustomWhite, err = readCustomXY(br)
 			if err != nil {
@@ -603,6 +637,11 @@ func readColorEncoding(br *bitReader) (ColorEncoding, error) {
 				return ce, err
 			}
 			ce.Primaries = Primaries(pr)
+			switch ce.Primaries {
+			case PrimariesSRGB, PrimariesCustom, PrimariesBT2100, PrimariesP3:
+			default:
+				return ce, formatErrf("header", "invalid primaries %d", pr)
+			}
 			if ce.Primaries == PrimariesCustom {
 				ce.CustomRed, err = readCustomXY(br)
 				if err != nil {
@@ -629,6 +668,9 @@ func readColorEncoding(br *bitReader) (ColorEncoding, error) {
 			if err != nil {
 				return ce, err
 			}
+			if g < 1 || g > 10000000 {
+				return ce, formatErrf("header", "invalid gamma %d", g)
+			}
 			ce.Gamma = float64(g) * 1e-7
 		} else {
 			tf, err := br.readEnum()
@@ -636,12 +678,22 @@ func readColorEncoding(br *bitReader) (ColorEncoding, error) {
 				return ce, err
 			}
 			ce.TransferFunction = TransferFunction(tf)
+			switch ce.TransferFunction {
+			case Transfer709, TransferUnknown, TransferLinear, TransferSRGB, TransferPQ, TransferDCI, TransferHLG:
+			default:
+				return ce, formatErrf("header", "invalid transfer function %d", tf)
+			}
 		}
 		ri, err := br.readEnum()
 		if err != nil {
 			return ce, err
 		}
 		ce.RenderingIntent = RenderingIntent(ri)
+		switch ce.RenderingIntent {
+		case IntentPerceptual, IntentRelative, IntentSaturation, IntentAbsolute:
+		default:
+			return ce, formatErrf("header", "invalid rendering intent %d", ri)
+		}
 	}
 	return ce, nil
 }
@@ -705,8 +757,11 @@ func writeColorEncoding(bw *bitWriter, ce ColorEncoding) error {
 	}
 	bw.writeBool(ce.HaveGamma)
 	if ce.HaveGamma {
-		g := uint64(math.Round(ce.Gamma * 1e7))
-		bw.writeBits(g, 24)
+		gf := math.Round(ce.Gamma * 1e7)
+		if math.IsNaN(gf) || math.IsInf(gf, 0) || gf < 1 || gf > 10000000 {
+			return formatErrf("header", "invalid gamma %v", ce.Gamma)
+		}
+		bw.writeBits(uint64(gf), 24)
 	} else {
 		if err := bw.writeEnum(uint32(ce.TransferFunction)); err != nil {
 			return err
@@ -747,6 +802,9 @@ func readToneMapping(br *bitReader) (ToneMapping, error) {
 	tm.LinearBelow, err = br.readF16()
 	if err != nil {
 		return tm, err
+	}
+	if tm.IntensityTarget <= 0 || tm.MinNits < 0 || tm.MinNits > tm.IntensityTarget || tm.LinearBelow < 0 || (tm.RelativeToMax && tm.LinearBelow > 1.0) {
+		return tm, formatErr("header", "invalid tone mapping parameters")
 	}
 	return tm, nil
 }

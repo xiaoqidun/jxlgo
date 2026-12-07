@@ -16,18 +16,36 @@ package jxlgo
 
 import (
 	"context"
+	"fmt"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 )
+
+// workerPanicError 封装工作Goroutine捕获的panic值及其原始调用栈
+type workerPanicError struct {
+	value any
+	stack []byte
+}
+
+// Error 返回包含原始panic值与调用栈的错误描述
+// 返回: string 错误信息文本
+func (e *workerPanicError) Error() string {
+	return fmt.Sprintf("jxl worker panic: %v\n%s", e.value, e.stack)
+}
+
+// Unwrap 返回原始panic携带的底层error（非error时返回nil）
+// 返回: error 底层错误对象
+func (e *workerPanicError) Unwrap() error {
+	err, _ := e.value.(error)
+	return err
+}
 
 // normalizeWorkers 规范化并发工作Goroutine数量，非正值时回退为GOMAXPROCS
 // 入参: requested 请求的并发数
 // 返回: int 规范化后的正整数并发数
 func normalizeWorkers(requested int) int {
-	if requested == 1 {
-		return 1
-	}
 	if requested <= 0 {
 		requested = runtime.GOMAXPROCS(0)
 	}
@@ -76,6 +94,7 @@ func runWorkers(ctx context.Context, workers, tasks int, fn func(context.Context
 	var mu sync.Mutex
 	var firstErr error
 	var panicVal any
+	var panicStack []byte
 	var hasPanic bool
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -88,6 +107,7 @@ func runWorkers(ctx context.Context, workers, tasks int, fn func(context.Context
 					if !hasPanic {
 						hasPanic = true
 						panicVal = r
+						panicStack = debug.Stack()
 					}
 					mu.Unlock()
 					cancel()
@@ -115,7 +135,7 @@ func runWorkers(ctx context.Context, workers, tasks int, fn func(context.Context
 	}
 	wg.Wait()
 	if hasPanic {
-		panic(panicVal)
+		panic(&workerPanicError{value: panicVal, stack: panicStack})
 	}
 	if firstErr != nil {
 		return firstErr

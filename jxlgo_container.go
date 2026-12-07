@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"math"
+	"math/bits"
 
 	"github.com/andybalholm/brotli"
 )
@@ -37,6 +39,7 @@ type parsedContainer struct {
 	jbrd           []byte
 	exif           []byte
 	exifs          [][]byte
+	exifOffsets    []uint32
 	exifTIFFOffset uint32
 	xml            [][]byte
 	jumbf          [][]byte
@@ -106,6 +109,15 @@ func parseContainer(data []byte, limits Limits) (*parsedContainer, error) {
 	var seenJxli bool
 	var seenJhgm bool
 	var seenJbrd bool
+	var usedMem uint64
+	addMem := func(n uint64, detail string) error {
+		sum, carry := bits.Add64(usedMem, n, 0)
+		if carry != 0 {
+			sum = math.MaxUint64
+		}
+		usedMem = sum
+		return checkLimitsMemory(limits, usedMem, detail)
+	}
 	for pos < len(data) {
 		if pos+8 > len(data) {
 			return nil, formatErr("container", "truncated box header")
@@ -135,7 +147,7 @@ func parseContainer(data []byte, limits Limits) (*parsedContainer, error) {
 			if rawSize < 8 {
 				return nil, formatErr("container", "invalid box size")
 			}
-			if int(rawSize) > len(data)-pos {
+			if uint64(rawSize) > uint64(len(data)-pos) {
 				return nil, formatErr("container", "box extends past end of file")
 			}
 			payloadEnd = pos + int(rawSize)
@@ -146,8 +158,18 @@ func parseContainer(data []byte, limits Limits) (*parsedContainer, error) {
 				return nil, formatErr("container", "first box must be JXL signature")
 			}
 		} else if boxIdx == 1 {
-			if boxType != [4]byte{'f', 't', 'y', 'p'} || len(payload) != 12 || !bytes.Equal(payload[:4], []byte("jxl ")) {
+			if boxType != [4]byte{'f', 't', 'y', 'p'} || len(payload) < 12 || (len(payload)-8)%4 != 0 || !bytes.Equal(payload[:4], []byte("jxl ")) {
 				return nil, formatErr("container", "second box must be ftyp")
+			}
+			hasCompatJXL := false
+			for off := 8; off < len(payload); off += 4 {
+				if bytes.Equal(payload[off:off+4], []byte("jxl ")) {
+					hasCompatJXL = true
+					break
+				}
+			}
+			if !hasCompatJXL {
+				return nil, formatErr("container", "ftyp box missing jxl compatible brand")
 			}
 		} else {
 			effType := boxType
@@ -161,8 +183,18 @@ func parseContainer(data []byte, limits Limits) (*parsedContainer, error) {
 				if effType == [4]byte{'b', 'r', 'o', 'b'} || effType == [4]byte{'j', 'b', 'r', 'd'} || (effType[0] == 'j' && effType[1] == 'x' && effType[2] == 'l') {
 					return nil, formatErr("container", "forbidden payload box type inside brob")
 				}
-				dec, err := brotliDecompress(payload[4:], limits)
+				brobLimits := limits
+				if limits.MaxMemoryBytes > 0 {
+					if usedMem >= limits.MaxMemoryBytes {
+						return nil, limitErr("memory", limits.MaxMemoryBytes, usedMem+1, "container payload exceeds memory limit")
+					}
+					brobLimits.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
+				}
+				dec, err := brotliDecompress(payload[4:], brobLimits)
 				if err != nil {
+					return nil, err
+				}
+				if err := addMem(uint64(len(dec)), "container brob payload exceeds memory limit"); err != nil {
 					return nil, err
 				}
 				effData = dec
@@ -178,6 +210,9 @@ func parseContainer(data []byte, limits Limits) (*parsedContainer, error) {
 			case [4]byte{'j', 'x', 'l', 'l'}:
 				if boxIdx != 2 || seenJxll || len(effData) != 1 {
 					return nil, formatErr("container", "invalid jxll box")
+				}
+				if effData[0] != 5 && effData[0] != 10 {
+					return nil, unsupportedErr("container", "unsupported jxll level")
 				}
 				seenJxll = true
 				res.level = effData[0]
@@ -199,6 +234,9 @@ func parseContainer(data []byte, limits Limits) (*parsedContainer, error) {
 					return nil, formatErr("container", "out-of-order jxlp index")
 				}
 				expectedJxlpIdx++
+				if err := addMem(uint64(len(effData)-4), "container jxlp payload exceeds memory limit"); err != nil {
+					return nil, err
+				}
 				jxlpBuf.Write(effData[4:])
 				if isLast {
 					jxlpEnded = true
@@ -207,11 +245,16 @@ func parseContainer(data []byte, limits Limits) (*parsedContainer, error) {
 				if len(effData) < 4 {
 					return nil, formatErr("container", "truncated Exif box")
 				}
+				tiffOff := binary.BigEndian.Uint32(effData[:4])
+				if uint64(tiffOff) > uint64(len(effData)-4) {
+					return nil, formatErr("container", "Exif tiff_header_offset exceeds payload")
+				}
 				if len(res.exifs) == 0 {
-					res.exifTIFFOffset = binary.BigEndian.Uint32(effData[:4])
+					res.exifTIFFOffset = tiffOff
 					res.exif = effData[4:]
 				}
 				res.exifs = append(res.exifs, effData[4:])
+				res.exifOffsets = append(res.exifOffsets, tiffOff)
 			case [4]byte{'x', 'm', 'l', ' '}:
 				res.xml = append(res.xml, effData)
 			case [4]byte{'j', 'u', 'm', 'b'}:
@@ -265,7 +308,11 @@ func parseContainer(data []byte, limits Limits) (*parsedContainer, error) {
 func brotliDecompress(src []byte, limits Limits) ([]byte, error) {
 	r := brotli.NewReader(bytes.NewReader(src))
 	if limits.MaxMemoryBytes > 0 {
-		lr := io.LimitReader(r, int64(limits.MaxMemoryBytes)+1)
+		readCap := int64(math.MaxInt64)
+		if limits.MaxMemoryBytes < uint64(math.MaxInt64) {
+			readCap = int64(limits.MaxMemoryBytes) + 1
+		}
+		lr := io.LimitReader(r, readCap)
 		out, err := io.ReadAll(lr)
 		if err != nil {
 			return nil, formatErrf("brotli", "decompress failed: %v", err)
@@ -318,8 +365,8 @@ func parseFrameIndex(data []byte) (*FrameIndex, error) {
 	tNum := binary.BigEndian.Uint32(data[pos : pos+4])
 	tDen := binary.BigEndian.Uint32(data[pos+4 : pos+8])
 	pos += 8
-	if tDen == 0 {
-		return nil, formatErr("jxli", "zero tick denominator")
+	if tNum == 0 || tDen == 0 {
+		return nil, formatErr("jxli", "zero tick unit")
 	}
 	if nf > uint64(len(data)-pos)/3 {
 		return nil, formatErr("jxli", "frame index entry count exceeds box length")
@@ -347,6 +394,9 @@ func parseFrameIndex(data []byte) (*FrameIndex, error) {
 			FrameCount:  fc,
 		})
 	}
+	if pos != len(data) {
+		return nil, formatErr("jxli", "trailing bytes in jxli box")
+	}
 	return &FrameIndex{
 		TNum:    tNum,
 		TDen:    tDen,
@@ -356,9 +406,9 @@ func parseFrameIndex(data []byte) (*FrameIndex, error) {
 
 // encodeFrameIndex 将FrameIndex结构序列化为jxli盒载荷字节
 // 入参: fi 帧索引结构
-// 返回: []byte 序列化后的jxli载荷, error 索引为空或分母为零时返回错误
+// 返回: []byte 序列化后的jxli载荷, error 索引为空或时间基非法时返回错误
 func encodeFrameIndex(fi *FrameIndex) ([]byte, error) {
-	if fi == nil || fi.TDen == 0 {
+	if fi == nil || fi.TNum == 0 || fi.TDen == 0 {
 		return nil, formatErr("jxli", "invalid frame index")
 	}
 	out := appendVarint(nil, uint64(len(fi.Entries)))
@@ -407,6 +457,9 @@ func parseGainMap(data []byte, limits Limits) (*GainMap, error) {
 		if err := br.zeroPadToByte(); err != nil {
 			return nil, err
 		}
+		if br.byteOffset() != altCESize {
+			return nil, formatErr("jhgm", "trailing bytes in gain map colour encoding")
+		}
 		gm.HasAltColor = true
 		gm.AltColorEncoding = ce
 		pos += altCESize
@@ -415,6 +468,13 @@ func parseGainMap(data []byte, limits Limits) (*GainMap, error) {
 	pos += 4
 	if altICCSize > uint64(len(data)-pos) {
 		return nil, formatErr("jhgm", "truncated gain map ICC")
+	}
+	if gm.HasAltColor {
+		if gm.AltColorEncoding.WantICC != (altICCSize > 0) {
+			return nil, formatErr("jhgm", "gain map alternate colour encoding ICC presence mismatch")
+		}
+	} else if altICCSize > 0 {
+		return nil, formatErr("jhgm", "gain map ICC present without alternate colour encoding")
 	}
 	if altICCSize > 0 {
 		br := newBitReader(data[pos : pos+int(altICCSize)])
@@ -425,22 +485,42 @@ func parseGainMap(data []byte, limits Limits) (*GainMap, error) {
 		if err := br.zeroPadToByte(); err != nil {
 			return nil, err
 		}
+		if uint64(br.byteOffset()) != altICCSize {
+			return nil, formatErr("jhgm", "trailing bytes in gain map ICC")
+		}
 		gm.AltICC = icc
 		pos += int(altICCSize)
 	}
-	gm.Codestream = append([]byte(nil), data[pos:]...)
+	cs := data[pos:]
+	if len(cs) > 0 && detectFormat(cs) != FormatCodestream {
+		return nil, formatErr("jhgm", "gain map payload must be bare JXL codestream")
+	}
+	gm.Codestream = append([]byte(nil), cs...)
 	return gm, nil
 }
 
 // encodeGainMap 将GainMap结构编码为ISO/IEC 18181-2 jhgm盒载荷字节
 // 入参: gm 增益图结构
-// 返回: []byte 序列化后的jhgm载荷, error 增益图为空或字段长度超限时返回错误
+// 返回: []byte 序列化后的jhgm载荷, error 增益图为空、版本不支持或字段长度超限时返回错误
 func encodeGainMap(gm *GainMap) ([]byte, error) {
 	if gm == nil {
 		return nil, formatErr("jhgm", "nil gain map")
 	}
+	if gm.Version != 0 {
+		return nil, unsupportedErr("jhgm", "unsupported jhgm version")
+	}
 	if len(gm.Metadata) > 0xffff {
 		return nil, formatErr("jhgm", "gain map metadata exceeds 65535 bytes")
+	}
+	if gm.HasAltColor {
+		if gm.AltColorEncoding.WantICC != (len(gm.AltICC) > 0) {
+			return nil, formatErr("jhgm", "gain map alternate colour encoding ICC presence mismatch")
+		}
+	} else if len(gm.AltICC) > 0 {
+		return nil, formatErr("jhgm", "gain map ICC present without alternate colour encoding")
+	}
+	if len(gm.Codestream) > 0 && detectFormat(gm.Codestream) != FormatCodestream {
+		return nil, formatErr("jhgm", "gain map payload must be bare JXL codestream")
 	}
 	var buf bytes.Buffer
 	buf.WriteByte(gm.Version)
@@ -499,6 +579,9 @@ func appendBox(dst []byte, boxType [4]byte, payload []byte) []byte {
 func appendMaybeCompressedBox(dst []byte, boxType [4]byte, payload []byte, compress bool) ([]byte, error) {
 	if !compress {
 		return appendBox(dst, boxType, payload), nil
+	}
+	if boxType == [4]byte{'b', 'r', 'o', 'b'} || boxType == [4]byte{'j', 'b', 'r', 'd'} || (boxType[0] == 'j' && boxType[1] == 'x' && boxType[2] == 'l') {
+		return nil, formatErr("container", "forbidden payload box type inside brob")
 	}
 	comp, err := brotliCompress(payload, brotli.DefaultCompression)
 	if err != nil {

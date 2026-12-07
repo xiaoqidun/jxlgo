@@ -16,14 +16,17 @@ package jxlgo
 
 import (
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"io"
+	"math"
+	"math/bits"
 	"sync"
 )
 
 // errStopFrames 表示在首帧解码完成后提前终止帧迭代的内部哨兵错误
-var errStopFrames = formatErr("decoder", "stop frame iteration")
+var errStopFrames = errors.New("stop frame iteration")
 
 // Decoder 表示可复用的JXL图像与动画解码器
 type Decoder struct {
@@ -59,22 +62,9 @@ func NewDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder
 	if opts != nil {
 		o = *opts
 	}
-	var data []byte
-	var err error
-	if o.Limits.MaxInputBytes > 0 {
-		lr := io.LimitReader(r, int64(o.Limits.MaxInputBytes)+1)
-		data, err = io.ReadAll(lr)
-		if err != nil {
-			return nil, err
-		}
-		if uint64(len(data)) > o.Limits.MaxInputBytes {
-			return nil, limitErr("input", o.Limits.MaxInputBytes, uint64(len(data)), "input stream exceeds limit")
-		}
-	} else {
-		data, err = io.ReadAll(r)
-		if err != nil {
-			return nil, err
-		}
+	data, err := readAllWithLimit(r, o.Limits.MaxInputBytes)
+	if err != nil {
+		return nil, err
 	}
 	return newDecoderFromBytes(ctx, data, o)
 }
@@ -97,9 +87,19 @@ func NewDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 	if err := checkLimitsInput(o.Limits, uint64(size)); err != nil {
 		return nil, err
 	}
-	data := make([]byte, size)
-	if _, err := r.ReadAt(data, 0); err != nil && err != io.EOF {
+	if err := checkLimitsMemory(o.Limits, uint64(size), "input buffer"); err != nil {
 		return nil, err
+	}
+	if uint64(size) > uint64(int(^uint(0)>>1)) {
+		return nil, formatErr("decoder", "input size exceeds platform addressable range")
+	}
+	data := make([]byte, size)
+	n, err := r.ReadAt(data, 0)
+	if err != nil && (err != io.EOF || int64(n) != size) {
+		return nil, err
+	}
+	if int64(n) != size {
+		return nil, io.ErrUnexpectedEOF
 	}
 	return newDecoderFromBytes(ctx, data, o)
 }
@@ -199,6 +199,7 @@ func (d *Decoder) Close() error {
 	d.closed = true
 	d.container = nil
 	d.header = nil
+	d.info = Info{}
 	return nil
 }
 
@@ -207,7 +208,7 @@ func (d *Decoder) Close() error {
 func (d *Decoder) Info() Info {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.info
+	return cloneInfo(d.info)
 }
 
 // Config 返回标准库image.Config摘要
@@ -234,8 +235,14 @@ func (d *Decoder) Config() image.Config {
 		} else {
 			cm = color.GrayModel
 		}
-	case blackIdx >= 0 && alphaIdx < 0 && !highDepth:
-		cm = color.CMYKModel
+	case info.ColorEncoding.ColorSpace != ColorSpaceGray && blackIdx >= 0:
+		if alphaIdx < 0 && !highDepth {
+			cm = color.CMYKModel
+		} else if highDepth {
+			cm = color.NRGBA64Model
+		} else {
+			cm = color.NRGBAModel
+		}
 	case highDepth:
 		if premul {
 			cm = color.RGBA64Model
@@ -346,7 +353,7 @@ func (d *Decoder) DecodeAll(ctx context.Context) (*Animation, error) {
 	pc := d.container
 	hdr := d.header
 	opts := d.opts
-	info := d.info
+	info := cloneInfo(d.info)
 	start := d.framesStart
 	d.mu.Unlock()
 	var frames []Frame
@@ -405,6 +412,9 @@ func (d *Decoder) DecodeImage(ctx context.Context) (image.Image, error) {
 // 返回: *Raster 预览帧光栅数据, error 解码器已关闭或解码错误
 func (d *Decoder) DecodePreview(ctx context.Context) (*Raster, error) {
 	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -423,7 +433,13 @@ func (d *Decoder) DecodePreview(ctx context.Context) (*Raster, error) {
 	if err != nil {
 		return nil, err
 	}
-	numGroups, numLFGroups, numSections, err := checkFrameLimits(opts.Limits, hdr, pfh)
+	if pfh.frameType != FrameRegular && pfh.frameType != FrameSkipProgressive {
+		return nil, formatErr("frame", "preview frame must be regular")
+	}
+	prevHdr := *hdr
+	prevHdr.width = hdr.preview.Width
+	prevHdr.height = hdr.preview.Height
+	numGroups, numLFGroups, numSections, err := checkFrameLimits(opts.Limits, &prevHdr, pfh)
 	if err != nil {
 		return nil, err
 	}
@@ -435,9 +451,6 @@ func (d *Decoder) DecodePreview(ctx context.Context) (*Raster, error) {
 	if err != nil {
 		return nil, err
 	}
-	prevHdr := *hdr
-	prevHdr.width = pfh.width
-	prevHdr.height = pfh.height
 	pfh.isLast = true
 	pfh.normalFrame = true
 	var st decodeSessionState
@@ -449,6 +462,9 @@ func (d *Decoder) DecodePreview(ctx context.Context) (*Raster, error) {
 // 返回: *Raster 增益图光栅数据, error 解码器已关闭、嵌套非法或解码错误
 func (d *Decoder) DecodeGainMap(ctx context.Context) (*Raster, error) {
 	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -460,7 +476,12 @@ func (d *Decoder) DecodeGainMap(ctx context.Context) (*Raster, error) {
 	if pc.gainMap == nil || len(pc.gainMap.Codestream) == 0 {
 		return nil, nil
 	}
-	gmDec, err := newDecoderFromBytes(ctx, pc.gainMap.Codestream, opts)
+	if detectFormat(pc.gainMap.Codestream) != FormatCodestream {
+		return nil, formatErr("jhgm", "embedded gain map must be a bare codestream")
+	}
+	gmOpts := opts
+	gmOpts.Warning = nil
+	gmDec, err := newDecoderFromBytes(ctx, pc.gainMap.Codestream, gmOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -517,16 +538,29 @@ func checkFrameLimits(limits Limits, hdr *codestreamHeader, fh *frameHeader) (nu
 	if fh.doYCbCr || hdr.xybEncoded || fh.encoding == EncodingVarDCT {
 		numChans = uint64(3 + len(hdr.extraChannels))
 	}
-	pixels := uint64(fh.width) * uint64(fh.height)
-	codedPixels := uint64(codedW) * uint64(codedH)
-	if uint64(fh.width) > 0 && uint64(fh.height) > maxIntU/uint64(fh.width) {
+	hiP, pixels := bits.Mul64(uint64(fh.width), uint64(fh.height))
+	if hiP != 0 || pixels > maxIntU {
 		return 0, 0, 0, formatErr("frame", "frame pixel count overflow")
 	}
+	hiC, codedPixels := bits.Mul64(uint64(codedW), uint64(codedH))
+	if hiC != 0 || codedPixels > maxIntU {
+		return 0, 0, 0, formatErr("frame", "coded frame pixel count overflow")
+	}
+	hiH, canvasPixels := bits.Mul64(uint64(hdr.width), uint64(hdr.height))
+	if hiH != 0 || canvasPixels > maxIntU {
+		return 0, 0, 0, formatErr("frame", "canvas pixel count overflow")
+	}
+	maxPixels := max(max(pixels, codedPixels), canvasPixels)
 	bytesPerPixel := numChans * 8
 	if fh.encoding == EncodingVarDCT {
 		bytesPerPixel += 16
 	}
-	estMem := max(pixels, codedPixels)*bytesPerPixel + nsec*24
+	hiM, pixMem := bits.Mul64(maxPixels, bytesPerPixel)
+	hiS, secMem := bits.Mul64(nsec, 24)
+	estMem, carry := bits.Add64(pixMem, secMem, 0)
+	if hiM != 0 || hiS != 0 || carry != 0 {
+		estMem = math.MaxUint64
+	}
 	if err := checkLimitsMemory(limits, estMem, "frame working memory"); err != nil {
 		return 0, 0, 0, err
 	}
@@ -547,6 +581,9 @@ func readLFChannelDequant(br *bitReader) ([3]float32, error) {
 			weights[i], err = br.readF16()
 			if err != nil {
 				return weights, err
+			}
+			if math.IsNaN(float64(weights[i])) || math.IsInf(float64(weights[i]), 0) || weights[i] < 1e-8 {
+				return weights, formatErr("frame", "invalid LF channel dequant weight")
 			}
 		}
 	}
@@ -710,7 +747,7 @@ func decodeSingleFrame(
 		}
 		baseCorrX = float64(corr.baseCorrX)
 		baseCorrB = float64(corr.baseCorrB)
-		vd = initVarDCTFrameData(fh, lfDequant, q, bctx, corr, false)
+		vd = initVarDCTFrameData(fh, lfDequant, q, bctx, corr)
 	}
 	if splines != nil {
 		dequantizeSplines(splines, baseCorrX, baseCorrB)
@@ -730,24 +767,33 @@ func decodeSingleFrame(
 	if err := decodeModularSubstream(lfGlobalBR, gmod, globalTree, 0, fh.groupDim(), false); err != nil {
 		return nil, err
 	}
-	if vd != nil && fh.flags&FlagUseLFFrame != 0 {
+	if fh.flags&FlagUseLFFrame != 0 {
 		if fh.lfLevel >= 4 {
-			return nil, formatErr("vardct", "invalid LF frame level")
+			return nil, formatErr("frame", "invalid LF frame level")
 		}
 		lfBuf := st.lfFrames[fh.lfLevel]
-		if lfBuf == nil || len(lfBuf.planes) < 3 || lfBuf.width <= 0 || lfBuf.height <= 0 {
-			return nil, formatErr("vardct", "missing referenced LF frame")
+		if lfBuf == nil || lfBuf.width <= 0 || lfBuf.height <= 0 {
+			return nil, formatErr("frame", "missing referenced LF frame")
 		}
-		for c := range 3 {
-			if len(lfBuf.planes[c]) < lfBuf.width*lfBuf.height {
+		if vd != nil {
+			if len(lfBuf.planes) != 1 && len(lfBuf.planes) < 3 {
 				return nil, formatErr("vardct", "corrupted referenced LF frame")
 			}
-			cw, ch := vd.lfBlocksW[c], vd.lfBlocksH[c]
-			for y := range ch {
-				sy := min(y, lfBuf.height-1)
-				for x := range cw {
-					sx := min(x, lfBuf.width-1)
-					vd.lfPlanes[c][y*cw+x] = float64(lfBuf.planes[c][sy*lfBuf.width+sx])
+			for c := range 3 {
+				srcIdx := c
+				if len(lfBuf.planes) == 1 {
+					srcIdx = 0
+				}
+				if len(lfBuf.planes[srcIdx]) < lfBuf.width*lfBuf.height {
+					return nil, formatErr("vardct", "corrupted referenced LF frame")
+				}
+				cw, ch := vd.lfBlocksW[c], vd.lfBlocksH[c]
+				for y := range ch {
+					sy := min(y, lfBuf.height-1)
+					for x := range cw {
+						sx := min(x, lfBuf.width-1)
+						vd.lfPlanes[c][y*cw+x] = float64(lfBuf.planes[srcIdx][sy*lfBuf.width+sx])
+					}
 				}
 			}
 		}
@@ -758,7 +804,7 @@ func decodeSingleFrame(
 				return nil, err
 			}
 			applyAdaptiveLFSmoothing(vd, fh)
-			dm, err := readDequantMatrices(sharedBR, globalTree, numLFGroups, int(hdr.bitDepth.BitsPerSample))
+			dm, err := readDequantMatrices(sharedBR, globalTree, numLFGroups)
 			if err != nil {
 				return nil, err
 			}
@@ -792,6 +838,9 @@ func decodeSingleFrame(
 		}
 	} else {
 		for lfg := range numLFGroups {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			lbr := getBR(1 + lfg)
 			if vd != nil {
 				if err := decodeVarDCTLFGroup(lbr, vd, gmod, globalTree, fh, hdr, lfg, numLFGroups); err != nil {
@@ -811,7 +860,7 @@ func decodeSingleFrame(
 		if vd != nil {
 			applyAdaptiveLFSmoothing(vd, fh)
 			hfGlobalBR := getBR(1 + numLFGroups)
-			dm, err := readDequantMatrices(hfGlobalBR, globalTree, numLFGroups, int(hdr.bitDepth.BitsPerSample))
+			dm, err := readDequantMatrices(hfGlobalBR, globalTree, numLFGroups)
 			if err != nil {
 				return nil, err
 			}
@@ -822,6 +871,9 @@ func decodeSingleFrame(
 				return nil, err
 			}
 			vd.numPresets = int(npVal) + 1
+			if vd.numPresets > numGroups {
+				return nil, formatErr("vardct", "invalid HF preset count")
+			}
 			vd.hfPasses = make([]hfPassData, fh.passes.NumPasses)
 			for p := range int(fh.passes.NumPasses) {
 				vd.hfPasses[p], err = readHFPass(hfGlobalBR, vd.numPresets, vd.bctx.numBlockCtx)
@@ -835,6 +887,9 @@ func decodeSingleFrame(
 			maxPasses = opts.MaxPasses
 		}
 		for p := range maxPasses {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			passBase := 2 + numLFGroups + p*numGroups
 			for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
 				if !gmod.channels[i].decoded && gmod.channels[i].data == nil {
@@ -868,7 +923,16 @@ func decodeSingleFrame(
 	var rawIntPlanes [][]int32
 	preserveInt := vd == nil && !hdr.xybEncoded && !fh.doYCbCr && !hdr.bitDepth.FloatSample &&
 		fh.upsampling == 1 && !fh.restoration.Gaborish && fh.restoration.EPFIters == 0 &&
-		fh.flags&(FlagPatches|FlagSplines|FlagNoise) == 0 && fh.resetsCanvas && fh.frameType == FrameRegular
+		fh.flags&(FlagPatches|FlagSplines|FlagNoise|FlagUseLFFrame) == 0 && fh.resetsCanvas && fh.frameType == FrameRegular &&
+		fh.x0 == 0 && fh.y0 == 0 && fh.width == hdr.width && fh.height == hdr.height
+	if preserveInt {
+		for _, ebi := range fh.ecBlendingInfo {
+			if ebi.Mode != BlendReplace {
+				preserveInt = false
+				break
+			}
+		}
+	}
 	if preserveInt {
 		rawIntPlanes = make([][]int32, numColor+numExtra)
 	}
@@ -965,11 +1029,11 @@ func decodeSingleFrame(
 	}
 	if fh.restoration.Gaborish || fh.restoration.EPFIters > 0 {
 		if numColor == 3 {
-			applyGaborish(planes, codedW, codedH, fh.restoration)
+			applyGaborish(planes[:3], codedW, codedH, fh.restoration)
 			if vd != nil {
-				applyEPF(planes, codedW, codedH, fh.restoration, true, vd.sigmaMap, vd.blocksW)
+				applyEPF(planes[:3], codedW, codedH, fh.restoration, true, vd.sigmaMap, vd.blocksW)
 			} else {
-				applyEPF(planes, codedW, codedH, fh.restoration, false, nil, 0)
+				applyEPF(planes[:3], codedW, codedH, fh.restoration, false, nil, 0)
 			}
 		} else if numColor == 1 {
 			c0 := append([]float32(nil), planes[0]...)
@@ -981,69 +1045,73 @@ func decodeSingleFrame(
 		}
 	}
 	if fh.lfLevel > 0 {
-		st.lfFrames[fh.lfLevel-1] = &refFrameBuffer{width: codedW, height: codedH, planes: planes}
+		st.lfFrames[fh.lfLevel-1] = &refFrameBuffer{width: codedW, height: codedH, savedBeforeCT: true, planes: planes}
 		return nil, nil
 	}
 	frameW := int(fh.width)
 	frameH := int(fh.height)
 	if fh.upsampling > 1 {
-		var wts []float32
-		switch fh.upsampling {
-		case 2:
-			wts = hdr.up2Weights[:]
-		case 4:
-			wts = hdr.up4Weights[:]
-		case 8:
-			wts = hdr.up8Weights[:]
-		}
 		for c := range numColor {
-			planes[c] = upsampleNonSeparable(planes[c], ws[c], hs[c], int(fh.upsampling), frameW, frameH, wts)
+			planes[c] = upsamplePlaneWithHeader(planes[c], ws[c], hs[c], int(fh.upsampling), frameW, frameH, hdr)
 			ws[c], hs[c] = frameW, frameH
 		}
 	}
 	for e := range numExtra {
 		f := int(fh.ecUpsampling[e]) << hdr.extraChannels[e].DimShift
 		if f > 1 {
-			var wts []float32
-			switch f {
-			case 2:
-				wts = hdr.up2Weights[:]
-			case 4:
-				wts = hdr.up4Weights[:]
-			case 8:
-				wts = hdr.up8Weights[:]
-			default:
-				wts = hdr.up8Weights[:]
-			}
 			chIdx := numColor + e
-			planes[chIdx] = upsampleNonSeparable(planes[chIdx], ws[chIdx], hs[chIdx], f, frameW, frameH, wts)
+			planes[chIdx] = upsamplePlaneWithHeader(planes[chIdx], ws[chIdx], hs[chIdx], f, frameW, frameH, hdr)
 			ws[chIdx], hs[chIdx] = frameW, frameH
 		}
 	}
 	if len(patches) > 0 {
-		if err := renderPatches(planes, frameW, frameH, patches, st.refs, hdr); err != nil {
+		if err := renderPatches(planes, numColor, frameW, frameH, patches, st.refs, hdr); err != nil {
 			return nil, err
 		}
 	}
-	if splines != nil {
+	if splines != nil && hdr.xybEncoded {
 		renderSplines(planes, frameW, frameH, splines)
 	}
-	if fh.flags&FlagNoise != 0 {
-		renderNoise(planes, frameW, frameH, fh.groupDim(), noise, st.visFrameIdx, st.invisFrameIdx, baseCorrX, baseCorrB)
+	if fh.flags&FlagNoise != 0 && hdr.xybEncoded {
+		renderNoise(planes, frameW, frameH, noise, st.visFrameIdx, st.invisFrameIdx, baseCorrX, baseCorrB)
 	}
 	if fh.saveBeforeCT && (fh.frameType == FrameReferenceOnly || fh.canReference) {
-		cp := make([][]float32, len(planes))
-		for i, p := range planes {
-			cp[i] = append([]float32(nil), p...)
+		refW, refH := frameW, frameH
+		var cp [][]float32
+		if fh.frameType != FrameReferenceOnly && fh.haveCrop {
+			imgW, imgH := int(hdr.width), int(hdr.height)
+			refW, refH = imgW, imgH
+			cp = make([][]float32, len(planes))
+			for i, p := range planes {
+				dst := make([]float32, imgW*imgH)
+				for y := range imgH {
+					sy := y - int(fh.y0)
+					if sy < 0 || sy >= frameH {
+						continue
+					}
+					for x := range imgW {
+						sx := x - int(fh.x0)
+						if sx >= 0 && sx < frameW {
+							dst[y*imgW+x] = p[sy*frameW+sx]
+						}
+					}
+				}
+				cp[i] = dst
+			}
+		} else {
+			cp = make([][]float32, len(planes))
+			for i, p := range planes {
+				cp[i] = append([]float32(nil), p...)
+			}
 		}
-		st.refs[fh.saveAsReference] = &refFrameBuffer{width: frameW, height: frameH, planes: cp}
+		st.refs[fh.saveAsReference] = &refFrameBuffer{width: refW, height: refH, savedBeforeCT: true, planes: cp}
 		if fh.frameType == FrameReferenceOnly {
 			return nil, nil
 		}
 	}
 	if hdr.xybEncoded {
-		applyXYBToTargetColor(planes, hdr)
-		if hdr.colorEncoding.ColorSpace == ColorSpaceGray && !hdr.colorEncoding.WantICC {
+		applyXYBToLinearTarget(planes, hdr)
+		if hdr.colorEncoding.ColorSpace == ColorSpaceGray {
 			nextPlanes := make([][]float32, 1+numExtra)
 			nextPlanes[0] = planes[0]
 			copy(nextPlanes[1:], planes[3:])
@@ -1053,28 +1121,51 @@ func decodeSingleFrame(
 	} else if fh.doYCbCr {
 		ycbcrToRGB(planes[0], planes[1], planes[2])
 	}
+	if !hdr.xybEncoded && hdr.colorEncoding.ColorSpace == ColorSpaceGray && numColor == 3 {
+		nextPlanes := make([][]float32, 1+numExtra)
+		nextPlanes[0] = planes[0]
+		copy(nextPlanes[1:], planes[3:])
+		planes = nextPlanes
+		numColor = 1
+	}
 	if fh.frameType == FrameReferenceOnly {
 		cp := make([][]float32, len(planes))
 		for i, p := range planes {
 			cp[i] = append([]float32(nil), p...)
 		}
-		st.refs[fh.saveAsReference] = &refFrameBuffer{width: frameW, height: frameH, planes: cp}
+		st.refs[fh.saveAsReference] = &refFrameBuffer{width: frameW, height: frameH, savedBeforeCT: false, planes: cp}
 		return nil, nil
 	}
-	canvas := blendFrameToCanvas(planes, fh, hdr, st.refs)
+	canvas, err := blendFrameToCanvas(planes, fh, hdr, st.refs)
+	if err != nil {
+		return nil, err
+	}
 	if fh.canReference && !fh.saveBeforeCT {
 		cp := make([][]float32, len(canvas))
 		for i, p := range canvas {
 			cp[i] = append([]float32(nil), p...)
 		}
-		st.refs[fh.saveAsReference] = &refFrameBuffer{width: int(hdr.width), height: int(hdr.height), planes: cp}
+		st.refs[fh.saveAsReference] = &refFrameBuffer{width: int(hdr.width), height: int(hdr.height), savedBeforeCT: false, planes: cp}
 	}
 	isVisible := fh.normalFrame && (fh.duration > 0 || fh.isLast)
 	if !isVisible {
 		return nil, nil
 	}
 	if opts.RenderSpotColor {
-		renderSpotColors(canvas, hdr)
+		hasSpot := false
+		for _, ec := range hdr.extraChannels {
+			if ec.Type == ExtraChannelSpotColor {
+				hasSpot = true
+				break
+			}
+		}
+		if hasSpot {
+			renderSpotColors(canvas, hdr)
+			rawIntPlanes = nil
+		}
+	}
+	if hdr.xybEncoded {
+		applyTargetTransferOETF(canvas, hdr)
 	}
 	outW, outH := int(hdr.width), int(hdr.height)
 	if !opts.KeepOrientation && hdr.orientation > OrientationIdentity {
@@ -1083,7 +1174,7 @@ func decodeSingleFrame(
 		}
 		if rawIntPlanes != nil {
 			for i := range rawIntPlanes {
-				rawIntPlanes[i], _, _ = applyOrientationIntPlane(rawIntPlanes[i], int(hdr.width), int(hdr.height), hdr.orientation)
+				rawIntPlanes[i], _, _ = applyOrientationPlane(rawIntPlanes[i], int(hdr.width), int(hdr.height), hdr.orientation)
 			}
 		}
 	}
@@ -1098,4 +1189,69 @@ func decodeSingleFrame(
 		Planes:        canvas,
 		IntPlanes:     rawIntPlanes,
 	}, nil
+}
+
+// cloneInfo 深拷贝Info结构体中的切片与指针字段以防止外部修改污染解码器状态
+// 入参: info 待复制的图像与容器元信息
+// 返回: Info 深拷贝后的独立副本
+func cloneInfo(info Info) Info {
+	cp := info
+	if info.ICCProfile != nil {
+		cp.ICCProfile = append([]byte(nil), info.ICCProfile...)
+	}
+	if info.ExtraChannels != nil {
+		cp.ExtraChannels = append([]ExtraChannelInfo(nil), info.ExtraChannels...)
+	}
+	if info.Exif != nil {
+		cp.Exif = append([]byte(nil), info.Exif...)
+	}
+	if info.Exifs != nil {
+		cp.Exifs = make([][]byte, len(info.Exifs))
+		for i, b := range info.Exifs {
+			cp.Exifs[i] = append([]byte(nil), b...)
+		}
+	}
+	if info.XML != nil {
+		cp.XML = make([][]byte, len(info.XML))
+		for i, b := range info.XML {
+			cp.XML[i] = append([]byte(nil), b...)
+		}
+	}
+	if info.JUMBF != nil {
+		cp.JUMBF = make([][]byte, len(info.JUMBF))
+		for i, b := range info.JUMBF {
+			cp.JUMBF[i] = append([]byte(nil), b...)
+		}
+	}
+	if info.FrameIndex != nil {
+		fi := *info.FrameIndex
+		if info.FrameIndex.Entries != nil {
+			fi.Entries = append([]FrameIndexEntry(nil), info.FrameIndex.Entries...)
+		}
+		cp.FrameIndex = &fi
+	}
+	if info.GainMap != nil {
+		gm := *info.GainMap
+		if info.GainMap.Metadata != nil {
+			gm.Metadata = append([]byte(nil), info.GainMap.Metadata...)
+		}
+		if info.GainMap.AltICC != nil {
+			gm.AltICC = append([]byte(nil), info.GainMap.AltICC...)
+		}
+		if info.GainMap.Codestream != nil {
+			gm.Codestream = append([]byte(nil), info.GainMap.Codestream...)
+		}
+		cp.GainMap = &gm
+	}
+	if info.Boxes != nil {
+		cp.Boxes = make([]Box, len(info.Boxes))
+		for i, b := range info.Boxes {
+			cp.Boxes[i] = Box{
+				Type:       b.Type,
+				Compressed: b.Compressed,
+				Data:       append([]byte(nil), b.Data...),
+			}
+		}
+	}
+	return cp
 }

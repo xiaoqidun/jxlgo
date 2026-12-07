@@ -36,6 +36,26 @@ type frameFeaturesEncode struct {
 // 入参: bw 位流写入器, rf 恢复滤波器配置, encoding 当前帧编码模式
 // 返回: error 位流写入错误
 func writeRestorationFilter(bw *bitWriter, rf RestorationFilter, encoding Encoding) error {
+	if rf.Gaborish && rf.GabCustom {
+		for c := range 3 {
+			w1 := float64(rf.GabWeights[c][0])
+			w2 := float64(rf.GabWeights[c][1])
+			if math.IsNaN(w1) || math.IsInf(w1, 0) || math.IsNaN(w2) || math.IsInf(w2, 0) || math.Abs(1.0+4.0*w1+4.0*w2) < 1e-6 {
+				return formatErr("frame", "degenerate gaborish weights")
+			}
+		}
+	}
+	if rf.EPFIters > 3 {
+		return formatErr("frame", "invalid EPF iterations")
+	}
+	if rf.EPFIters > 0 {
+		if rf.EPFSigmaCustom && (rf.EPFQuantMul < 0 || rf.EPFPass0Scale < 0 || rf.EPFPass2Scale < 0 || rf.EPFBorderSADMul < 0) {
+			return formatErr("frame", "negative EPF sigma parameter")
+		}
+		if encoding == EncodingModular && (math.IsNaN(float64(rf.EPFSigmaModular)) || math.IsInf(float64(rf.EPFSigmaModular), 0) || rf.EPFSigmaModular < 1e-8) {
+			return formatErr("frame", "invalid EPF modular sigma")
+		}
+	}
 	def := defaultRestorationFilter()
 	isDefault := rf.Gaborish == def.Gaborish && !rf.GabCustom &&
 		rf.EPFIters == def.EPFIters && !rf.EPFSharpCustom && !rf.EPFWeightCustom && !rf.EPFSigmaCustom &&
@@ -102,6 +122,12 @@ func writePassesInfo(bw *bitWriter, p PassesInfo) error {
 	if np == 1 {
 		return nil
 	}
+	if p.NumDS > np {
+		return formatErr("frame", "num_ds > num_passes")
+	}
+	if len(p.Downsample) < int(p.NumDS) || len(p.LastPass) < int(p.NumDS) {
+		return formatErr("frame", "passes info slice shorter than num_ds")
+	}
 	if err := bw.writeU32(p.NumDS, 0, 0, 1, 0, 2, 0, 3, 1); err != nil {
 		return err
 	}
@@ -109,15 +135,27 @@ func writePassesInfo(bw *bitWriter, p PassesInfo) error {
 		var s uint8
 		if int(i) < len(p.Shift) {
 			s = p.Shift[i]
+			if s > 3 {
+				return formatErr("frame", "pass shift out of range")
+			}
 		}
 		bw.writeBits(uint64(s), 2)
 	}
 	for i := range p.NumDS {
+		if i > 0 && p.Downsample[i] > p.Downsample[i-1] {
+			return formatErr("frame", "non-decreasing pass downsample")
+		}
 		if err := bw.writeU32(p.Downsample[i], 1, 0, 2, 0, 4, 0, 8, 0); err != nil {
 			return err
 		}
 	}
 	for i := range p.NumDS {
+		if p.LastPass[i] >= np {
+			return formatErr("frame", "last_pass >= num_passes")
+		}
+		if i > 0 && p.LastPass[i] <= p.LastPass[i-1] {
+			return formatErr("frame", "non-increasing last_pass")
+		}
 		if err := bw.writeU32(p.LastPass[i], 0, 0, 1, 0, 2, 0, 0, 3); err != nil {
 			return err
 		}
@@ -129,6 +167,20 @@ func writePassesInfo(bw *bitWriter, p PassesInfo) error {
 // 入参: bw 位流写入器, fh 待编码的帧头, hdr 所属码流头
 // 返回: error 位流写入错误
 func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) error {
+	if fh.frameType == FrameLF {
+		if fh.lfLevel < 1 || fh.lfLevel > 4 {
+			return formatErr("frame", "LF frame level out of range")
+		}
+		if fh.flags&(FlagNoise|FlagPatches|FlagSplines) != 0 {
+			return formatErr("frame", "LF frame forbids noise, patches and splines")
+		}
+		if fh.upsampling > 1 {
+			return formatErr("frame", "LF frame must use upsampling 1")
+		}
+	}
+	if !hdr.xybEncoded && fh.flags&(FlagNoise|FlagSplines) != 0 {
+		return formatErr("frame", "noise and splines require XYB encoding")
+	}
 	bw.zeroPadToByte()
 	bw.writeBool(false)
 	bw.writeBits(uint64(fh.frameType), 2)
@@ -137,7 +189,7 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 	if !hdr.xybEncoded {
 		bw.writeBool(fh.doYCbCr)
 	}
-	if fh.doYCbCr && (fh.flags&FlagUseLFFrame) == 0 {
+	if !hdr.xybEncoded && fh.doYCbCr && (fh.flags&FlagUseLFFrame) == 0 {
 		for i := range 3 {
 			bw.writeBits(uint64(fh.jpegUpsampling[i]), 2)
 		}
@@ -154,6 +206,9 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 			eu := uint32(1)
 			if i < len(fh.ecUpsampling) && fh.ecUpsampling[i] > 0 {
 				eu = fh.ecUpsampling[i]
+			}
+			if (uint64(eu) << hdr.extraChannels[i].DimShift) < uint64(up) {
+				return formatErr("frame", "extra channel effective upsampling less than colour upsampling")
 			}
 			if err := bw.writeU32(eu, 1, 0, 2, 0, 4, 0, 8, 0); err != nil {
 				return err
@@ -175,10 +230,11 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 	if fh.frameType == FrameLF {
 		bw.writeBits(uint64(fh.lfLevel-1), 2)
 	}
+	haveCrop := fh.frameType != FrameLF && fh.haveCrop
 	if fh.frameType != FrameLF {
-		bw.writeBool(fh.haveCrop)
+		bw.writeBool(haveCrop)
 	}
-	if fh.haveCrop {
+	if haveCrop {
 		if fh.frameType != FrameReferenceOnly {
 			if err := bw.writeU32(packSigned(fh.x0), 0, 8, 256, 11, 2304, 14, 18688, 30); err != nil {
 				return err
@@ -195,11 +251,15 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 		}
 	}
 	normalFrame := fh.frameType == FrameRegular || fh.frameType == FrameSkipProgressive
-	fullFrame := !fh.haveCrop || (fh.x0 <= 0 && fh.y0 <= 0 && int64(fh.x0)+int64(fh.width) >= int64(hdr.width) && int64(fh.y0)+int64(fh.height) >= int64(hdr.height))
+	fullFrame := !haveCrop || (fh.x0 <= 0 && fh.y0 <= 0 && int64(fh.x0)+int64(fh.width) >= int64(hdr.width) && int64(fh.y0)+int64(fh.height) >= int64(hdr.height))
 	resetsCanvas := fullFrame && fh.blendingInfo.Mode == BlendReplace
 	numExtra := len(hdr.extraChannels)
+	isLast := fh.isLast
+	if fh.frameType == FrameReferenceOnly {
+		isLast = false
+	}
 	if normalFrame {
-		if err := writeBlendingInfo(bw, fh.blendingInfo, numExtra, fullFrame, true, false); err != nil {
+		if err := writeBlendingInfo(bw, fh.blendingInfo, numExtra, fullFrame); err != nil {
 			return err
 		}
 		for i := range numExtra {
@@ -207,7 +267,7 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 			if i < len(fh.ecBlendingInfo) {
 				ebi = fh.ecBlendingInfo[i]
 			}
-			if err := writeBlendingInfo(bw, ebi, numExtra, fullFrame, false, resetsCanvas); err != nil {
+			if err := writeBlendingInfo(bw, ebi, numExtra, fullFrame); err != nil {
 				return err
 			}
 		}
@@ -219,12 +279,12 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 				bw.writeBits(uint64(fh.timecode), 32)
 			}
 		}
-		bw.writeBool(fh.isLast)
+		bw.writeBool(isLast)
 	}
-	if fh.frameType != FrameLF && !fh.isLast {
+	if fh.frameType != FrameLF && !isLast {
 		bw.writeBits(uint64(fh.saveAsReference), 2)
 	}
-	canRef := !fh.isLast && (fh.duration == 0 || fh.saveAsReference != 0) && fh.frameType != FrameLF
+	canRef := !isLast && (fh.duration == 0 || fh.saveAsReference != 0) && fh.frameType != FrameLF
 	if fh.frameType == FrameReferenceOnly || (resetsCanvas && canRef) {
 		bw.writeBool(fh.saveBeforeCT)
 	}
@@ -243,16 +303,14 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 
 // writeLFChannelDequant 将VarDCT三通道低频反量化乘数写入位流
 // 入参: bw 位流写入器, lfDequant 三通道低频反量化乘数, allDefault 是否采用标准默认值
-// 返回: error 位流写入错误
-func writeLFChannelDequant(bw *bitWriter, lfDequant [3]float32, allDefault bool) error {
+func writeLFChannelDequant(bw *bitWriter, lfDequant [3]float32, allDefault bool) {
 	bw.writeBool(allDefault)
 	if allDefault {
-		return nil
+		return
 	}
 	for c := range 3 {
 		bw.writeF16(lfDequant[c] * 128.0)
 	}
-	return nil
 }
 
 // writeQuantizer 将VarDCT帧全局量化缩放因子与低频量化因子写入位流
@@ -449,15 +507,23 @@ func extractLF(coeffs []float64, dctType int) []float64 {
 // applyInverseGaborish 在VarDCT编码前对三通道平面执行两次迭代逆Gaborish锐化以抵消解码滤波平滑
 // 入参: planes 待原地锐化的三通道浮点平面, w 填充后平面宽度, h 填充后平面高度, rf 恢复滤波配置
 func applyInverseGaborish(planes [3][]float32, w, h int, rf RestorationFilter) {
-	if !rf.Gaborish || w == 0 || h == 0 {
+	if !rf.Gaborish || w <= 0 || h <= 0 {
 		return
+	}
+	weights := rf.GabWeights
+	if !rf.GabCustom {
+		weights = defaultRestorationFilter().GabWeights
 	}
 	tmp := make([]float32, w*h)
 	cur := make([]float32, w*h)
 	for c := range 3 {
-		w1 := float64(rf.GabWeights[c][0])
-		w2 := float64(rf.GabWeights[c][1])
-		invSum := 1.0 / (1.0 + 4.0*w1 + 4.0*w2)
+		w1 := float64(weights[c][0])
+		w2 := float64(weights[c][1])
+		denom := 1.0 + 4.0*w1 + 4.0*w2
+		if math.Abs(denom) < 1e-6 {
+			continue
+		}
+		invSum := 1.0 / denom
 		wc := invSum
 		wa := w1 * invSum
 		wd := w2 * invSum
@@ -533,6 +599,9 @@ func quantizeACCoeff(val, step, qb, qbn float64) int32 {
 		return 0
 	}
 	raw := val / step
+	if math.IsNaN(raw) || math.IsInf(raw, 0) {
+		return 0
+	}
 	absRaw := math.Abs(raw)
 	if absRaw < 0.56 {
 		return 0
@@ -556,6 +625,10 @@ func quantizeACCoeff(val, step, qb, qbn float64) int32 {
 	est := math.Round(absRaw + qbn/absRaw)
 	if est < 1 {
 		est = 1
+	}
+	const maxQ = float64(math.MaxInt32 - 2)
+	if est > maxQ {
+		est = maxQ
 	}
 	bestQ := int32(est)
 	bestErr := math.MaxFloat64
@@ -749,7 +822,7 @@ func splitVarDCTPasses(vd *vardctFrameData, passes PassesInfo) [][3][][]int32 {
 			copy(rem, qArr)
 			for p := range np {
 				var sh uint
-				if p < len(passes.Shift) {
+				if p < np-1 && p < len(passes.Shift) {
 					sh = uint(passes.Shift[p])
 				}
 				out := make([]int32, len(qArr))
@@ -965,9 +1038,7 @@ func encodeVarDCTCore(
 		if err := writeFrameGlobalFeatures(bw, fh, hdr, feat, float64(vd.corr.baseCorrX), float64(vd.corr.baseCorrB)); err != nil {
 			return nil, err
 		}
-		if err := writeLFChannelDequant(bw, vd.lfDequant, lfDef); err != nil {
-			return nil, err
-		}
+		writeLFChannelDequant(bw, vd.lfDequant, lfDef)
 		if err := writeQuantizer(bw, vd.quantizer); err != nil {
 			return nil, err
 		}
@@ -1003,9 +1074,7 @@ func encodeVarDCTCore(
 	if err := writeFrameGlobalFeatures(lfgBW, fh, hdr, feat, float64(vd.corr.baseCorrX), float64(vd.corr.baseCorrB)); err != nil {
 		return nil, err
 	}
-	if err := writeLFChannelDequant(lfgBW, vd.lfDequant, lfDef); err != nil {
-		return nil, err
-	}
+	writeLFChannelDequant(lfgBW, vd.lfDequant, lfDef)
 	if err := writeQuantizer(lfgBW, vd.quantizer); err != nil {
 		return nil, err
 	}
@@ -1128,7 +1197,7 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 	if effort <= 0 {
 		effort = 7
 	}
-	xP, yP, bP := rasterToXYBPlanes(raster, hdr.colorEncoding, hdr.toneMapping.IntensityTarget)
+	xP, yP, bP := rasterToXYBPlanes(raster, hdr.colorEncoding, hdr.iccProfile, hdr.opsinMatrix, hdr.toneMapping.IntensityTarget)
 	bw := (w + 7) / 8
 	bh := (h + 7) / 8
 	padW := bw * 8
@@ -1179,7 +1248,7 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 	q := vardctQuantizer{globalScale: gs, quantLF: qlf}
 	bctx := blockCtxMap{ctxMap: defaultBlockCtxMapValues, numBlockCtx: 15}
 	corr := lfChannelCorr{colourFactor: 84, baseCorrX: 0.0, baseCorrB: 1.0, xFactorLF: 128, bFactorLF: 128}
-	vd := initVarDCTFrameData(fh, lfDequant, q, bctx, corr, false)
+	vd := initVarDCTFrameData(fh, lfDequant, q, bctx, corr)
 	dm := &dequantMatrices{}
 	for idx := range 17 {
 		var err error
@@ -1481,9 +1550,9 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 }
 
 // encodeLFFrameFromVarDCT 从VarDCT低频平面构造并编码独立Modular低频参考帧比特流
-// 入参: ctx 控制取消的Context, vd 主帧VarDCT数据结构, hdr 码流头, mainFH 主帧帧头, workers 并发工作Goroutine数量
+// 入参: ctx 控制取消的Context, vd 主帧VarDCT数据结构, hdr 码流头, workers 并发工作Goroutine数量
 // 返回: []byte 完整独立LF帧字节切片, error 编码错误
-func encodeLFFrameFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *codestreamHeader, mainFH *frameHeader, workers int) ([]byte, error) {
+func encodeLFFrameFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *codestreamHeader, workers int) ([]byte, error) {
 	lfFH := &frameHeader{
 		frameType:      FrameLF,
 		encoding:       EncodingModular,
@@ -1494,8 +1563,8 @@ func encodeLFFrameFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *code
 		xQMScale:       2,
 		bQMScale:       2,
 		passes:         PassesInfo{NumPasses: 1},
-		width:          mainFH.width,
-		height:         mainFH.height,
+		width:          hdr.width,
+		height:         hdr.height,
 		isLast:         false,
 		restoration:    RestorationFilter{Gaborish: false, EPFIters: 0, EPFSigmaModular: 1.0},
 	}
@@ -1503,19 +1572,28 @@ func encodeLFFrameFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *code
 		lfFH.ecUpsampling[i] = 1
 	}
 	cw, ch := lfFH.codedSize()
-	lfDequant := [3]float32{1.0 / 4096.0, 1.0 / 512.0, 1.0 / 256.0}
+	lfDequant := vd.lfDequant
 	yData := make([]int32, cw*ch)
 	xData := make([]int32, cw*ch)
 	bData := make([]int32, cw*ch)
+	clampI32 := func(v float64) int32 {
+		if math.IsNaN(v) || v < float64(math.MinInt32/2) {
+			return math.MinInt32 / 2
+		}
+		if v > float64(math.MaxInt32/2) {
+			return math.MaxInt32 / 2
+		}
+		return int32(math.Round(v))
+	}
 	for y := range ch {
 		sy := min(y, vd.lfBlocksH[1]-1)
 		for x := range cw {
 			sx := min(x, vd.lfBlocksW[1]-1)
 			si := sy*vd.lfBlocksW[1] + sx
 			di := y*cw + x
-			yv := int32(math.Round(vd.lfPlanes[1][si] / float64(lfDequant[1])))
-			xv := int32(math.Round(vd.lfPlanes[0][si] / float64(lfDequant[0])))
-			bv := int32(math.Round(vd.lfPlanes[2][si]/float64(lfDequant[2]))) - yv
+			yv := clampI32(vd.lfPlanes[1][si] / float64(lfDequant[1]))
+			xv := clampI32(vd.lfPlanes[0][si] / float64(lfDequant[0]))
+			bv := clampI32(vd.lfPlanes[2][si]/float64(lfDequant[2])) - yv
 			yData[di] = yv
 			xData[di] = xv
 			bData[di] = bv

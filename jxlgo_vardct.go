@@ -110,7 +110,6 @@ type vardctFrameData struct {
 	sharpness   []int32
 	sigmaMap    []float32
 	blockCoeffs [3][][]int32
-	keepQ       bool
 	chanHShift  [3]int
 	chanVShift  [3]int
 	anySub      bool
@@ -255,6 +254,9 @@ func readLFChannelCorr(br *bitReader) (lfChannelCorr, error) {
 	if err != nil {
 		return corr, err
 	}
+	if corr.colourFactor < 2 {
+		return corr, formatErr("vardct", "invalid colour_factor")
+	}
 	corr.baseCorrX, err = br.readF16()
 	if err != nil {
 		return corr, err
@@ -262,6 +264,9 @@ func readLFChannelCorr(br *bitReader) (lfChannelCorr, error) {
 	corr.baseCorrB, err = br.readF16()
 	if err != nil {
 		return corr, err
+	}
+	if math.Abs(float64(corr.baseCorrX)) > 4.0 || math.Abs(float64(corr.baseCorrB)) > 4.0 {
+		return corr, formatErr("vardct", "base_correlation out of range")
 	}
 	xf, err := br.readBits(8)
 	if err != nil {
@@ -343,7 +348,7 @@ func getDCTQuantWeights(params []float64, cols, rows int) ([]float64, error) {
 func invertWeights(weights []float64) ([]float64, error) {
 	out := make([]float64, len(weights))
 	for i, w := range weights {
-		if w <= 0 || math.IsNaN(w) || math.IsInf(w, 0) {
+		if w < 1e-8 || w > 1e8 || math.IsNaN(w) || math.IsInf(w, 0) {
 			return nil, formatErr("vardct", "invalid dequant weight")
 		}
 		out[i] = 1.0 / w
@@ -455,7 +460,7 @@ func buildDefaultQuantMatrix(idx int) ([3][]float64, error) {
 		return buildModeDCT(dp, cols, rows)
 	case 14:
 		dp := [3][]float64{
-			makeQuantSeq(30717.796098664792, quantSeqA),
+			makeQuantSeq(30717.7960986647985, quantSeqA),
 			makeQuantSeq(11194.72103230130598, quantSeqB),
 			makeQuantSeq(5839.92323792002242, quantSeqC),
 		}
@@ -470,8 +475,8 @@ func buildDefaultQuantMatrix(idx int) ([3][]float64, error) {
 	default:
 		dp := [3][]float64{
 			makeQuantSeq(61435.5921973295970, quantSeqA),
-			makeQuantSeq(24209.44206460261196, quantSeqB),
-			makeQuantSeq(12979.84647584004484, quantSeqC),
+			makeQuantSeq(22389.44206460261196, quantSeqB),
+			makeQuantSeq(11679.84647584004484, quantSeqC),
 		}
 		return buildModeDCT(dp, cols, rows)
 	}
@@ -636,8 +641,14 @@ func buildModeAFV(dp48 [3][]float64, dp44 [3][]float64, p [3][9]float64) ([3][]f
 		}
 		bands := make([]float64, 4)
 		bands[0] = p[c][5]
+		if bands[0] <= 0 || math.IsNaN(bands[0]) || math.IsInf(bands[0], 0) {
+			return res, formatErr("vardct", "non-positive AFV quant band")
+		}
 		for i := 1; i < 4; i++ {
 			bands[i] = bands[i-1] * quantMult(p[c][i+5])
+			if bands[i] <= 0 || math.IsNaN(bands[i]) || math.IsInf(bands[i], 0) {
+				return res, formatErr("vardct", "non-positive AFV quant band")
+			}
 		}
 		w := make([]float64, 64)
 		w[0] = 1.0
@@ -704,9 +715,9 @@ func readDctParams(br *bitReader) ([3][]float64, error) {
 }
 
 // readDequantMatrices 从码流解码全部17种VarDCT变换类型的反量化矩阵
-// 入参: br 位流读取器, globalTree 全局Modular决策树, numLFGroups 帧内低频组总数, bitDepth 样本位深
+// 入参: br 位流读取器, globalTree 全局Modular决策树, numLFGroups 帧内低频组总数
 // 返回: *dequantMatrices 解码后的反量化矩阵集合, error 读取或解码错误
-func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int, bitDepth int) (*dequantMatrices, error) {
+func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*dequantMatrices, error) {
 	dm := &dequantMatrices{}
 	allDef, err := br.readBool()
 	if err != nil {
@@ -731,6 +742,9 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int, bit
 		case 0:
 			dm.mats[idx], err = buildDefaultQuantMatrix(idx)
 		case 1:
+			if rows != 8 || cols != 8 {
+				return nil, formatErr("vardct", "mode 1 dequant requires 8x8 matrix")
+			}
 			var p [3][3]float64
 			for c := range 3 {
 				for j := range 3 {
@@ -743,6 +757,9 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int, bit
 			}
 			dm.mats[idx], err = buildModeHornuss(p)
 		case 2:
+			if rows != 8 || cols != 8 {
+				return nil, formatErr("vardct", "mode 2 dequant requires 8x8 matrix")
+			}
 			var p [3][6]float64
 			for c := range 3 {
 				for j := range 6 {
@@ -755,6 +772,9 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int, bit
 			}
 			dm.mats[idx], err = buildModeDCT2(p)
 		case 3:
+			if rows != 8 || cols != 8 {
+				return nil, formatErr("vardct", "mode 3 dequant requires 8x8 matrix")
+			}
 			var p [3][2]float64
 			for c := range 3 {
 				for j := range 2 {
@@ -762,7 +782,10 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int, bit
 					if err != nil {
 						return nil, err
 					}
-					p[c][j] = float64(f) * 64.0
+					if f < 1e-8 {
+						return nil, formatErr("vardct", "invalid mode 3 dequant scale")
+					}
+					p[c][j] = float64(f)
 				}
 			}
 			dp, err2 := readDctParams(br)
@@ -771,11 +794,17 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int, bit
 			}
 			dm.mats[idx], err = buildModeDCT4(dp, p)
 		case 4:
+			if rows != 8 || cols != 8 {
+				return nil, formatErr("vardct", "mode 4 dequant requires 8x8 matrix")
+			}
 			var p [3]float64
 			for c := range 3 {
 				f, err := br.readF16()
 				if err != nil {
 					return nil, err
+				}
+				if f < 1e-8 {
+					return nil, formatErr("vardct", "invalid mode 4 dequant scale")
 				}
 				p[c] = float64(f)
 			}
@@ -785,6 +814,9 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int, bit
 			}
 			dm.mats[idx], err = buildModeDCT4x8(dp, p)
 		case 5:
+			if rows != 8 || cols != 8 {
+				return nil, formatErr("vardct", "mode 5 dequant requires 8x8 matrix")
+			}
 			var p [3][9]float64
 			for c := range 3 {
 				for j := range 9 {
@@ -819,6 +851,9 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int, bit
 			if err2 != nil {
 				return nil, err2
 			}
+			if denom < 1e-8 {
+				return nil, formatErr("vardct", "invalid mode 7 dequant denominator")
+			}
 			mi := &modularImage{
 				channels: []modularChannel{
 					{w: cols, h: rows},
@@ -826,7 +861,7 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int, bit
 					{w: cols, h: rows},
 				},
 				wp:       defaultWPParams(),
-				bitDepth: bitDepth,
+				bitDepth: 8,
 			}
 			streamIdx := 1 + 3*numLFGroups + idx
 			if err2 := decodeModularSubstream(br, mi, globalTree, streamIdx, 0, true); err2 != nil {
@@ -842,6 +877,9 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int, bit
 				}
 				mat := make([]float64, cols*rows)
 				for i := range mat {
+					if src[i] <= 0 {
+						return nil, formatErr("vardct", "non-positive raw dequant matrix entry")
+					}
 					mat[i] = float64(src[i]) * float64(denom)
 				}
 				dm.mats[idx][c] = mat
@@ -947,9 +985,9 @@ func computeVarDCTChannelShifts(fh *frameHeader) (hs, vs [3]int, anySub bool) {
 }
 
 // initVarDCTFrameData 按帧尺寸与子采样配置分配并初始化VarDCT帧工作数据结构
-// 入参: fh 当前帧头, lfDequant 三通道低频反量化乘数, q 帧量化器参数, bctx 块上下文映射, corr 通道相关性参数, keepQ 是否保留原始量化系数用于JPEG重建
+// 入参: fh 当前帧头, lfDequant 三通道低频反量化乘数, q 帧量化器参数, bctx 块上下文映射, corr 通道相关性参数
 // 返回: *vardctFrameData 初始化完成的VarDCT帧数据指针
-func initVarDCTFrameData(fh *frameHeader, lfDequant [3]float32, q vardctQuantizer, bctx blockCtxMap, corr lfChannelCorr, keepQ bool) *vardctFrameData {
+func initVarDCTFrameData(fh *frameHeader, lfDequant [3]float32, q vardctQuantizer, bctx blockCtxMap, corr lfChannelCorr) *vardctFrameData {
 	codedW, codedH := fh.codedSize()
 	hs, vs, anySub := computeVarDCTChannelShifts(fh)
 	maxHS := max(hs[0], max(hs[1], hs[2]))
@@ -972,7 +1010,6 @@ func initVarDCTFrameData(fh *frameHeader, lfDequant [3]float32, q vardctQuantize
 		corrH:      (codedH + 63) / 64,
 		sharpness:  make([]int32, bw*bh),
 		sigmaMap:   make([]float32, bw*bh),
-		keepQ:      keepQ,
 		chanHShift: hs,
 		chanVShift: vs,
 		anySub:     anySub,
@@ -1087,12 +1124,15 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 		return err
 	}
 	nbBlocks := 1 + int(nbVal)
+	if nbBlocks > bwRaw*bhRaw {
+		return formatErr("vardct", "HF metadata nb_blocks exceeds LF group block count")
+	}
 	cw64 := (bwRaw + 7) / 8
 	ch64 := (bhRaw + 7) / 8
 	hfMeta := &modularImage{
 		channels: []modularChannel{
-			{w: cw64, h: ch64},
-			{w: cw64, h: ch64},
+			{w: cw64, h: ch64, hshift: 3, vshift: 3},
+			{w: cw64, h: ch64, hshift: 3, vshift: 3},
 			{w: nbBlocks, h: 2},
 			{w: bwRaw, h: bhRaw},
 		},
@@ -1113,8 +1153,8 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 				continue
 			}
 			di := (cy0+y)*vd.corrW + (cx0 + x)
-			vd.xFromY[di] = hfMeta.channels[0].data[y*cw64+x]
-			vd.bFromY[di] = hfMeta.channels[1].data[y*cw64+x]
+			vd.xFromY[di] = int32(clamp64(int64(hfMeta.channels[0].data[y*cw64+x]), -128, 127))
+			vd.bFromY[di] = int32(clamp64(int64(hfMeta.channels[1].data[y*cw64+x]), -128, 127))
 		}
 	}
 	for y := range bhRaw {
@@ -1122,7 +1162,11 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 			if by0+y >= vd.blocksH || bx0+x >= vd.blocksW {
 				continue
 			}
-			vd.sharpness[(by0+y)*vd.blocksW+(bx0+x)] = hfMeta.channels[3].data[y*bwRaw+x]
+			sh := hfMeta.channels[3].data[y*bwRaw+x]
+			if sh < 0 || sh > 7 {
+				return formatErrf("vardct", "EPF sharpness %d out of range", sh)
+			}
+			vd.sharpness[(by0+y)*vd.blocksW+(bx0+x)] = sh
 		}
 	}
 	blkInfo := hfMeta.channels[2].data
@@ -1144,11 +1188,15 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 		if tVal < 0 || int(tVal) >= numDCTType {
 			return formatErrf("vardct", "invalid DctSelect %d", tVal)
 		}
-		mul := 1 + blkInfo[nbBlocks+k]
-		if mul <= 0 {
-			return formatErrf("vardct", "invalid HfMul %d", mul)
+		rawMul := blkInfo[nbBlocks+k]
+		if rawMul < 0 || rawMul > 255 {
+			return formatErrf("vardct", "invalid HfMul %d", 1+rawMul)
 		}
+		mul := 1 + rawMul
 		info := dctTypes[tVal]
+		if vd.anySub && (info.coveredX > 1 || info.coveredY > 1) {
+			return formatErr("vardct", "multi-block transform forbidden with chroma subsampling")
+		}
 		if posX+info.coveredX > bwRaw || posY+info.coveredY > bhRaw {
 			return formatErr("vardct", "varblock exceeds LF group bounds")
 		}
@@ -1170,14 +1218,9 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 			}
 		}
 	}
-	if vd.anySub {
-		for y := range lfbh {
-			for x := range lfbw {
-				if x >= bwRaw || y >= bhRaw {
-					gi := (by0+y)*vd.blocksW + (bx0 + x)
-					vd.blockMeta[gi] = vardctBlockMeta{dctType: dct8x8, hfMul: 1, isStart: true}
-				}
-			}
+	for _, cov := range covered {
+		if !cov {
+			return formatErr("vardct", "HF metadata blocks do not cover LF group")
 		}
 	}
 	return nil
@@ -1186,24 +1229,53 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 // applyAdaptiveLFSmoothing 对VarDCT解码后的低频平面执行自适应平滑滤波以抑制块间条带
 // 入参: vd VarDCT帧数据结构, fh 当前帧头
 func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
-	if fh.flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) != 0 || vd.anySub {
-		return
-	}
-	w, h := vd.lfBlocksW[0], vd.lfBlocksH[0]
-	if w < 3 || h < 3 {
+	if fh.flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) != 0 {
 		return
 	}
 	invScale := 65536.0 / (float64(vd.quantizer.globalScale) * float64(vd.quantizer.quantLF))
-	invDC := [3]float64{
-		1.0 / (float64(vd.lfDequant[0]) * invScale),
-		1.0 / (float64(vd.lfDequant[1]) * invScale),
-		1.0 / (float64(vd.lfDequant[2]) * invScale),
+	var invDC [3]float64
+	for c := range 3 {
+		if vd.lfDequant[c] <= 0 {
+			return
+		}
+		invDC[c] = 1.0 / (float64(vd.lfDequant[c]) * invScale)
 	}
 	const (
 		wCenter = 0.05226273532324128
 		wAdj    = 0.20345139757231578
 		wDiag   = 0.0334829185968739
 	)
+	if vd.anySub {
+		for c := range 3 {
+			w, h := vd.lfBlocksW[c], vd.lfBlocksH[c]
+			if w < 3 || h < 3 {
+				continue
+			}
+			p := vd.lfPlanes[c]
+			out := make([]float64, w*h)
+			copy(out, p)
+			for y := 1; y < h-1; y++ {
+				for x := 1; x < w-1; x++ {
+					idx := y*w + x
+					s := p[idx]
+					adj := p[idx-1] + p[idx+1] + p[idx-w] + p[idx+w]
+					diag := p[idx-w-1] + p[idx-w+1] + p[idx+w-1] + p[idx+w+1]
+					wa := wCenter*s + wAdj*adj + wDiag*diag
+					gap := max(0.5, math.Abs(wa-s)*invDC[c])
+					f := 3.0 - 4.0*gap
+					if f > 0 {
+						out[idx] = (wa-s)*f + s
+					}
+				}
+			}
+			vd.lfPlanes[c] = out
+		}
+		return
+	}
+	w, h := vd.lfBlocksW[0], vd.lfBlocksH[0]
+	if w < 3 || h < 3 {
+		return
+	}
 	var out [3][]float64
 	for c := range 3 {
 		out[c] = make([]float64, w*h)
@@ -1387,9 +1459,13 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 						return err
 					}
 					if u != 0 {
-						val := unpackSigned(u) << shift
+						val64 := int64(unpackSigned(u)) << shift
 						pos := int(order[k])
-						qArr[pos] += val
+						sum64 := int64(qArr[pos]) + val64
+						if sum64 < math.MinInt32 || sum64 > math.MaxInt32 {
+							return formatErr("vardct", "AC coefficient overflow")
+						}
+						qArr[pos] = int32(sum64)
 						remNZ--
 						prev = 1
 					} else {
@@ -1425,10 +1501,10 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 		planes[c] = make([]float32, cw*ch)
 	}
 	invGS := 65536.0 / float64(vd.quantizer.globalScale)
-	qmScale := [3]float64{
-		math.Pow(0.8, float64(int(fh.xQMScale)-2)),
-		1.0,
-		math.Pow(0.8, float64(int(fh.bQMScale)-2)),
+	qmScale := [3]float64{1.0, 1.0, 1.0}
+	if hdr.xybEncoded {
+		qmScale[0] = math.Pow(0.8, float64(int(fh.xQMScale)-2))
+		qmScale[2] = math.Pow(0.8, float64(int(fh.bQMScale)-2))
 	}
 	oim := hdr.opsinMatrix
 	rf := fh.restoration

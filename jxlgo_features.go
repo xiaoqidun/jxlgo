@@ -64,11 +64,36 @@ type noiseParams struct {
 	lut [8]float32
 }
 
-// refFrameBuffer 保存用于补丁、混合或LF帧引用的参考帧宽高与通道平面
+// refFrameBuffer 保存用于补丁、混合或LF帧引用的参考帧宽高、阶段标记与通道平面
 type refFrameBuffer struct {
-	width  int
-	height int
-	planes [][]float32
+	width         int
+	height        int
+	savedBeforeCT bool
+	planes        [][]float32
+}
+
+// upsamplePlaneWithHeader 使用码流头中的自定义2倍、4倍、8倍核对通道平面执行任意2的幂倍率上采样
+// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率, dstW 目标宽度, dstH 目标高度, hdr 码流头配置
+// 返回: []float32 上采样后的浮点平面
+func upsamplePlaneWithHeader(src []float32, w, h, factor, dstW, dstH int, hdr *codestreamHeader) []float32 {
+	if factor <= 1 {
+		return src
+	}
+	if factor > 8 {
+		subFactor := factor / 8
+		midW := min(w*8, (dstW+subFactor-1)/subFactor)
+		midH := min(h*8, (dstH+subFactor-1)/subFactor)
+		tmp := upsampleNonSeparable(src, w, h, 8, midW, midH, hdr.up8Weights[:])
+		return upsamplePlaneWithHeader(tmp, midW, midH, subFactor, dstW, dstH, hdr)
+	}
+	switch factor {
+	case 2:
+		return upsampleNonSeparable(src, w, h, 2, dstW, dstH, hdr.up2Weights[:])
+	case 4:
+		return upsampleNonSeparable(src, w, h, 4, dstW, dstH, hdr.up4Weights[:])
+	default:
+		return upsampleNonSeparable(src, w, h, 8, dstW, dstH, hdr.up8Weights[:])
+	}
 }
 
 // upsampleNonSeparable 使用5x5不可分离对称核及局部极值钳位对通道平面执行整数倍上采样
@@ -228,9 +253,15 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 		if err != nil {
 			return nil, err
 		}
+		if w == math.MaxUint32 || h == math.MaxUint32 {
+			return nil, formatErr("patches", "patch dimension overflow")
+		}
 		cnt, err := ed.readUint(br, 7)
 		if err != nil {
 			return nil, err
+		}
+		if cnt == math.MaxUint32 {
+			return nil, formatErr("patches", "patch position count overflow")
 		}
 		posCount := uint64(cnt) + 1
 		totalPositions += posCount
@@ -256,6 +287,9 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 				if err != nil {
 					return nil, err
 				}
+				if ux > math.MaxInt32 || uy > math.MaxInt32 {
+					return nil, formatErr("patches", "patch origin coordinate overflow")
+				}
 				px = int32(ux)
 				py = int32(uy)
 			} else {
@@ -267,8 +301,13 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 				if err != nil {
 					return nil, err
 				}
-				px = unpackSigned(dx) + p.positions[j-1].x
-				py = unpackSigned(dy) + p.positions[j-1].y
+				nx := int64(unpackSigned(dx)) + int64(p.positions[j-1].x)
+				ny := int64(unpackSigned(dy)) + int64(p.positions[j-1].y)
+				if nx < math.MinInt32 || nx > math.MaxInt32 || ny < math.MinInt32 || ny > math.MaxInt32 {
+					return nil, formatErr("patches", "patch delta coordinate overflow")
+				}
+				px = int32(nx)
+				py = int32(ny)
 			}
 			blends := make([]patchBlend, numExtra+1)
 			for k := range numExtra + 1 {
@@ -280,7 +319,7 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 					return nil, formatErrf("patches", "invalid patch blend mode %d", mode)
 				}
 				pb := patchBlend{mode: mode, alphaChannel: defaultAlpha}
-				if mode > 3 && numAlpha > 1 {
+				if mode > 3 && numExtra > 1 {
 					ac, err := ed.readUint(br, 8)
 					if err != nil {
 						return nil, err
@@ -290,10 +329,13 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 					}
 					pb.alphaChannel = ac
 				}
-				if mode > 2 {
+				if mode == 3 || (numExtra > 0 && mode > 3) {
 					cl, err := ed.readUint(br, 9)
 					if err != nil {
 						return nil, err
+					}
+					if cl > 1 {
+						return nil, formatErr("patches", "invalid patch clamp value")
 					}
 					pb.clamp = cl != 0
 				}
@@ -353,7 +395,7 @@ func blendSample(mode BlendMode, oldS, newS, oldA, newA float64, premul, isAlpha
 		if premul {
 			return newS + oldS*(1.0-newA)
 		}
-		if alpha <= 1e-12 {
+		if alpha <= 1e-7 {
 			return 0
 		}
 		return (newA*newS + oldA*oldS*(1.0-newA)) / alpha
@@ -363,43 +405,49 @@ func blendSample(mode BlendMode, oldS, newS, oldA, newA float64, premul, isAlpha
 }
 
 // renderPatches 将解码得到的补丁从参考帧缓冲按指定混合模式渲染到当前帧平面
-// 入参: planes 目标帧通道平面切片, w 目标帧宽度, h 目标帧高度, patches 补丁条目列表, refs 四个参考帧缓冲槽位, hdr 码流头配置
+// 入参: planes 目标帧通道平面切片, numColor 当前阶段颜色通道数, w 目标帧宽度, h 目标帧高度, patches 补丁条目列表, refs 四个参考帧缓冲槽位, hdr 码流头配置
 // 返回: error 越界或缺失参考帧错误
-func renderPatches(planes [][]float32, w, h int, patches []patchEntry, refs [4]*refFrameBuffer, hdr *codestreamHeader) error {
-	numColor := 3
-	if len(planes) < 3 {
+func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry, refs [4]*refFrameBuffer, hdr *codestreamHeader) error {
+	if numColor > len(planes) {
 		numColor = len(planes)
 	}
 	numExtra := len(hdr.extraChannels)
+	oldAlphas := make([]float64, numExtra)
+	newAlphas := make([]float64, numExtra)
 	for _, p := range patches {
 		rb := refs[p.ref]
 		if rb == nil {
 			return formatErr("patches", "referenced frame buffer is empty")
 		}
-		pw := int(p.width)
-		ph := int(p.height)
-		sx0 := int(p.x0)
-		sy0 := int(p.y0)
-		if sx0 < 0 || sy0 < 0 || sx0+pw > rb.width || sy0+ph > rb.height {
+		if !rb.savedBeforeCT {
+			return formatErr("patches", "patch references post-color-transform frame")
+		}
+		pw := int64(p.width)
+		ph := int64(p.height)
+		sx0 := int64(p.x0)
+		sy0 := int64(p.y0)
+		if sx0 < 0 || sy0 < 0 || sx0+pw > int64(rb.width) || sy0+ph > int64(rb.height) {
 			return formatErr("patches", "patch source rectangle out of bounds")
 		}
 		for _, pos := range p.positions {
-			dx0 := int(pos.x)
-			dy0 := int(pos.y)
-			if dx0 < 0 || dy0 < 0 || dx0+pw > w || dy0+ph > h {
+			dx0 := int64(pos.x)
+			dy0 := int64(pos.y)
+			if dx0 < 0 || dy0 < 0 || dx0+pw > int64(w) || dy0+ph > int64(h) {
 				return formatErr("patches", "patch destination rectangle out of bounds")
 			}
-			for iy := range ph {
-				sOff := (sy0+iy)*rb.width + sx0
-				dOff := (dy0+iy)*w + dx0
-				for ix := range pw {
+			for iy := range int(ph) {
+				sOff := (int(sy0)+iy)*rb.width + int(sx0)
+				dOff := (int(dy0)+iy)*w + int(dx0)
+				for ix := range int(pw) {
 					si := sOff + ix
 					di := dOff + ix
-					var oldAlphas, newAlphas [16]float64
-					for e := range min(numExtra, 16) {
+					for e := range numExtra {
 						if numColor+e < len(planes) && numColor+e < len(rb.planes) {
 							oldAlphas[e] = float64(planes[numColor+e][di])
 							newAlphas[e] = float64(rb.planes[numColor+e][si])
+						} else {
+							oldAlphas[e] = 0
+							newAlphas[e] = 0
 						}
 					}
 					for cIdx := range numExtra + 1 {
@@ -432,13 +480,8 @@ func renderPatches(planes [][]float32, w, h int, patches []patchEntry, refs [4]*
 						if bm == BlendBlend || bm == BlendMulAdd {
 							ac := int(pb.alphaChannel)
 							if ac < numExtra {
-								if ac < 16 {
-									oa = oldAlphas[ac]
-									na = newAlphas[ac]
-								} else if numColor+ac < len(planes) && numColor+ac < len(rb.planes) {
-									oa = float64(planes[numColor+ac][di])
-									na = float64(rb.planes[numColor+ac][si])
-								}
+								oa = oldAlphas[ac]
+								na = newAlphas[ac]
 								premul = hdr.extraChannels[ac].AlphaAssociated
 							} else {
 								oa = 1.0
@@ -526,6 +569,9 @@ func decodeSplines(br *bitReader, limits Limits) (*splinesData, error) {
 		return nil, err
 	}
 	quantAdjust := unpackSigned(qaU)
+	if quantAdjust < -10000 || quantAdjust > 10000 {
+		return nil, formatErr("splines", "spline quant_adjust out of range")
+	}
 	sd := &splinesData{
 		quantAdjust: quantAdjust,
 		splines:     make([]splineEntry, 0, min(numSplines, 1024)),
@@ -758,7 +804,7 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
 			if maxMag*smp.len*absSigma < 1e-7 {
 				continue
 			}
-			radius := math.Ceil(8.0*absSigma + 2.0)
+			radius := min(math.Ceil(8.0*absSigma+2.0), min(float64(max(w, h)), 256.0))
 			if smp.x+radius < 0 || smp.x-radius >= float64(w) || smp.y+radius < 0 || smp.y-radius >= float64(h) {
 				continue
 			}
@@ -920,12 +966,6 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 // 返回: error 补丁参数无效或编码错误
 func encodePatches(bw *bitWriter, patches []patchEntry, hdr *codestreamHeader) error {
 	numExtra := len(hdr.extraChannels)
-	numAlpha := 0
-	for _, ec := range hdr.extraChannels {
-		if ec.Type == ExtraChannelAlpha {
-			numAlpha++
-		}
-	}
 	var tokens []entropyToken
 	tokens = append(tokens, entropyToken{ctx: 0, val: uint32(len(patches))})
 	for _, p := range patches {
@@ -954,10 +994,10 @@ func encodePatches(bw *bitWriter, patches []patchEntry, hdr *codestreamHeader) e
 					pb = pos.blending[k]
 				}
 				tokens = append(tokens, entropyToken{ctx: 5, val: pb.mode})
-				if pb.mode > 3 && numAlpha > 1 {
+				if pb.mode > 3 && numExtra > 1 {
 					tokens = append(tokens, entropyToken{ctx: 8, val: pb.alphaChannel})
 				}
-				if pb.mode > 2 {
+				if pb.mode == 3 || (numExtra > 0 && pb.mode > 3) {
 					cl := uint32(0)
 					if pb.clamp {
 						cl = 1
@@ -980,22 +1020,23 @@ func splitMix64(z uint64) uint64 {
 	return z ^ (z >> 31)
 }
 
-// renderNoise 按分组生成Xorshift128+伪随机噪声并经5x5高通滤波与亮度查找表调幅后叠加到XYB平面
-// 入参: planes 目标XYB通道平面切片, w 平面宽度, h 平面高度, groupDim 分组边长, np 噪声参数, visFrameIdx 可见帧序号, invisFrameIdx 不可见帧序号, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
-func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFrameIdx, invisFrameIdx uint64, baseCorrX, baseCorrB float64) {
+// renderNoise 按固定256x256分块生成Xorshift128+伪随机噪声并经5x5高通滤波与亮度查找表调幅后叠加到XYB平面
+// 入参: planes 目标XYB通道平面切片, w 平面宽度, h 平面高度, np 噪声参数, visFrameIdx 可见帧序号, invisFrameIdx 不可见帧序号, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
+func renderNoise(planes [][]float32, w, h int, np noiseParams, visFrameIdx, invisFrameIdx uint64, baseCorrX, baseCorrB float64) {
 	if len(planes) < 3 || w <= 0 || h <= 0 {
 		return
 	}
+	const noiseTileDim = 256
 	raw := [3][]float32{
 		make([]float32, w*h),
 		make([]float32, w*h),
 		make([]float32, w*h),
 	}
 	seed0 := (visFrameIdx << 32) | invisFrameIdx
-	for y0 := 0; y0 < h; y0 += groupDim {
-		gh := min(groupDim, h-y0)
-		for x0 := 0; x0 < w; x0 += groupDim {
-			gw := min(groupDim, w-x0)
+	for y0 := 0; y0 < h; y0 += noiseTileDim {
+		gh := min(noiseTileDim, h-y0)
+		for x0 := 0; x0 < w; x0 += noiseTileDim {
+			gw := min(noiseTileDim, w-x0)
 			seed1 := (uint64(x0) << 32) | uint64(y0)
 			var s0, s1 [8]uint64
 			s0[0] = splitMix64(seed0 + 0x9E3779B97F4A7C15)
@@ -1102,8 +1143,8 @@ func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFram
 
 // blendFrameToCanvas 将当前解码帧按裁剪偏移、画布重置与混合配置合成到完整画布平面
 // 入参: framePlanes 当前帧通道平面切片, fh 帧头配置, hdr 码流头配置, refs 四个参考帧缓冲槽位
-// 返回: [][]float32 合成后的完整画布通道平面切片
-func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestreamHeader, refs [4]*refFrameBuffer) [][]float32 {
+// 返回: [][]float32 合成后的完整画布通道平面切片, error 参考帧无效或尺寸不匹配时返回错误
+func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestreamHeader, refs [4]*refFrameBuffer) ([][]float32, error) {
 	imgW := int(hdr.width)
 	imgH := int(hdr.height)
 	numColor := hdr.colorChannels()
@@ -1113,29 +1154,37 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 	fhH := int(fh.height)
 	x0 := int(fh.x0)
 	y0 := int(fh.y0)
-	if fh.resetsCanvas && x0 == 0 && y0 == 0 && fw == imgW && fhH == imgH && len(framePlanes) == totalCh {
-		allReplace := fh.blendingInfo.Mode == BlendReplace
-		for e := range numExtra {
-			if fh.ecBlendingInfo[e].Mode != BlendReplace {
-				allReplace = false
-				break
-			}
+	allReplace := fh.blendingInfo.Mode == BlendReplace
+	for e := range numExtra {
+		if fh.ecBlendingInfo[e].Mode != BlendReplace {
+			allReplace = false
+			break
 		}
-		if allReplace {
-			return framePlanes
-		}
+	}
+	if fh.fullFrame && allReplace && x0 == 0 && y0 == 0 && fw == imgW && fhH == imgH && len(framePlanes) == totalCh {
+		return framePlanes, nil
 	}
 	out := make([][]float32, totalCh)
 	for c := range totalCh {
 		out[c] = make([]float32, imgW*imgH)
-		var srcIdx uint8
+		var bi BlendingInfo
 		if c < numColor {
-			srcIdx = fh.blendingInfo.Source
+			bi = fh.blendingInfo
 		} else {
-			srcIdx = fh.ecBlendingInfo[c-numColor].Source
+			bi = fh.ecBlendingInfo[c-numColor]
 		}
-		if !fh.resetsCanvas && refs[srcIdx] != nil && c < len(refs[srcIdx].planes) {
-			copy(out[c], refs[srcIdx].planes[c])
+		needBg := !fh.fullFrame || bi.Mode != BlendReplace
+		if needBg && refs[bi.Source] != nil {
+			rb := refs[bi.Source]
+			if rb.savedBeforeCT {
+				return nil, formatErr("blend", "blending references pre-color-transform frame")
+			}
+			if rb.width != imgW || rb.height != imgH {
+				return nil, formatErr("blend", "blending reference frame size mismatch")
+			}
+			if c < len(rb.planes) {
+				copy(out[c], rb.planes[c])
+			}
 		}
 	}
 	startX := max(0, x0)
@@ -1143,16 +1192,17 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 	endX := min(imgW, x0+fw)
 	endY := min(imgH, y0+fhH)
 	if startX >= endX || startY >= endY {
-		return out
+		return out, nil
 	}
+	oldAlphas := make([]float64, numExtra)
+	newAlphas := make([]float64, numExtra)
 	for y := startY; y < endY; y++ {
 		sy := y - y0
 		for x := startX; x < endX; x++ {
 			sx := x - x0
 			di := y*imgW + x
 			si := sy*fw + sx
-			var oldAlphas, newAlphas [16]float64
-			for e := range min(numExtra, 16) {
+			for e := range numExtra {
 				ch := numColor + e
 				oldAlphas[e] = float64(out[ch][di])
 				newAlphas[e] = float64(framePlanes[ch][si])
@@ -1162,13 +1212,8 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 			var cPremul bool
 			if numExtra > 0 && (cbi.Mode == BlendBlend || cbi.Mode == BlendMulAdd) {
 				ac := int(cbi.AlphaChannel)
-				if ac < 16 {
-					cOldA = oldAlphas[ac]
-					cNewA = newAlphas[ac]
-				} else {
-					cOldA = float64(out[numColor+ac][di])
-					cNewA = float64(framePlanes[numColor+ac][si])
-				}
+				cOldA = oldAlphas[ac]
+				cNewA = newAlphas[ac]
 				cPremul = hdr.extraChannels[ac].AlphaAssociated
 			} else if numExtra == 0 && (cbi.Mode == BlendBlend || cbi.Mode == BlendMulAdd) {
 				cOldA = 1.0
@@ -1185,13 +1230,8 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 				isA := false
 				if ebi.Mode == BlendBlend || ebi.Mode == BlendMulAdd {
 					ac := int(ebi.AlphaChannel)
-					if ac < 16 {
-						eOldA = oldAlphas[ac]
-						eNewA = newAlphas[ac]
-					} else {
-						eOldA = float64(out[numColor+ac][di])
-						eNewA = float64(framePlanes[numColor+ac][si])
-					}
+					eOldA = oldAlphas[ac]
+					eNewA = newAlphas[ac]
 					ePremul = hdr.extraChannels[ac].AlphaAssociated
 					isA = ac == e
 				}
@@ -1199,19 +1239,19 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
-// renderSpotColors 按扩展通道中的专色定义与不透明度将专色叠加混合到前三个颜色平面
+// renderSpotColors 按扩展通道中的专色定义与不透明度将专色叠加混合到线性颜色平面
 // 入参: planes 画布通道平面切片, hdr 码流头配置
 func renderSpotColors(planes [][]float32, hdr *codestreamHeader) {
 	numColor := hdr.colorChannels()
-	if numColor < 3 {
+	if len(planes) < numColor {
 		return
 	}
 	n := len(planes[0])
 	for e, ec := range hdr.extraChannels {
-		if ec.Type != ExtraChannelSpotColor {
+		if ec.Type != ExtraChannelSpotColor || numColor+e >= len(planes) {
 			continue
 		}
 		sPlane := planes[numColor+e]
@@ -1219,8 +1259,16 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader) {
 		sg := float64(ec.SpotColor[1])
 		sb := float64(ec.SpotColor[2])
 		sol := float64(ec.SpotColor[3])
+		if numColor == 1 {
+			sy := 0.21263900587151036*sr + 0.71516867876775593*sg + 0.07219231536073371*sb
+			for i := range n {
+				mix := clamp01(float64(sPlane[i]) * sol)
+				planes[0][i] = float32(mix*sy + (1.0-mix)*float64(planes[0][i]))
+			}
+			continue
+		}
 		for i := range n {
-			mix := float64(sPlane[i]) * sol
+			mix := clamp01(float64(sPlane[i]) * sol)
 			inv := 1.0 - mix
 			planes[0][i] = float32(mix*sr + inv*float64(planes[0][i]))
 			planes[1][i] = float32(mix*sg + inv*float64(planes[1][i]))
