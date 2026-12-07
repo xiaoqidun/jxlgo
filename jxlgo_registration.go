@@ -64,7 +64,7 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 	if opts != nil {
 		o = *opts
 	}
-	hdr, err := readCodestreamHeaderStreaming(r, o.Limits)
+	hdr, err := readCodestreamHeaderStreaming(ctx, r, o.Limits)
 	if err != nil {
 		return image.Config{}, err
 	}

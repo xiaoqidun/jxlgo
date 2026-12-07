@@ -16,6 +16,7 @@ package jxlgo
 
 import (
 	"math"
+	"math/bits"
 	"unicode/utf8"
 )
 
@@ -114,7 +115,7 @@ func readRestorationFilter(br *bitReader, encoding Encoding) (RestorationFilter,
 				if err != nil {
 					return rf, err
 				}
-				if math.Abs(1.0+4.0*float64(rf.GabWeights[c][0])+4.0*float64(rf.GabWeights[c][1])) < 1e-6 {
+				if math.Abs(1.0+4.0*float64(rf.GabWeights[c][0])+4.0*float64(rf.GabWeights[c][1])) < 1e-8 {
 					return rf, formatErr("frame", "degenerate gaborish weights")
 				}
 			}
@@ -137,9 +138,6 @@ func readRestorationFilter(br *bitReader, encoding Encoding) (RestorationFilter,
 					if err != nil {
 						return rf, err
 					}
-					if rf.EPFSharpLUT[i] < 0 {
-						return rf, formatErr("frame", "negative EPF sharp LUT entry")
-					}
 				}
 			}
 		}
@@ -152,9 +150,6 @@ func readRestorationFilter(br *bitReader, encoding Encoding) (RestorationFilter,
 				rf.EPFChannelScale[i], err = br.readF16()
 				if err != nil {
 					return rf, err
-				}
-				if rf.EPFChannelScale[i] < 0 {
-					return rf, formatErr("frame", "negative EPF channel scale")
 				}
 			}
 			if _, err := br.readF16(); err != nil {
@@ -186,9 +181,6 @@ func readRestorationFilter(br *bitReader, encoding Encoding) (RestorationFilter,
 			rf.EPFBorderSADMul, err = br.readF16()
 			if err != nil {
 				return rf, err
-			}
-			if rf.EPFQuantMul < 0 || rf.EPFPass0Scale < 0 || rf.EPFPass2Scale < 0 || rf.EPFBorderSADMul < 0 {
-				return rf, formatErr("frame", "negative EPF sigma parameter")
 			}
 		}
 		if encoding == EncodingModular {
@@ -391,11 +383,6 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 			}
 			fh.jpegUpsampling[i] = uint8(ju)
 		}
-		if fh.encoding == EncodingVarDCT && fh.flags&FlagSkipAdaptiveLFSmoothing == 0 {
-			if _, _, anySub := computeVarDCTChannelShifts(fh); anySub {
-				return nil, formatErr("frame", "chroma subsampling forbids adaptive LF smoothing")
-			}
-		}
 	}
 	if (fh.flags & FlagUseLFFrame) == 0 {
 		fh.upsampling, err = br.readU32(1, 0, 2, 0, 4, 0, 8, 0)
@@ -417,8 +404,8 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 			if totalECUp < uint64(fh.upsampling) {
 				return nil, formatErr("frame", "extra channel effective upsampling less than colour upsampling")
 			}
-			if totalECUp > 8 {
-				return nil, formatErr("frame", "extra channel effective upsampling exceeds 8")
+			if totalECUp > 64 {
+				return nil, formatErr("frame", "extra channel effective upsampling exceeds 64")
 			}
 		}
 	}
@@ -453,6 +440,9 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 			return nil, err
 		}
 		fh.lfLevel = 1 + uint8(ll)
+		if fh.lfLevel == 4 && (fh.flags&FlagUseLFFrame) != 0 {
+			return nil, formatErr("frame", "LF level 4 frame cannot use LF frame")
+		}
 	}
 	if fh.frameType != FrameLF {
 		fh.haveCrop, err = br.readBool()
@@ -493,7 +483,7 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 	}
 	fh.normalFrame = fh.frameType == FrameRegular || fh.frameType == FrameSkipProgressive
 	fh.fullFrame = !fh.haveCrop || (fh.x0 <= 0 && fh.y0 <= 0 && int64(fh.x0)+int64(fh.width) >= int64(imgW) && int64(fh.y0)+int64(fh.height) >= int64(imgH))
-	fh.isLast = fh.frameType == FrameRegular
+	fh.isLast = false
 	if fh.normalFrame {
 		fh.blendingInfo, err = readBlendingInfo(br, numExtra, fh.fullFrame)
 		if err != nil {
@@ -745,7 +735,7 @@ func readFrameTOC(br *bitReader, numSections int) (*frameTOC, error) {
 // 入参: br 位流读取器, numSections 期望的分段总数, allowPartial 是否允许帧载荷长度小于TOC声明总长
 // 返回: *frameTOC 解析得到的帧TOC指针, error 格式或越界错误
 func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTOC, error) {
-	if numSections <= 0 {
+	if numSections <= 0 || numSections > 1<<20 {
 		return nil, formatErr("toc", "invalid section count")
 	}
 	permuted, err := br.readBool()
@@ -780,7 +770,11 @@ func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTO
 		}
 		rawSizes[i] = sz
 		rawOffsets[i] = sum
-		sum += uint64(sz)
+		nextSum, carry := bits.Add64(sum, uint64(sz), 0)
+		if carry != 0 {
+			return nil, formatErr("toc", "frame TOC total length overflow")
+		}
+		sum = nextSum
 	}
 	toc.totalLen = sum
 	if permuted {

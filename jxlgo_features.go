@@ -75,20 +75,25 @@ type refFrameBuffer struct {
 	planes        [][]float32
 }
 
-// upsamplePlaneWithHeader 使用码流头中的自定义2倍、4倍、8倍核对通道平面执行上采样
-// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率（1、2、4或8）, dstW 目标宽度, dstH 目标高度, hdr 码流头配置
+// upsamplePlaneWithHeader 使用码流头中的自定义2倍、4倍、8倍核对通道平面执行单级或级联上采样
+// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率（1、2、4、8、16、32或64）, dstW 目标宽度, dstH 目标高度, hdr 码流头配置
 // 返回: []float32 上采样后的浮点平面
 func upsamplePlaneWithHeader(src []float32, w, h, factor, dstW, dstH int, hdr *codestreamHeader) []float32 {
-	if factor <= 1 {
-		return src
-	}
 	switch factor {
 	case 2:
 		return upsampleNonSeparable(src, w, h, 2, dstW, dstH, hdr.up2Weights[:])
 	case 4:
 		return upsampleNonSeparable(src, w, h, 4, dstW, dstH, hdr.up4Weights[:])
-	default:
+	case 8:
 		return upsampleNonSeparable(src, w, h, 8, dstW, dstH, hdr.up8Weights[:])
+	case 16, 32, 64:
+		sub := factor / 8
+		midW := min(w*8, (dstW+sub-1)/sub)
+		midH := min(h*8, (dstH+sub-1)/sub)
+		mid := upsampleNonSeparable(src, w, h, 8, midW, midH, hdr.up8Weights[:])
+		return upsamplePlaneWithHeader(mid, midW, midH, sub, dstW, dstH, hdr)
+	default:
+		return src
 	}
 }
 
@@ -319,7 +324,7 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 					}
 					pb.alphaChannel = ac
 				}
-				if mode == 3 || (numExtra > 0 && mode > 3) {
+				if mode >= 3 {
 					cl, err := ed.readUint(br, 9)
 					if err != nil {
 						return nil, err
@@ -385,7 +390,7 @@ func blendSample(mode BlendMode, oldS, newS, oldA, newA float64, premul, isAlpha
 		if premul {
 			return newS + oldS*(1.0-newA)
 		}
-		if alpha <= 1e-7 {
+		if alpha <= 0 {
 			return 0
 		}
 		return (newA*newS + oldA*oldS*(1.0-newA)) / alpha
@@ -394,13 +399,10 @@ func blendSample(mode BlendMode, oldS, newS, oldA, newA float64, premul, isAlpha
 	}
 }
 
-// renderPatches 将解码得到的补丁从参考帧缓冲按指定混合模式渲染到当前帧平面
-// 入参: planes 目标帧通道平面切片, numColor 当前阶段颜色通道数, w 目标帧宽度, h 目标帧高度, patches 补丁条目列表, refs 四个参考帧缓冲槽位, hdr 码流头配置
+// renderPatchesPadded 按包含VarDCT块填充边界的尺寸校验补丁矩形并将可见区域混合渲染到当前帧平面
+// 入参: planes 目标帧通道平面切片, numColor 当前阶段颜色通道数, w 目标帧有效宽度, h 目标帧有效高度, paddedW 允许校验的填充宽度, paddedH 允许校验的填充高度, patches 补丁条目列表, refs 四个参考帧缓冲槽位, hdr 码流头配置
 // 返回: error 越界或缺失参考帧错误
-func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry, refs [4]*refFrameBuffer, hdr *codestreamHeader) error {
-	if numColor > len(planes) {
-		numColor = len(planes)
-	}
+func renderPatchesPadded(planes [][]float32, numColor, w, h, paddedW, paddedH int, patches []patchEntry, refs [4]*refFrameBuffer, hdr *codestreamHeader) error {
 	numExtra := len(hdr.extraChannels)
 	hasAlpha := false
 	for _, ec := range hdr.extraChannels {
@@ -433,13 +435,15 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 		for _, pos := range p.positions {
 			dx0 := int64(pos.x)
 			dy0 := int64(pos.y)
-			if dx0 < 0 || dy0 < 0 || dx0+pw > int64(w) || dy0+ph > int64(h) {
+			if dx0 < 0 || dy0 < 0 || dx0+pw > int64(paddedW) || dy0+ph > int64(paddedH) {
 				return formatErr("patches", "patch destination rectangle out of bounds")
 			}
-			for iy := range int(ph) {
+			visH := min(int(ph), max(0, h-int(dy0)))
+			visW := min(int(pw), max(0, w-int(dx0)))
+			for iy := range visH {
 				sOff := (int(sy0)+iy)*rb.width + int(sx0)
 				dOff := (int(dy0)+iy)*w + int(dx0)
-				for ix := range int(pw) {
+				for ix := range visW {
 					si := sOff + ix
 					di := dOff + ix
 					for e := range numExtra {
@@ -475,7 +479,7 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 						os := float64(planes[ch][di])
 						ns := float64(rb.planes[rch][si])
 						isA := (cMode == BlendBlend || cMode == BlendMulAdd) && int(pb.alphaChannel) == cIdx-1
-						if swap && cMode != BlendReplace {
+						if swap {
 							planes[ch][di] = float32(blendSample(cMode, ns, os, na, oa, premul, isA, pb.clamp))
 						} else {
 							planes[ch][di] = float32(blendSample(cMode, os, ns, oa, na, premul, isA, pb.clamp))
@@ -584,6 +588,9 @@ func decodeSplines(br *bitReader, frameW, frameH int, limits Limits) (*splinesDa
 		splines:     make([]splineEntry, 0, min(numSplines, 1024)),
 	}
 	var totalPoints uint64
+	var manhattanDist uint64
+	maxManhattan := min(uint64(1<<22), max(uint64(1024), pixels))
+	const maxSplineDD = int64(1 << 30)
 	for i := uint64(0); i < numSplines; i++ {
 		ncpVal, err := ed.readUint(br, 3)
 		if err != nil {
@@ -610,43 +617,44 @@ func decodeSplines(br *bitReader, frameW, frameH int, limits Limits) (*splinesDa
 			if err != nil {
 				return nil, err
 			}
-			dX += int64(unpackSigned(ux))
-			dY += int64(unpackSigned(uy))
+			ddx := int64(unpackSigned(ux))
+			ddy := int64(unpackSigned(uy))
+			if ddx <= -maxSplineDD || ddx >= maxSplineDD || ddy <= -maxSplineDD || ddy >= maxSplineDD {
+				return nil, formatErr("splines", "spline second derivative out of range")
+			}
+			dX += ddx
+			dY += ddy
+			if dX == 0 && dY == 0 {
+				return nil, formatErr("splines", "duplicate adjacent spline control point")
+			}
+			if dX <= -maxSplineCoord || dX >= maxSplineCoord || dY <= -maxSplineCoord || dY >= maxSplineCoord {
+				return nil, formatErr("splines", "spline step out of range")
+			}
 			curX += dX
 			curY += dY
 			if curX <= -maxSplineCoord || curX >= maxSplineCoord || curY <= -maxSplineCoord || curY >= maxSplineCoord {
 				return nil, formatErr("splines", "spline control point out of range")
 			}
+			manhattanDist += uint64(abs64(dX)) + uint64(abs64(dY))
+			if manhattanDist > maxManhattan {
+				return nil, formatErr("splines", "spline total manhattan distance exceeds limit")
+			}
 			pts = append(pts, [2]float64{float64(curX), float64(curY)})
 		}
 		se := splineEntry{points: pts}
-		for k := range 32 {
-			v, err := ed.readUint(br, 5)
-			if err != nil {
-				return nil, err
+		dctDsts := [4]*[32]int32{&se.qDctX, &se.qDctY, &se.qDctB, &se.qDctS}
+		for _, dst := range dctDsts {
+			for k := range 32 {
+				v, err := ed.readUint(br, 5)
+				if err != nil {
+					return nil, err
+				}
+				q := unpackSigned(v)
+				if q == math.MinInt32 {
+					return nil, formatErr("splines", "spline DCT coefficient out of range")
+				}
+				dst[k] = q
 			}
-			se.qDctX[k] = unpackSigned(v)
-		}
-		for k := range 32 {
-			v, err := ed.readUint(br, 5)
-			if err != nil {
-				return nil, err
-			}
-			se.qDctY[k] = unpackSigned(v)
-		}
-		for k := range 32 {
-			v, err := ed.readUint(br, 5)
-			if err != nil {
-				return nil, err
-			}
-			se.qDctB[k] = unpackSigned(v)
-		}
-		for k := range 32 {
-			v, err := ed.readUint(br, 5)
-			if err != nil {
-				return nil, err
-			}
-			se.qDctS[k] = unpackSigned(v)
 		}
 		sd.splines = append(sd.splines, se)
 	}
@@ -697,63 +705,64 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
 		len float64
 	}
 	sqrtOneEighth := math.Sqrt(0.125)
+	areaBudget := max(int64(w)*int64(h)*64, int64(1<<22))
+	var areaUsed int64
 	for _, sp := range sd.splines {
 		pts := sp.points
+		if len(pts) < 2 {
+			continue
+		}
+		ext := make([][2]float64, 0, len(pts)+2)
+		ext = append(ext, [2]float64{2*pts[0][0] - pts[1][0], 2*pts[0][1] - pts[1][1]})
+		ext = append(ext, pts...)
+		n := len(pts)
+		ext = append(ext, [2]float64{2*pts[n-1][0] - pts[n-2][0], 2*pts[n-1][1] - pts[n-2][1]})
 		var upsampled [][2]float64
-		if len(pts) == 1 {
-			upsampled = append(upsampled, pts[0])
-		} else {
-			ext := make([][2]float64, 0, len(pts)+2)
-			ext = append(ext, [2]float64{2*pts[0][0] - pts[1][0], 2*pts[0][1] - pts[1][1]})
-			ext = append(ext, pts...)
-			n := len(pts)
-			ext = append(ext, [2]float64{2*pts[n-1][0] - pts[n-2][0], 2*pts[n-1][1] - pts[n-2][1]})
-			for i := 0; i < len(ext)-3; i++ {
-				p := ext[i : i+4]
-				upsampled = append(upsampled, p[1])
-				var t [4]float64
-				for k := 1; k < 4; k++ {
-					dx := p[k][0] - p[k-1][0]
-					dy := p[k][1] - p[k-1][1]
-					t[k] = t[k-1] + math.Pow(dx*dx+dy*dy, 0.25)
-				}
-				for step := 1; step < 16; step++ {
-					knot := t[1] + (float64(step)/16.0)*(t[2]-t[1])
-					var a [3][2]float64
-					for k := range 3 {
-						denom := t[k+1] - t[k]
-						var f float64
-						if denom > 0 {
-							f = (knot - t[k]) / denom
-						}
-						a[k][0] = p[k][0] + f*(p[k+1][0]-p[k][0])
-						a[k][1] = p[k][1] + f*(p[k+1][1]-p[k][1])
-					}
-					var b [2][2]float64
-					for k := range 2 {
-						denom := t[k+2] - t[k]
-						var f float64
-						if denom > 0 {
-							f = (knot - t[k]) / denom
-						}
-						b[k][0] = a[k][0] + f*(a[k+1][0]-a[k][0])
-						b[k][1] = a[k][1] + f*(a[k+1][1]-a[k][1])
-					}
-					denom := t[2] - t[1]
+		for i := 0; i < len(ext)-3; i++ {
+			p := ext[i : i+4]
+			upsampled = append(upsampled, p[1])
+			var t [4]float64
+			for k := 1; k < 4; k++ {
+				dx := p[k][0] - p[k-1][0]
+				dy := p[k][1] - p[k-1][1]
+				t[k] = t[k-1] + math.Pow(dx*dx+dy*dy, 0.25)
+			}
+			for step := 1; step < 16; step++ {
+				knot := t[1] + (float64(step)/16.0)*(t[2]-t[1])
+				var a [3][2]float64
+				for k := range 3 {
+					denom := t[k+1] - t[k]
 					var f float64
 					if denom > 0 {
-						f = (knot - t[1]) / denom
+						f = (knot - t[k]) / denom
 					}
-					upsampled = append(upsampled, [2]float64{
-						b[0][0] + f*(b[1][0]-b[0][0]),
-						b[0][1] + f*(b[1][1]-b[0][1]),
-					})
+					a[k][0] = p[k][0] + f*(p[k+1][0]-p[k][0])
+					a[k][1] = p[k][1] + f*(p[k+1][1]-p[k][1])
 				}
+				var b [2][2]float64
+				for k := range 2 {
+					denom := t[k+2] - t[k]
+					var f float64
+					if denom > 0 {
+						f = (knot - t[k]) / denom
+					}
+					b[k][0] = a[k][0] + f*(a[k+1][0]-a[k][0])
+					b[k][1] = a[k][1] + f*(a[k+1][1]-a[k][1])
+				}
+				denom := t[2] - t[1]
+				var f float64
+				if denom > 0 {
+					f = (knot - t[1]) / denom
+				}
+				upsampled = append(upsampled, [2]float64{
+					b[0][0] + f*(b[1][0]-b[0][0]),
+					b[0][1] + f*(b[1][1]-b[0][1]),
+				})
 			}
-			upsampled = append(upsampled, pts[len(pts)-1])
 		}
+		upsampled = append(upsampled, pts[len(pts)-1])
 		var samples []arcSample
-		maxSamples := max(w+h, 1024) * 64
+		maxSamples := min(1<<22, max(w+h, 1024)*256)
 		cur := upsampled[0]
 		next := 0
 		samples = append(samples, arcSample{x: cur[0], y: cur[1], len: 1.0})
@@ -787,14 +796,14 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
 		if next >= len(upsampled) && len(samples) >= 2 {
 			totalArc = float64(len(samples)-2) + samples[len(samples)-1].len
 		}
+		if !(totalArc > 0) {
+			continue
+		}
 		for i, smp := range samples {
 			if math.IsNaN(smp.x) || math.IsNaN(smp.y) || math.IsInf(smp.x, 0) || math.IsInf(smp.y, 0) {
 				continue
 			}
-			var afs float64
-			if totalArc > 0 {
-				afs = min(1.0, float64(i)/totalArc)
-			}
+			afs := min(1.0, float64(i)/totalArc)
 			tVal := 31.0 * afs
 			sigma := continuousIDCT32(sp.dctSigma, tVal)
 			absSigma := math.Abs(sigma)
@@ -814,17 +823,17 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
 					radius = r2
 				}
 			}
-			maxDim := float64(max(w, h))
-			if radius > maxDim {
-				radius = maxDim
-			}
 			if smp.x+radius < 0 || smp.x-radius >= float64(w) || smp.y+radius < 0 || smp.y-radius >= float64(h) {
 				continue
 			}
-			minX := max(0, int(math.Floor(smp.x-radius)))
-			maxX := min(w-1, int(math.Ceil(smp.x+radius)))
-			minY := max(0, int(math.Floor(smp.y-radius)))
-			maxY := min(h-1, int(math.Ceil(smp.y+radius)))
+			minX := int(math.Max(0, math.Min(float64(w-1), math.Floor(smp.x-radius))))
+			maxX := int(math.Max(0, math.Min(float64(w-1), math.Ceil(smp.x+radius))))
+			minY := int(math.Max(0, math.Min(float64(h-1), math.Floor(smp.y-radius))))
+			maxY := int(math.Max(0, math.Min(float64(h-1), math.Ceil(smp.y+radius))))
+			areaUsed += int64(maxX-minX+1) * int64(maxY-minY+1)
+			if areaUsed > areaBudget {
+				return
+			}
 			invSigma := 1.0 / sigma
 			scale := smp.len * sigma * 0.25
 			for y := minY; y <= maxY; y++ {
@@ -873,23 +882,23 @@ func encodeNoiseParams(bw *bitWriter, np noiseParams) {
 	}
 }
 
-// noiseLUTFromISO 根据等效ISO感光度生成8点光子噪声强度查找表
+// noiseLUTFromISO 根据等效ISO感光度与Opsin立方根感知导数模型生成8点光子噪声强度查找表
 // 入参: iso 等效ISO感光度值
 // 返回: [8]float32 噪声强度查找表
 func noiseLUTFromISO(iso float32) [8]float32 {
 	var lut [8]float32
-	if iso <= 0 {
+	if iso <= 0 || math.IsNaN(float64(iso)) || math.IsInf(float64(iso), 0) {
 		return lut
 	}
-	base := math.Sqrt(float64(iso)) * 0.0022
+	const bias = 0.0037930732552754493
+	scale := math.Sqrt(float64(iso)/3200.0) * 0.0085
 	for i := range 8 {
-		y := float64(i) / 7.0
-		atten := 1.0 - 0.35*y
-		v := base * atten
-		if v > 0.999 {
-			v = 0.999
+		yLinear := math.Pow(float64(i)/7.0+0.02, 3.0)
+		sigma := scale * math.Sqrt(yLinear) * math.Pow(yLinear+bias, -2.0/3.0)
+		if sigma > 0.999 {
+			sigma = 0.999
 		}
-		lut[i] = float32(v)
+		lut[i] = float32(sigma)
 	}
 	return lut
 }
@@ -971,6 +980,9 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 			}
 			dx := nx - curX
 			dy := ny - curY
+			if dx == 0 && dy == 0 {
+				return formatErr("splines", "duplicate adjacent spline control point")
+			}
 			ddx := dx - prevDX
 			ddy := dy - prevDY
 			tokens = append(tokens, entropyToken{ctx: 4, val: packSigned(int32(ddx))}, entropyToken{ctx: 4, val: packSigned(int32(ddy))})
@@ -1045,7 +1057,7 @@ func encodePatches(bw *bitWriter, patches []patchEntry, hdr *codestreamHeader) e
 				if pb.mode > 3 && numExtra > 1 {
 					tokens = append(tokens, entropyToken{ctx: 8, val: pb.alphaChannel})
 				}
-				if pb.mode == 3 || (numExtra > 0 && pb.mode > 3) {
+				if pb.mode >= 3 {
 					cl := uint32(0)
 					if pb.clamp {
 						cl = 1
@@ -1068,17 +1080,17 @@ func splitMix64(z uint64) uint64 {
 	return z ^ (z >> 31)
 }
 
-// renderNoise 按帧分组边长分块生成Xorshift128+伪随机噪声并经5x5高通滤波与亮度查找表调幅后叠加到XYB平面
-// 入参: planes 目标XYB通道平面切片, w 平面宽度, h 平面高度, groupDim 帧分组边长像素数, np 噪声参数, visFrameIdx 可见帧序号, invisFrameIdx 不可见帧序号, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
+// renderNoise 按帧分组行带流式生成Xorshift128+伪随机噪声并经5x5高通滤波与亮度查找表调幅后叠加到单通道或三通道平面
+// 入参: planes 目标通道平面切片（长度1或至少3）, w 平面宽度, h 平面高度, groupDim 帧分组边长像素数, np 噪声参数, visFrameIdx 可见帧序号, invisFrameIdx 不可见帧序号, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
 func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFrameIdx, invisFrameIdx uint64, baseCorrX, baseCorrB float64) {
-	raw := [3][]float32{
-		make([]float32, w*h),
-		make([]float32, w*h),
-		make([]float32, w*h),
+	if w <= 0 || h <= 0 || len(planes) == 0 {
+		return
+	}
+	if groupDim <= 0 {
+		groupDim = 256
 	}
 	seed0 := (visFrameIdx << 32) | invisFrameIdx
-	for y0 := 0; y0 < h; y0 += groupDim {
-		gh := min(groupDim, h-y0)
+	genBand := func(y0, gh int, dst [3][]float32) {
 		for x0 := 0; x0 < w; x0 += groupDim {
 			gw := min(groupDim, w-x0)
 			seed1 := (uint64(x0) << 32) | uint64(y0)
@@ -1090,9 +1102,9 @@ func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFram
 				s1[i] = splitMix64(s1[i-1])
 			}
 			for c := range 3 {
-				dst := raw[c]
+				dc := dst[c]
 				for ry := range gh {
-					rowOff := (y0+ry)*w + x0
+					rowOff := ry*w + x0
 					for rx := 0; rx < gw; rx += 16 {
 						var batch [8]uint64
 						for i := range 8 {
@@ -1111,81 +1123,129 @@ func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFram
 							} else {
 								b32 = uint32(batch[j>>1] >> 32)
 							}
-							dst[rowOff+rx+j] = math.Float32frombits((b32 >> 9) | 0x3F800000)
+							dc[rowOff+rx+j] = math.Float32frombits((b32 >> 9) | 0x3F800000)
 						}
 					}
 				}
 			}
 		}
 	}
-	filt := [3][]float32{
-		make([]float32, w*h),
-		make([]float32, w*h),
-		make([]float32, w*h),
-	}
-	for c := range 3 {
-		src := raw[c]
-		dst := filt[c]
-		for y := range h {
-			var ys [5]int
-			for dy := range 5 {
-				ys[dy] = mirrorCoord(y+dy-2, h) * w
-			}
-			rowOff := y * w
-			for x := range w {
-				var xs [5]int
-				for dx := range 5 {
-					xs[dx] = mirrorCoord(x+dx-2, w)
-				}
-				var sum float64
-				for dy := range 5 {
-					ry := ys[dy]
-					for dx := range 5 {
-						sum += float64(src[ry+xs[dx]])
-					}
-				}
-				center := float64(src[rowOff+x])
-				dst[rowOff+x] = float32((0.16*sum - 4.0*center) * 0.22)
-			}
-		}
-	}
 	lut := np.lut
 	const c1 = 1.0 / 128.0
 	const c2 = 127.0 / 128.0
-	for i := range w * h {
-		x := float64(planes[0][i])
-		y := float64(planes[1][i])
-		inR := (y + x) * 3.0
-		inG := (y - x) * 3.0
-		var sr, sg float64
-		if !(inR > 0) {
-			sr = float64(lut[0])
-		} else if inR >= 7.0 {
-			sr = float64(lut[7])
-		} else {
-			idx := int(math.Floor(inR))
-			frac := inR - float64(idx)
-			sr = float64(lut[idx])*(1.0-frac) + float64(lut[idx+1])*frac
+	isGray := len(planes) < 3
+	lutLookup := func(inV float64) float64 {
+		if !(inV > 0) {
+			return clamp01(float64(lut[0]))
 		}
-		if !(inG > 0) {
-			sg = float64(lut[0])
-		} else if inG >= 7.0 {
-			sg = float64(lut[7])
-		} else {
-			idx := int(math.Floor(inG))
-			frac := inG - float64(idx)
-			sg = float64(lut[idx])*(1.0-frac) + float64(lut[idx+1])*frac
+		if inV >= 7.0 {
+			return clamp01(float64(lut[7]))
 		}
-		sr = clamp01(sr)
-		sg = clamp01(sg)
-		ar := float64(filt[0][i])
-		ag := float64(filt[1][i])
-		ab := float64(filt[2][i])
-		nr := c1*ar*sr + c2*ab*sr
-		ng := c1*ag*sg + c2*ab*sg
-		planes[0][i] += float32(baseCorrX*(nr+ng) + nr - ng)
-		planes[1][i] += float32(nr + ng)
-		planes[2][i] += float32(baseCorrB * (nr + ng))
+		idx := int(math.Floor(inV))
+		frac := inV - float64(idx)
+		return clamp01(float64(lut[idx])*(1.0-frac) + float64(lut[idx+1])*frac)
+	}
+	applyRow := func(y int, rowAt func(c, ry int) []float32) {
+		var rows [3][5][]float32
+		for dy := range 5 {
+			my := mirrorCoord(y+dy-2, h)
+			for c := range 3 {
+				rows[c][dy] = rowAt(c, my)
+			}
+		}
+		rowOff := y * w
+		for x := range w {
+			var xs [5]int
+			for dx := range 5 {
+				xs[dx] = mirrorCoord(x+dx-2, w)
+			}
+			var filt [3]float64
+			for c := range 3 {
+				var sum float64
+				for dy := range 5 {
+					r := rows[c][dy]
+					for dx := range 5 {
+						sum += float64(r[xs[dx]])
+					}
+				}
+				center := float64(rows[c][2][x])
+				filt[c] = (0.16*sum - 4.0*center) * 0.22
+			}
+			idx := rowOff + x
+			if isGray {
+				inV := float64(planes[0][idx]) * 3.0
+				sv := lutLookup(inV)
+				nr := c1*filt[0]*sv + c2*filt[2]*sv
+				ng := c1*filt[1]*sv + c2*filt[2]*sv
+				planes[0][idx] += float32(nr + ng)
+			} else {
+				xv := float64(planes[0][idx])
+				yv := float64(planes[1][idx])
+				sr := lutLookup((yv + xv) * 3.0)
+				sg := lutLookup((yv - xv) * 3.0)
+				nr := c1*filt[0]*sr + c2*filt[2]*sr
+				ng := c1*filt[1]*sg + c2*filt[2]*sg
+				planes[0][idx] += float32(baseCorrX*(nr+ng) + nr - ng)
+				planes[1][idx] += float32(nr + ng)
+				planes[2][idx] += float32(baseCorrB * (nr + ng))
+			}
+		}
+	}
+	if h <= groupDim || groupDim < 4 {
+		var raw [3][]float32
+		for c := range 3 {
+			raw[c] = make([]float32, w*h)
+		}
+		for y0 := 0; y0 < h; y0 += groupDim {
+			gh := min(groupDim, h-y0)
+			var sliceDst [3][]float32
+			for c := range 3 {
+				sliceDst[c] = raw[c][y0*w : (y0+gh)*w]
+			}
+			genBand(y0, gh, sliceDst)
+		}
+		for y := range h {
+			applyRow(y, func(c, ry int) []float32 {
+				return raw[c][ry*w : (ry+1)*w]
+			})
+		}
+		return
+	}
+	var curBand, nextBand, prevTail [3][]float32
+	for c := range 3 {
+		curBand[c] = make([]float32, groupDim*w)
+		nextBand[c] = make([]float32, groupDim*w)
+		prevTail[c] = make([]float32, 2*w)
+	}
+	genBand(0, groupDim, curBand)
+	for y0 := 0; y0 < h; y0 += groupDim {
+		gh := min(groupDim, h-y0)
+		nextY0 := y0 + gh
+		nextGH := 0
+		if nextY0 < h {
+			nextGH = min(groupDim, h-nextY0)
+			genBand(nextY0, nextGH, nextBand)
+		}
+		for ry := range gh {
+			applyRow(y0+ry, func(c, my int) []float32 {
+				if my >= y0 && my < nextY0 {
+					off := (my - y0) * w
+					return curBand[c][off : off+w]
+				}
+				if my < y0 {
+					off := (my - (y0 - 2)) * w
+					return prevTail[c][off : off+w]
+				}
+				off := (my - nextY0) * w
+				return nextBand[c][off : off+w]
+			})
+		}
+		if nextGH > 0 {
+			for c := range 3 {
+				copy(prevTail[c], curBand[c][(gh-2)*w:gh*w])
+			}
+			curBand, nextBand = nextBand, curBand
+		}
 	}
 }
 
@@ -1281,38 +1341,6 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 			break
 		}
 	}
-	checkRefSlot := func(src uint8) error {
-		rb := refs[src]
-		if rb == nil {
-			return nil
-		}
-		if rb.savedBeforeCT {
-			return formatErr("blend", "blending references pre-color-transform frame")
-		}
-		if rb.width < imgW || rb.height < imgH {
-			return formatErr("blend", "blending reference frame smaller than canvas")
-		}
-		return nil
-	}
-	if hasAlpha && (fh.blendingInfo.Mode == BlendBlend || fh.blendingInfo.Mode == BlendMulAdd) {
-		ac := int(fh.blendingInfo.AlphaChannel)
-		if ac < numExtra {
-			if err := checkRefSlot(fh.ecBlendingInfo[ac].Source); err != nil {
-				return nil, err
-			}
-		}
-	}
-	for e := range numExtra {
-		ebi := fh.ecBlendingInfo[e]
-		if ebi.Mode == BlendBlend || ebi.Mode == BlendMulAdd {
-			ac := int(ebi.AlphaChannel)
-			if ac < numExtra {
-				if err := checkRefSlot(fh.ecBlendingInfo[ac].Source); err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
 	newAlphas := make([]float64, numExtra)
 	for y := startY; y < endY; y++ {
 		sy := y - y0
@@ -1332,7 +1360,7 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 				isA := false
 				if eMode == BlendBlend || eMode == BlendMulAdd {
 					ac := int(ebi.AlphaChannel)
-					eOldA = refAlphaAt(fh.ecBlendingInfo[ac].Source, ac, x, y)
+					eOldA = refAlphaAt(ebi.Source, ac, x, y)
 					eNewA = newAlphas[ac]
 					ePremul = hdr.extraChannels[ac].AlphaAssociated
 					isA = ac == e
@@ -1351,7 +1379,7 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 					cMode = BlendAdd
 				}
 			} else if cMode == BlendBlend || cMode == BlendMulAdd {
-				cOldA = refAlphaAt(fh.ecBlendingInfo[cAC].Source, cAC, x, y)
+				cOldA = refAlphaAt(cbi.Source, cAC, x, y)
 				cNewA = newAlphas[cAC]
 				cPremul = hdr.extraChannels[cAC].AlphaAssociated
 			}
@@ -1376,15 +1404,6 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) 
 	it := hdr.toneMapping.IntensityTarget
 	if it <= 0 {
 		it = 255.0
-	}
-	var premulAlpha []float32
-	for e, ec := range hdr.extraChannels {
-		if ec.Type == ExtraChannelAlpha {
-			if ec.AlphaAssociated && numColor+e < len(planes) {
-				premulAlpha = planes[numColor+e]
-			}
-			break
-		}
 	}
 	var spotMTRC *iccMatrixTRC
 	if !isLinear && ce.WantICC && len(hdr.iccProfile) > 0 {
@@ -1415,12 +1434,8 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) 
 				}
 			}
 			for i := range n {
-				mix := clamp01(float64(sPlane[i]) * sol)
-				spot := sy
-				if premulAlpha != nil {
-					spot *= clamp01(float64(premulAlpha[i]))
-				}
-				planes[0][i] = float32(mix*spot + (1.0-mix)*float64(planes[0][i]))
+				mix := float64(sPlane[i]) * sol
+				planes[0][i] = float32(mix*sy + (1.0-mix)*float64(planes[0][i]))
 			}
 			continue
 		}
@@ -1450,15 +1465,11 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) 
 			}
 		}
 		for i := range n {
-			mix := clamp01(float64(sPlane[i]) * sol)
+			mix := float64(sPlane[i]) * sol
 			inv := 1.0 - mix
-			scale := 1.0
-			if premulAlpha != nil {
-				scale = clamp01(float64(premulAlpha[i]))
-			}
-			planes[0][i] = float32(mix*sr*scale + inv*float64(planes[0][i]))
-			planes[1][i] = float32(mix*sg*scale + inv*float64(planes[1][i]))
-			planes[2][i] = float32(mix*sb*scale + inv*float64(planes[2][i]))
+			planes[0][i] = float32(mix*sr + inv*float64(planes[0][i]))
+			planes[1][i] = float32(mix*sg + inv*float64(planes[1][i]))
+			planes[2][i] = float32(mix*sb + inv*float64(planes[2][i]))
 		}
 	}
 }

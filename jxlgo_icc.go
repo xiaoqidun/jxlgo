@@ -133,16 +133,18 @@ func iccUnshuffle(b []byte, width int) {
 		return
 	}
 	tmp := make([]byte, n)
-	height := (n + width - 1) / width
-	s := 0
-	j := 0
+	base := n / width
+	rem := n % width
 	for i := range n {
-		tmp[i] = b[j]
-		j += height
-		if j >= n {
-			s++
-			j = s
+		r := i / width
+		c := i % width
+		var srcIdx int
+		if c < rem {
+			srcIdx = c*(base+1) + r
+		} else {
+			srcIdx = rem*(base+1) + (c-rem)*base + r
 		}
+		tmp[i] = b[srcIdx]
 	}
 	copy(b, tmp)
 }
@@ -156,16 +158,18 @@ func iccShuffle(src []byte, width int) []byte {
 		return append([]byte(nil), src...)
 	}
 	out := make([]byte, n)
-	height := (n + width - 1) / width
-	s := 0
-	j := 0
+	base := n / width
+	rem := n % width
 	for i := range n {
-		out[j] = src[i]
-		j += height
-		if j >= n {
-			s++
-			j = s
+		r := i / width
+		c := i % width
+		var dstIdx int
+		if c < rem {
+			dstIdx = c*(base+1) + r
+		} else {
+			dstIdx = rem*(base+1) + (c-rem)*base + r
 		}
+		out[dstIdx] = src[i]
 	}
 	return out
 }
@@ -363,7 +367,7 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 				return nil, formatErr("icc", "invalid ICC cmd 1")
 			}
 			cmdPos += n
-			if num > uint64(len(data)-dataPos) {
+			if num > uint64(len(data)-dataPos) || num > uint64(outSize-len(out)) {
 				return nil, formatErr("icc", "truncated ICC cmd 1 data")
 			}
 			out = append(out, data[dataPos:dataPos+int(num)]...)
@@ -374,7 +378,7 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 				return nil, formatErr("icc", "invalid ICC shuffle cmd")
 			}
 			cmdPos += n
-			if num > uint64(len(data)-dataPos) {
+			if num > uint64(len(data)-dataPos) || num > uint64(outSize-len(out)) {
 				return nil, formatErr("icc", "truncated ICC shuffle data")
 			}
 			buf := append([]byte(nil), data[dataPos:dataPos+int(num)]...)
@@ -414,7 +418,7 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 				return nil, formatErr("icc", "invalid ICC predict num")
 			}
 			cmdPos += n
-			if num > uint64(len(data)-dataPos) {
+			if num > uint64(len(data)-dataPos) || num > uint64(outSize-len(out)) {
 				return nil, formatErr("icc", "truncated ICC predict data")
 			}
 			buf := append([]byte(nil), data[dataPos:dataPos+int(num)]...)

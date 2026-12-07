@@ -344,7 +344,6 @@ func (br *bitReader) readBytesAligned(n int) ([]byte, error) {
 	br.bytePos = pos + n
 	br.buf = 0
 	br.bits = 0
-	br.overrun = 0
 	br.refill()
 	return out, nil
 }
@@ -636,7 +635,7 @@ func (bw *bitWriter) bytes() []byte {
 // 返回: uint64 解码数值, int 消费字节数, error 数据截断或位宽超限时返回错误
 func readVarint(b []byte) (uint64, int, error) {
 	var val uint64
-	for shift := uint(0); shift <= 63; shift += 7 {
+	for shift := uint(0); ; shift += 7 {
 		idx := int(shift / 7)
 		if idx >= len(b) {
 			return 0, 0, formatErr("varint", "unexpected end of data")
@@ -654,7 +653,28 @@ func readVarint(b []byte) (uint64, int, error) {
 			return val, idx + 1, nil
 		}
 	}
-	return 0, 0, formatErr("varint", "varint exceeds 64 bits")
+}
+
+// readVarint63 按ISO/IEC 18181-2规范解码最多9字节63位规范化小端变长整数
+// 入参: b 源字节切片
+// 返回: uint64 解码数值, int 消费字节数, error 数据截断、位宽超限或非最短编码时返回错误
+func readVarint63(b []byte) (uint64, int, error) {
+	var val uint64
+	for shift := uint(0); shift < 63; shift += 7 {
+		idx := int(shift / 7)
+		if idx >= len(b) {
+			return 0, 0, formatErr("varint", "unexpected end of data")
+		}
+		c := b[idx]
+		if idx > 0 && c == 0 {
+			return 0, 0, formatErr("varint", "non-canonical varint")
+		}
+		val |= uint64(c&0x7f) << shift
+		if c < 0x80 {
+			return val, idx + 1, nil
+		}
+	}
+	return 0, 0, formatErr("varint", "varint exceeds 63 bits")
 }
 
 // appendVarint 将无符号64位整数编码为小端LEB128变长字节并追加至目标切片

@@ -156,7 +156,6 @@ type jpegBitReader struct {
 type parsedJPEG struct {
 	width, height  int
 	isProgressive  bool
-	hasJFIFAPP0    bool
 	hasAdobeAPP14  bool
 	adobeTransform uint8
 	jd             *jbrdData
@@ -270,7 +269,7 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 	if pj.jd.numComp == 3 {
 		if pj.hasAdobeAPP14 {
 			isRGB = pj.adobeTransform == 0
-		} else if !pj.hasJFIFAPP0 && pj.jd.compType == 2 {
+		} else if pj.jd.compType == 2 {
 			isRGB = true
 		}
 	}
@@ -315,8 +314,10 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 		if iccSequential && ib.Len() > 0 && iccValid(ib.Bytes()) {
 			icc = ib.Bytes()
 			ce.WantICC = true
-			for _, appIdx := range pj.iccAppIdxs {
-				pj.jd.appMarkers[appIdx].typ = 1
+			if !o.SkipReconstruction {
+				for _, appIdx := range pj.iccAppIdxs {
+					pj.jd.appMarkers[appIdx].typ = 1
+				}
 			}
 		} else {
 			iccSequential = false
@@ -339,16 +340,20 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 		}
 	}
 	var outExifs [][]byte
-	if len(pj.exifAppIdxs) > 0 {
+	if o.SkipReconstruction {
+		outExifs = pj.exifs
+	} else if len(pj.exifAppIdxs) > 0 {
 		pj.jd.appMarkers[pj.exifAppIdxs[0]].typ = 2
 		outExifs = [][]byte{pj.exifs[0]}
 	}
 	var outXMLs [][]byte
-	if len(pj.xmpAppIdxs) > 0 {
+	if o.SkipReconstruction {
+		outXMLs = pj.xmls
+	} else if len(pj.xmpAppIdxs) > 0 {
 		pj.jd.appMarkers[pj.xmpAppIdxs[0]].typ = 3
 		outXMLs = [][]byte{pj.xmls[0]}
 	}
-	if iccSequential || len(outExifs) > 0 || len(outXMLs) > 0 {
+	if !o.SkipReconstruction && (iccSequential || len(outExifs) > 0 || len(outXMLs) > 0) {
 		filtered := make([][]byte, 0, len(pj.jd.appData))
 		for i, am := range pj.jd.appMarkers {
 			if am.typ == 0 {
@@ -365,15 +370,6 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 	for _, qt := range pj.jd.quantTables {
 		if qt.precision != 0 {
 			mod16Bit = false
-			break
-		}
-		for _, qv := range pj.quantVals[qt.index] {
-			if qv > 32767 {
-				mod16Bit = false
-				break
-			}
-		}
-		if !mod16Bit {
 			break
 		}
 	}
@@ -1453,7 +1449,13 @@ func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHe
 	}
 	var globalTree *maTree
 	if hasGlobalTree {
-		globalTree, err = decodeMATree(lfGlobalBR, 1<<22)
+		codedW, codedH := fh.codedSize()
+		numCh := uint64(3 + len(hdr.extraChannels))
+		maxNodes := min(uint64(1<<22), max(uint64(1024), uint64(codedW)*uint64(codedH)*numCh/16+1024))
+		if opts.Limits.MaxMemoryBytes > 0 {
+			maxNodes = min(maxNodes, max(uint64(64), opts.Limits.MaxMemoryBytes/32))
+		}
+		globalTree, err = decodeMATree(lfGlobalBR, int(maxNodes))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1569,6 +1571,9 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 		return nil, formatErr("jbrd", "missing RAW dequantization matrices")
 	}
 	numComp := jd.numComp
+	if jd.isGrey != (numComp == 1) || (hdr.colorChannels() == 1) != jd.isGrey {
+		return nil, formatErr("jbrd", "jbrd grayscale flag conflicts with codestream color channels")
+	}
 	hSamp := make([]int, numComp)
 	vSamp := make([]int, numComp)
 	maxHS, maxVS := 1, 1
@@ -1587,6 +1592,7 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 	compBlocksH := make([]int, numComp)
 	compCoeffs := make([][][64]int32, numComp)
 	compQRaw := make([][64]int32, numComp)
+	var coeffMem uint64
 	for c := range numComp {
 		jxlCh := jpegCompToJXLChan(c, numComp, fh.doYCbCr)
 		if numComp == 1 && !fh.doYCbCr {
@@ -1606,6 +1612,15 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 		bh := vd.lfBlocksH[jxlCh]
 		compBlocksW[c] = bw
 		compBlocksH[c] = bh
+		hiBlk, blkBytes := bits.Mul64(uint64(bw)*uint64(bh), 256)
+		nextMem, carry := bits.Add64(coeffMem, blkBytes, 0)
+		if hiBlk != 0 || carry != 0 {
+			nextMem = math.MaxUint64
+		}
+		coeffMem = nextMem
+		if err := checkLimitsMemory(opts.Limits, coeffMem, "JPEG reconstruction coefficients"); err != nil {
+			return nil, err
+		}
 		blks := make([][64]int32, bw*bh)
 		useCfL := numComp == 3 && !vd.anySub && (jxlCh == 0 || jxlCh == 2)
 		const cflFP = 11
@@ -1675,7 +1690,7 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 								coeffScale := (scaledQT[tPos]*scale + cflRound) >> cflFP
 								v += (int64(acY[tPos])*coeffScale + cflRound) >> cflFP
 							}
-							if v < -4095 || v > 4095 {
+							if v < -1023 || v > 1023 {
 								return nil, formatErr("jbrd", "reconstructed JPEG AC coefficient out of range")
 							}
 							blks[bi][y*8+x] = int32(v)
@@ -2005,6 +2020,9 @@ func encodeJPEGScan(
 							bx := min(mx*hs+dx, cbw-1)
 							blk := &compCoeffs[c][by*cbw+bx]
 							diff := blk[0] - lastDC[c]
+							if diff < -2047 || diff > 2047 {
+								return formatErr("jbrd", "reconstructed JPEG DC diff out of range")
+							}
 							lastDC[c] = blk[0]
 							cat := jpegCategory(diff)
 							if err := writeHuff(dHt, uint8(cat)); err != nil {
@@ -2088,6 +2106,9 @@ func encodeJPEGScan(
 							if si.ah == 0 {
 								sv := v >> si.al
 								diff := sv - lastDC[c]
+								if diff < -2047 || diff > 2047 {
+									return formatErr("jbrd", "reconstructed JPEG DC diff out of range")
+								}
 								lastDC[c] = sv
 								cat := jpegCategory(diff)
 								if err := writeHuff(dHt, uint8(cat)); err != nil {
@@ -2668,22 +2689,9 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			}
 			mcuCols = (pj.width + 8*maxHS - 1) / (8 * maxHS)
 			mcuRows = (pj.height + 8*maxVS - 1) / (8 * maxVS)
-			var totalBlocks uint64
-			for i := range nc {
-				bw := mcuCols * pj.hSamp[i]
-				bh := mcuRows * pj.vSamp[i]
-				if nc == 1 {
-					bw = (pj.width + 7) / 8
-					bh = (pj.height + 7) / 8
-				}
-				totalBlocks += uint64(bw) * uint64(bh)
-			}
-			if err := checkLimitsMemory(limits, totalBlocks*256, "JPEG DCT coefficients"); err != nil {
-				return nil, err
-			}
 			pj.compBlocksW = make([]int, nc)
 			pj.compBlocksH = make([]int, nc)
-			pj.compCoeffs = make([][][64]int32, nc)
+			var totalBlocks uint64
 			for i := range nc {
 				bw := mcuCols * pj.hSamp[i]
 				bh := mcuRows * pj.vSamp[i]
@@ -2693,7 +2701,14 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 				}
 				pj.compBlocksW[i] = bw
 				pj.compBlocksH[i] = bh
-				pj.compCoeffs[i] = make([][64]int32, bw*bh)
+				totalBlocks += uint64(bw) * uint64(bh)
+			}
+			if err := checkLimitsMemory(limits, totalBlocks*256, "JPEG DCT coefficients"); err != nil {
+				return nil, err
+			}
+			pj.compCoeffs = make([][][64]int32, nc)
+			for i := range nc {
+				pj.compCoeffs[i] = make([][64]int32, pj.compBlocksW[i]*pj.compBlocksH[i])
 			}
 			sofSeen = true
 			pos += segLen
@@ -2841,9 +2856,7 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			appIdx := len(jd.appMarkers)
 			jd.appMarkers = append(jd.appMarkers, jbrdAppMarker{typ: 0, length: uint32(len(fullApp))})
 			jd.appData = append(jd.appData, fullApp)
-			if m == 0xE0 && len(segBody) >= 5 && string(segBody[:5]) == "JFIF\x00" {
-				pj.hasJFIFAPP0 = true
-			} else if m == 0xEE && len(segBody) >= 12 && string(segBody[:5]) == "Adobe" {
+			if m == 0xEE && len(segBody) >= 12 && string(segBody[:5]) == "Adobe" {
 				pj.hasAdobeAPP14 = true
 				pj.adobeTransform = segBody[11]
 			} else if m == 0xE2 && len(segBody) >= 14 && string(segBody[:12]) == "ICC_PROFILE\x00" {
@@ -3107,10 +3120,20 @@ func decodeJPEGScan(
 			}
 			br.hitMark = 0
 		} else {
-			if br.pos+2 > len(raw) || raw[br.pos] != 0xFF || raw[br.pos+1] != expected {
+			if br.pos >= len(raw) || raw[br.pos] != 0xFF {
 				return formatErrf("jpeg", "missing expected RST%d marker", rstCount&7)
 			}
-			br.pos += 2
+			p := br.pos
+			for p < len(raw) && raw[p] == 0xFF {
+				p++
+			}
+			if p >= len(raw) || raw[p] != expected {
+				return formatErrf("jpeg", "missing expected RST%d marker", rstCount&7)
+			}
+			if p-br.pos != 1 {
+				return unsupportedErr("jpeg", "padded restart marker cannot be reconstructed")
+			}
+			br.pos = p + 1
 		}
 		rstCount++
 		lastDC = [4]int32{}
@@ -3225,9 +3248,6 @@ func decodeJPEGScan(
 								blk[0] = dcVal
 							} else {
 								if br.readBits(1) != 0 {
-									if si.al > 13 {
-										return sm, nil, 0, formatErr("jpeg", "progressive DC refinement shift out of range")
-									}
 									blk[0] |= 1 << si.al
 									if blk[0] < -2047 || blk[0] > 2047 {
 										return sm, nil, 0, formatErr("jpeg", "progressive DC refinement out of range")

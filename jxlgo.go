@@ -443,20 +443,22 @@ type GainMap struct {
 
 // GainMapMetadata 描述ISO/IEC 21496-1 HDR增益图元数据参数
 type GainMapMetadata struct {
-	MinimumVersion    uint16
-	Version           uint16
-	MultiChannel      bool
-	UseBaseColorSpace bool
-	BaseHDRHeadroom   float64
-	AltHDRHeadroom    float64
-	GainMapMin        [3]float64
-	GainMapMax        [3]float64
-	Gamma             [3]float64
-	BaseOffset        [3]float64
-	AltOffset         [3]float64
+	MinimumVersion       uint16
+	Version              uint16
+	MultiChannel         bool
+	UseBaseColorSpace    bool
+	BackwardDirection    bool
+	UseCommonDenominator bool
+	BaseHDRHeadroom      float64
+	AltHDRHeadroom       float64
+	GainMapMin           [3]float64
+	GainMapMax           [3]float64
+	Gamma                [3]float64
+	BaseOffset           [3]float64
+	AltOffset            [3]float64
 }
 
-// ColorManagementSystem 定义外部或内置色彩管理系统转换接口，用于处理CLUT或CMYK等复杂ICC配置
+// ColorManagementSystem 定义外部或内置色彩管理系统转换Interface，用于处理CLUT或CMYK等复杂ICC配置
 type ColorManagementSystem interface {
 	// Transform 将输入通道平面（前numColor个为主色通道）从源色彩配置转换至目标色彩配置
 	// 入参: srcCE 源色彩编码, srcICC 源ICC配置字节, dstCE 目标色彩编码, dstICC 目标ICC配置字节, planes 输入通道平面切片, numColor 源主色通道数
@@ -708,12 +710,14 @@ type PixelBuffer struct {
 }
 
 // GainMapEncodeOptions 指定从SDR与HDR光栅自动生成ISO/IEC 21496-1增益图的编码配置
-// MultiChannel启用三通道彩色增益图，UseBaseColorSpace指定在基底色域计算增益，Downsample指定增益图下采样倍率（0或1表示全分辨率）
-// Gamma、BaseOffset与AltOffset配置对数增益映射曲线与防除零偏移，BaseHeadroom与AltHeadroom可显式覆写对数动态范围余量，Distance与Lossless控制内嵌增益图JXL码流压缩质量
+// MultiChannel启用三通道彩色增益图，UseBaseColorSpace指定在基底色域计算增益，BackwardDirection指定反向增益编码方向，Downsample指定增益图下采样倍率（0或1表示全分辨率）
+// BitDepth指定增益图整数采样位深（0默认8，支持8至16），Gamma、BaseOffset与AltOffset配置对数增益映射曲线与防除零偏移，BaseHeadroom与AltHeadroom可显式覆写对数动态范围余量，Distance与Lossless控制内嵌增益图JXL码流压缩质量
 type GainMapEncodeOptions struct {
 	MultiChannel      bool
 	UseBaseColorSpace bool
+	BackwardDirection bool
 	Downsample        int
+	BitDepth          uint32
 	Gamma             float64
 	BaseOffset        float64
 	AltOffset         float64

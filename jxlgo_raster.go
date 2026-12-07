@@ -1110,6 +1110,7 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 			return 4
 		}
 	}
+	wr, wg, wb := hlgLumaWeights(r.ColorEncoding)
 	for y := range r.Height {
 		rowIn := y * r.Width
 		rowOut := y * stride
@@ -1128,7 +1129,7 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 				if kP != nil {
 					uk = float64(kP[idx])
 				}
-				if srcPremul && aP != nil {
+				if srcPremul {
 					af := clamp01(float64(av))
 					if af > 1e-6 {
 						inv := 1.0 / af
@@ -1174,7 +1175,7 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 			}
 			if kP != nil {
 				kv := float32(clamp01(float64(kP[idx])))
-				if srcPremul && aP != nil {
+				if srcPremul {
 					af := clamp01(float64(av))
 					if af > 1e-6 {
 						kv = float32(clamp01(float64(kP[idx]) / af))
@@ -1189,7 +1190,7 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 			hasDstAlpha := dst.Format.Layout == PixelGrayAlpha || dst.Format.Layout == PixelRGBA ||
 				dst.Format.Layout == PixelBGRA || dst.Format.Layout == PixelARGB || dst.Format.Layout == PixelABGR
 			wantPremul := hasDstAlpha && dst.Format.Premultiplied
-			if aP != nil && wantPremul != srcPremul {
+			if aP != nil && hasDstAlpha && wantPremul != srcPremul {
 				af := float32(clamp01(float64(av)))
 				if wantPremul {
 					rv *= af
@@ -1208,13 +1209,13 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 			case PixelGray:
 				lv := rv
 				if r.ColorChannels >= 3 {
-					lv = float32(0.21263900587151036*float64(rv) + 0.71516867876775593*float64(gv) + 0.07219231536073371*float64(bv))
+					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, wr, wg, wb)
 				}
 				writeSample(dst.Data[off:], lv)
 			case PixelGrayAlpha:
 				lv := rv
 				if r.ColorChannels >= 3 {
-					lv = float32(0.21263900587151036*float64(rv) + 0.71516867876775593*float64(gv) + 0.07219231536073371*float64(bv))
+					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, wr, wg, wb)
 				}
 				off += writeSample(dst.Data[off:], lv)
 				writeSample(dst.Data[off:], av)
@@ -1330,6 +1331,9 @@ func RasterFromBuffer(src *PixelBuffer) (*Raster, error) {
 	}
 	r.BitDepth = bd
 	if src.ColorEncoding != nil {
+		if colorCh == 3 && src.ColorEncoding.ColorSpace == ColorSpaceGray {
+			return nil, formatErr("raster", "3-channel pixel layout conflicts with grayscale color encoding")
+		}
 		r.ColorEncoding = *src.ColorEncoding
 	}
 	if colorCh == 1 {
@@ -1470,10 +1474,10 @@ func RasterFromBuffer(src *PixelBuffer) (*Raster, error) {
 				af, ai, _ := readSample(src.Data[off+n0+n1+n2+n3:])
 				if src.Format.Premultiplied {
 					afClamped := float32(clamp01(float64(af)))
-					r.Planes[0][idx] = afClamped - cf
-					r.Planes[1][idx] = afClamped - mf
-					r.Planes[2][idx] = afClamped - yf
-					r.Planes[3][idx] = afClamped - kf
+					r.Planes[0][idx] = max(float32(0), afClamped-cf)
+					r.Planes[1][idx] = max(float32(0), afClamped-mf)
+					r.Planes[2][idx] = max(float32(0), afClamped-yf)
+					r.Planes[3][idx] = max(float32(0), afClamped-kf)
 					r.Planes[4][idx] = af
 					if isInt {
 						r.IntPlanes[0][idx] = max(int32(0), ai-ci)
@@ -1636,7 +1640,20 @@ func floatToUint16(v float32) uint16 {
 // 入参: nPix 单平面像素总数
 // 返回: [][]float32 浮点像素平面切片
 func (r *Raster) floatPlanes(nPix int) [][]float32 {
-	if len(r.Planes) > 0 || len(r.IntPlanes) == 0 {
+	totalCh := r.ColorChannels + len(r.ExtraChannels)
+	if len(r.Planes) >= totalCh && totalCh > 0 {
+		complete := true
+		for c := range totalCh {
+			if len(r.Planes[c]) < nPix {
+				complete = false
+				break
+			}
+		}
+		if complete {
+			return r.Planes
+		}
+	}
+	if len(r.IntPlanes) == 0 {
 		return r.Planes
 	}
 	planes := make([][]float32, len(r.IntPlanes))
@@ -1665,7 +1682,7 @@ func (r *Raster) floatPlanes(nPix int) [][]float32 {
 // 入参: w 裁剪宽度, h 裁剪高度, bpp 每像素字节数, bounds 裁剪边界, rect 源图像矩形, stride 源行步长, pixLen 源像素切片长度
 // 返回: error 边界非法或像素切片不足时返回错误
 func checkPixBounds(w, h, bpp int, bounds, rect image.Rectangle, stride, pixLen int) error {
-	if !bounds.In(rect) || stride < 0 || pixLen < 0 || w <= 0 || h <= 0 || bpp <= 0 {
+	if !bounds.In(rect) || stride < 0 {
 		return formatErr("raster", "image bounds or stride out of range")
 	}
 	dx := uint64(bounds.Min.X - rect.Min.X)
@@ -1710,6 +1727,38 @@ func checkYCbCrBounds(img *image.YCbCr, bounds image.Rectangle) error {
 		return formatErr("raster", "YCbCr plane buffer truncated")
 	}
 	return nil
+}
+
+// packRGBToGray 在考虑源色彩传递函数线性化与原色亮度权重下将单像素RGB转换为灰度样本
+// 入参: rv 红色样本值, gv 绿色样本值, bv 蓝色样本值, ce 源色彩编码配置, wr 红色亮度权重, wg 绿色亮度权重, wb 蓝色亮度权重
+// 返回: float32 转换后的灰度样本值
+func packRGBToGray(rv, gv, bv float32, ce ColorEncoding, wr, wg, wb float64) float32 {
+	if ce.WantICC || ce.ColorSpace == ColorSpaceXYB || ce.ColorSpace == ColorSpaceUnknown {
+		return float32(wr*float64(rv) + wg*float64(gv) + wb*float64(bv))
+	}
+	if !ce.HaveGamma && ce.TransferFunction == TransferSRGB {
+		y := wr*srgbToLinear(float64(rv)) + wg*srgbToLinear(float64(gv)) + wb*srgbToLinear(float64(bv))
+		return float32(linearToSRGB(y))
+	}
+	if !ce.HaveGamma && ce.TransferFunction == Transfer709 {
+		y := wr*bt709ToLinear(float64(rv)) + wg*bt709ToLinear(float64(gv)) + wb*bt709ToLinear(float64(bv))
+		return float32(linearTo709(y))
+	}
+	if ce.HaveGamma && ce.Gamma > 0 {
+		invG := 1.0 / ce.Gamma
+		toLin := func(v float64) float64 {
+			if v < 0 {
+				return -math.Pow(-v, invG)
+			}
+			return math.Pow(v, invG)
+		}
+		y := wr*toLin(float64(rv)) + wg*toLin(float64(gv)) + wb*toLin(float64(bv))
+		if y < 0 {
+			return float32(-math.Pow(-y, ce.Gamma))
+		}
+		return float32(math.Pow(y, ce.Gamma))
+	}
+	return float32(wr*float64(rv) + wg*float64(gv) + wb*float64(bv))
 }
 
 // defaultColorEncoding 生成默认D65/sRGB色彩编码配置

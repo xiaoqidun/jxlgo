@@ -177,7 +177,7 @@ func aspectRatioWidth(height, ratio uint32) uint64 {
 
 // readSizeHeader 从位流解析JXL尺寸头并返回非零宽高
 // 入参: br 位流读取器
-// 返回: uint32 图像宽度, uint32 图像高度, error 位流读取或零尺寸错误
+// 返回: uint32 图像宽度, uint32 图像高度, error 位流读取或宽高比越界错误
 func readSizeHeader(br *bitReader) (uint32, uint32, error) {
 	div8, err := br.readBool()
 	if err != nil {
@@ -249,7 +249,7 @@ func writeSizeHeader(bw *bitWriter, width, height uint32) error {
 
 // readPreviewHeader 从位流解析内嵌预览帧的宽高尺寸头
 // 入参: br 位流读取器
-// 返回: PreviewHeader 预览尺寸头, error 位流读取或零尺寸错误
+// 返回: PreviewHeader 预览尺寸头, error 位流读取错误
 func readPreviewHeader(br *bitReader) (PreviewHeader, error) {
 	div8, err := br.readBool()
 	if err != nil {
@@ -275,11 +275,7 @@ func readPreviewHeader(br *bitReader) (PreviewHeader, error) {
 	ratio := uint32(ratioVal)
 	var width uint32
 	if ratio != 0 {
-		w64 := aspectRatioWidth(height, ratio)
-		if w64 == 0 || w64 > (1<<30) {
-			return PreviewHeader{}, formatErr("header", "preview aspect ratio width out of range")
-		}
-		width = uint32(w64)
+		width = uint32(aspectRatioWidth(height, ratio))
 	} else if div8 {
 		v, err := br.readU32(16, 0, 32, 0, 1, 5, 33, 9)
 		if err != nil {
@@ -371,7 +367,7 @@ func readBitDepth(br *bitReader) (BitDepth, error) {
 		if err != nil {
 			return BitDepth{}, err
 		}
-		if bps < 1 || bps > 32 {
+		if bps > 31 {
 			return BitDepth{}, formatErrf("header", "invalid integer bits_per_sample %d", bps)
 		}
 		return BitDepth{FloatSample: false, BitsPerSample: bps}, nil
@@ -403,7 +399,7 @@ func writeBitDepth(bw *bitWriter, bd BitDepth) error {
 		bd.BitsPerSample = 8
 	}
 	if !bd.FloatSample {
-		if bd.BitsPerSample < 1 || bd.BitsPerSample > 32 {
+		if bd.BitsPerSample > 31 {
 			return formatErrf("header", "invalid integer bits_per_sample %d", bd.BitsPerSample)
 		}
 		bw.writeBool(false)
@@ -449,9 +445,6 @@ func readExtraChannelInfo(br *bitReader) (ExtraChannelInfo, error) {
 	dimShift, err := br.readU32(0, 0, 3, 0, 4, 0, 1, 3)
 	if err != nil {
 		return ExtraChannelInfo{}, err
-	}
-	if dimShift > 3 {
-		return ExtraChannelInfo{}, formatErrf("header", "invalid extra channel dim_shift %d", dimShift)
 	}
 	nameLen, err := br.readU32(0, 0, 0, 4, 16, 5, 48, 10)
 	if err != nil {
@@ -534,7 +527,7 @@ func writeExtraChannelInfo(bw *bitWriter, ec ExtraChannelInfo) error {
 	if err := writeBitDepth(bw, ec.BitDepth); err != nil {
 		return err
 	}
-	if ec.DimShift > 3 {
+	if ec.DimShift > 8 {
 		return formatErrf("header", "invalid extra channel dim_shift %d", ec.DimShift)
 	}
 	if err := bw.writeU32(ec.DimShift, 0, 0, 3, 0, 4, 0, 1, 3); err != nil {
@@ -629,6 +622,9 @@ func readColorEncoding(br *bitReader) (ColorEncoding, error) {
 		return ce, formatErrf("header", "invalid colour space %d", cs)
 	}
 	useDesc := !ce.WantICC
+	if useDesc && ce.ColorSpace == ColorSpaceUnknown {
+		return ce, formatErr("header", "unknown colour space requires ICC profile")
+	}
 	notXYB := ce.ColorSpace != ColorSpaceXYB
 	if useDesc && notXYB {
 		wp, err := br.readEnum()
@@ -696,7 +692,7 @@ func readColorEncoding(br *bitReader) (ColorEncoding, error) {
 				}
 				ce.TransferFunction = TransferFunction(tf)
 				switch ce.TransferFunction {
-				case Transfer709, TransferUnknown, TransferLinear, TransferSRGB, TransferPQ, TransferDCI, TransferHLG:
+				case Transfer709, TransferLinear, TransferSRGB, TransferPQ, TransferDCI, TransferHLG:
 				default:
 					return ce, formatErrf("header", "invalid transfer function %d", tf)
 				}
@@ -738,6 +734,9 @@ func writeColorEncoding(bw *bitWriter, ce ColorEncoding) error {
 		ce.TransferFunction = TransferSRGB
 	}
 	if !ce.WantICC {
+		if ce.ColorSpace == ColorSpaceUnknown {
+			return formatErr("header", "unknown colour space requires ICC profile")
+		}
 		switch ce.RenderingIntent {
 		case IntentPerceptual, IntentRelative, IntentSaturation, IntentAbsolute:
 		default:
@@ -758,7 +757,7 @@ func writeColorEncoding(bw *bitWriter, ce ColorEncoding) error {
 			}
 			if !ce.HaveGamma {
 				switch ce.TransferFunction {
-				case Transfer709, TransferUnknown, TransferLinear, TransferSRGB, TransferPQ, TransferDCI, TransferHLG:
+				case Transfer709, TransferLinear, TransferSRGB, TransferPQ, TransferDCI, TransferHLG:
 				default:
 					return formatErrf("header", "invalid transfer function %d", ce.TransferFunction)
 				}
@@ -967,6 +966,9 @@ func readCodestreamHeader(br *bitReader, limits Limits) (*codestreamHeader, erro
 	if err != nil {
 		return nil, err
 	}
+	if uint64(w)*uint64(h) > uint64(1)<<40 {
+		return nil, formatErr("header", "image dimensions exceed level 10 limit")
+	}
 	if err := checkLimitsPixels(limits, uint64(w), uint64(h)); err != nil {
 		return nil, err
 	}
@@ -1044,6 +1046,9 @@ func readCodestreamHeader(br *bitReader, limits Limits) (*codestreamHeader, erro
 		numExtra, err := br.readU32(0, 0, 1, 0, 2, 4, 1, 12)
 		if err != nil {
 			return nil, err
+		}
+		if numExtra > 256 {
+			return nil, formatErrf("header", "extra channel count %d exceeds level 10 limit", numExtra)
 		}
 		if numExtra > 0 {
 			hdr.extraChannels = make([]ExtraChannelInfo, numExtra)

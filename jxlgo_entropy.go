@@ -403,9 +403,6 @@ func (ht *huffTable) decode(br *bitReader) uint16 {
 // 入参: br 源位读取器, alphabetSize 当前分布的字母表大小
 // 返回: huffTable 构建完成的哈夫曼解码表, error 读取或码表校验错误
 func readPrefixCode(br *bitReader, alphabetSize int) (huffTable, error) {
-	if alphabetSize <= 0 {
-		return huffTable{}, formatErr("entropy", "zero alphabet size")
-	}
 	if alphabetSize == 1 {
 		return buildHuffTable(nil, 0)
 	}
@@ -1132,9 +1129,6 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 		return 0, err
 	}
 	if ed.lz77.enabled && token >= ed.lz77.minSymbol {
-		if ed.numDecoded == 0 {
-			return 0, formatErr("entropy", "LZ77 copy with empty window")
-		}
 		nCopy, err := readHybridUintValue(br, ed.lzLenConf, token-ed.lz77.minSymbol)
 		if err != nil {
 			return 0, err
@@ -1187,7 +1181,7 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 	return r, nil
 }
 
-// finish 在必要时初始化0符号rANS流的32位状态并校验终态签名与LZ77余额
+// finish 在必要时初始化0符号rANS流的32位状态并校验终态签名
 // 入参: br 源位读取器
 // 返回: error 读取或终态校验错误
 func (ed *entropyDecoder) finish(br *bitReader) error {
@@ -1417,25 +1411,21 @@ func writePrefixCode(bw *bitWriter, lengths []uint8, alphabetSize int) {
 			used = append(used, i)
 		}
 	}
-	if len(used) == 0 {
-		bw.writeBits(1, 2)
-		bw.writeBits(0, 2)
-		abits := int(ceilLog2(uint32(alphabetSize)))
-		bw.writeBits(0, abits)
-		return
-	}
 	if len(used) <= 4 {
-		if len(used) == 1 {
+		abits := int(ceilLog2(uint32(alphabetSize)))
+		if len(used) <= 1 {
 			bw.writeBits(1, 2)
 			bw.writeBits(0, 2)
-			abits := int(ceilLog2(uint32(alphabetSize)))
-			bw.writeBits(uint64(used[0]), abits)
+			var sym uint64
+			if len(used) == 1 {
+				sym = uint64(used[0])
+			}
+			bw.writeBits(sym, abits)
 			return
 		}
 		if len(used) == 2 {
 			bw.writeBits(1, 2)
 			bw.writeBits(1, 2)
-			abits := int(ceilLog2(uint32(alphabetSize)))
 			bw.writeBits(uint64(used[0]), abits)
 			bw.writeBits(uint64(used[1]), abits)
 			return

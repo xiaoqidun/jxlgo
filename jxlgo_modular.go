@@ -1157,7 +1157,13 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 	if len(toDecode) > 0 {
 		tree := globalTree
 		if !useGlobal {
-			tree, err = decodeMATree(br, 1<<20)
+			var totalPix uint64
+			for _, i := range toDecode {
+				ch := &mi.channels[i]
+				totalPix += uint64(ch.w) * uint64(ch.h)
+			}
+			localMax := int(min(uint64(1<<20), totalPix+1024))
+			tree, err = decodeMATree(br, localMax)
 			if err != nil {
 				return err
 			}
@@ -1250,7 +1256,7 @@ func inverseRCT(mi *modularImage, tr *modularTransform) error {
 			case 1:
 				b += a
 			case 2:
-				b += (a + c) >> 1
+				b += int64(int32(uint32(a)+uint32(c)) >> 1)
 			}
 			d, e, f = a, b, c
 		}
@@ -2519,20 +2525,17 @@ func buildChannelDataDrivenSubtree(ch *modularChannel, defaultPred uint8, mul in
 // 入参: mi Modular图像, numCh 参与建模的通道数量, predictors 各通道默认预测器列表, quantSteps 各通道量化步长列表, allowWP 是否允许使用加权预测器, dataDriven 是否启用数据驱动统计分裂
 // 返回: *maTreeBuildNode 归并后的二叉树根节点
 func buildChannelSubtreeMerged(mi *modularImage, numCh int, predictors []uint8, quantSteps []int32, allowWP, dataDriven bool) *maTreeBuildNode {
-	if numCh <= 0 {
-		return &maTreeBuildNode{prop: -1, pred: 0, mul: 1}
+	chanParam := func(c int) (uint8, int32) {
+		if c < mi.nbMetaChannels {
+			return 1, 1
+		}
+		return predictors[c], max(int32(1), quantSteps[c])
 	}
 	if !dataDriven {
-		p0, q0 := predictors[0], max(int32(1), quantSteps[0])
-		if mi.nbMetaChannels > 0 {
-			p0, q0 = 1, 1
-		}
+		p0, q0 := chanParam(0)
 		same := true
 		for c := 1; c < numCh; c++ {
-			pc, qc := predictors[c], max(int32(1), quantSteps[c])
-			if c < mi.nbMetaChannels {
-				pc, qc = 1, 1
-			}
+			pc, qc := chanParam(c)
 			if pc != p0 || qc != q0 {
 				same = false
 				break
@@ -2544,16 +2547,8 @@ func buildChannelSubtreeMerged(mi *modularImage, numCh int, predictors []uint8, 
 	}
 	subtrees := make([]*maTreeBuildNode, numCh)
 	for c := range numCh {
-		if c < mi.nbMetaChannels {
-			subtrees[c] = &maTreeBuildNode{prop: -1, pred: 1, mul: 1}
-			continue
-		}
-		pr := predictors[c]
-		qs := quantSteps[c]
-		if qs < 1 {
-			qs = 1
-		}
-		if dataDriven {
+		pr, qs := chanParam(c)
+		if dataDriven && c >= mi.nbMetaChannels {
 			subtrees[c] = buildChannelDataDrivenSubtree(&mi.channels[c], pr, qs, allowWP, mi.wp)
 		} else {
 			subtrees[c] = &maTreeBuildNode{prop: -1, pred: pr, mul: qs}
@@ -2782,9 +2777,8 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 		} else {
 			preds[i] = cfg.predictor
 		}
-		origIdx := i - mi.nbMetaChannels
-		if origIdx < len(cfg.quantSteps) && cfg.quantSteps[origIdx] > 1 {
-			qSteps[i] = cfg.quantSteps[origIdx]
+		if mi.channels[i].quantStep > 1 {
+			qSteps[i] = mi.channels[i].quantStep
 		} else {
 			qSteps[i] = 1
 		}

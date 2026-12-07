@@ -59,19 +59,19 @@ type iccLUTPipeline struct {
 
 // iccProfileParsed 表示解析后的完整ICC配置文件（支持Matrix-TRC、CLUT、白点、黑点与色度适配）
 type iccProfileParsed struct {
-	version     uint8
-	colorSpace  string
-	intent      RenderingIntent
-	hasWtpt     bool
-	wtpt        [3]float64
-	hasBkpt     bool
-	bkpt        [3]float64
-	hasChad     bool
-	chad        mat3
-	mtrc        *iccMatrixTRC
-	rgbToXYZD50 mat3
-	a2b         [3]*iccLUTPipeline
-	b2a         [3]*iccLUTPipeline
+	profileClass string
+	colorSpace   string
+	intent       RenderingIntent
+	hasWtpt      bool
+	wtpt         [3]float64
+	hasBkpt      bool
+	bkpt         [3]float64
+	hasChad      bool
+	chad         mat3
+	mtrc         *iccMatrixTRC
+	rgbToXYZD50  mat3
+	a2b          [3]*iccLUTPipeline
+	b2a          [3]*iccLUTPipeline
 }
 
 // NewBuiltinCMS 创建内置纯Go ICC v2/v4色彩管理系统，支持Matrix-TRC、mft1/mft2与mAB/mBA四面体CLUT及CMYK/Lab转换
@@ -169,7 +169,7 @@ func (b builtinCMS) transformWithContext(srcCE ColorEncoding, srcICC []byte, dst
 		}
 	}
 	extraStart := numColor
-	if numColor == 3 && srcProf != nil && srcProf.colorSpace == "CMYK" && dstProf != nil && dstProf.colorSpace == "CMYK" && len(outColor) == 4 && len(planes) > 3 {
+	if numColor == 3 && srcProf != nil && srcProf.colorSpace == "CMYK" && len(planes) > 3 {
 		extraStart = 4
 	}
 	numExtra := len(planes) - extraStart
@@ -204,9 +204,9 @@ func parseFullICCProfile(raw []byte) *iccProfileParsed {
 		return nil
 	}
 	prof := &iccProfileParsed{
-		version:    raw[8],
-		colorSpace: cs,
-		intent:     RenderingIntent(binary.BigEndian.Uint32(raw[64:68]) & 3),
+		profileClass: string(raw[12:16]),
+		colorSpace:   cs,
+		intent:       RenderingIntent(binary.BigEndian.Uint32(raw[64:68]) & 3),
 	}
 	tags := make(map[string][]byte, tagCount)
 	rawLen := uint64(len(raw))
@@ -465,6 +465,12 @@ func parseICCMAB(data []byte, isAToB bool, pcs uint8) *iccLUTPipeline {
 	offCLUT := uint64(binary.BigEndian.Uint32(data[24:28]))
 	offA := uint64(binary.BigEndian.Uint32(data[28:32]))
 	if offB == 0 || (inCh != outCh && offCLUT == 0) {
+		return nil
+	}
+	if (offM != 0) != (offMat != 0) {
+		return nil
+	}
+	if offMat != 0 && ((isAToB && outCh != 3) || (!isAToB && inCh != 3)) {
 		return nil
 	}
 	parseCurves := func(off uint64, count int) ([]iccCurve, bool) {
@@ -747,22 +753,18 @@ func (p *iccLUTPipeline) eval(in [4]float64) [4]float64 {
 				v[c] = p.mCurves[c].toLinear(clamp01(v[c]))
 			}
 		}
-		if p.hasMat && p.outCh >= 3 {
+		if p.hasMat {
 			x, y, z := mat3Vec(p.mat, v[0], v[1], v[2])
 			v[0], v[1], v[2] = clamp01(x+p.matOff[0]), clamp01(y+p.matOff[1]), clamp01(z+p.matOff[2])
 		}
-		if len(p.outCurves) == p.outCh {
-			for c := range p.outCh {
-				v[c] = p.outCurves[c].toLinear(clamp01(v[c]))
-			}
+		for c := range p.outCh {
+			v[c] = p.outCurves[c].toLinear(clamp01(v[c]))
 		}
 	case iccLUTMBA:
-		if len(p.inCurves) == p.inCh {
-			for c := range p.inCh {
-				v[c] = p.inCurves[c].toLinear(clamp01(v[c]))
-			}
+		for c := range p.inCh {
+			v[c] = p.inCurves[c].toLinear(clamp01(v[c]))
 		}
-		if p.hasMat && p.inCh >= 3 {
+		if p.hasMat {
 			x, y, z := mat3Vec(p.mat, v[0], v[1], v[2])
 			v[0], v[1], v[2] = clamp01(x+p.matOff[0]), clamp01(y+p.matOff[1]), clamp01(z+p.matOff[2])
 		}
@@ -809,20 +811,44 @@ func pickICCLUT(tbls [3]*iccLUTPipeline, intent RenderingIntent) *iccLUTPipeline
 // 入参: intent 渲染意图
 // 返回: float64 归一化黑点亮度Y（位于[0,0.5]区间）
 func (p *iccProfileParsed) blackPointY(intent RenderingIntent) float64 {
-	if p.hasBkpt && p.bkpt[1] >= 0 && p.bkpt[1] < 0.5 {
-		return p.bkpt[1]
+	if p.mtrc != nil {
+		var y float64
+		if p.mtrc.isGray {
+			y = p.mtrc.trc[0].toLinear(0)
+		} else {
+			lr := p.mtrc.trc[0].toLinear(0)
+			lg := p.mtrc.trc[1].toLinear(0)
+			lb := p.mtrc.trc[2].toLinear(0)
+			_, y, _ = mat3Vec(p.rgbToXYZD50, lr, lg, lb)
+		}
+		if y > 1e-6 && y < 0.5 {
+			return y
+		}
 	}
-	lut := pickICCLUT(p.a2b, intent)
-	if lut != nil && lut.outCh == 3 {
+	a2b := pickICCLUT(p.a2b, intent)
+	if a2b != nil && a2b.outCh == 3 {
+		b2a := pickICCLUT(p.b2a, intent)
+		if b2a != nil && b2a.inCh == 3 && b2a.outCh == a2b.inCh {
+			pcsZero := xyzD50ToICCPCS(0, 0, 0, b2a.pcs, b2a.kind)
+			devBlack := b2a.eval(pcsZero)
+			pcsOut := a2b.eval(devBlack)
+			_, y, _ := iccPCSToXYZD50(pcsOut, a2b.pcs, a2b.kind)
+			if y > 1e-6 && y < 0.5 {
+				return y
+			}
+		}
 		var blackIn [4]float64
 		if p.colorSpace == "CMYK" {
 			blackIn = [4]float64{1, 1, 1, 1}
 		}
-		out := lut.eval(blackIn)
-		_, y, _ := iccPCSToXYZD50(out, lut.pcs, lut.kind)
-		if y > 0 && y < 0.5 {
+		out := a2b.eval(blackIn)
+		_, y, _ := iccPCSToXYZD50(out, a2b.pcs, a2b.kind)
+		if y > 1e-6 && y < 0.5 {
 			return y
 		}
+	}
+	if p.hasBkpt && p.bkpt[1] > 0 && p.bkpt[1] < 0.5 {
+		return p.bkpt[1]
 	}
 	return 0
 }
@@ -952,29 +978,28 @@ func (p *iccProfileParsed) fromXYZD50(xyzX, xyzY, xyzZ []float64, intent Renderi
 	return [][]float32{r, g, b}, true
 }
 
-// mediaWhiteXYZ 计算绝对色度意图所需的实际媒体白点XYZ，v4配置含chad标签时经逆矩阵还原原始白点
+// mediaWhiteXYZ 读取绝对色度意图回退所需的媒体白点XYZ坐标
 // 返回: [3]float64 媒体白点CIE XYZ坐标, bool 是否存在有效媒体白点
 func (p *iccProfileParsed) mediaWhiteXYZ() ([3]float64, bool) {
 	if !p.hasWtpt || p.wtpt[0] <= 1e-6 || p.wtpt[1] <= 1e-6 || p.wtpt[2] <= 1e-6 {
 		return [3]float64{}, false
 	}
-	mw := p.wtpt
-	if p.version >= 4 && p.hasChad {
-		if invChad, ok := mat3Inv(p.chad); ok {
-			x, y, z := mat3Vec(invChad, mw[0], mw[1], mw[2])
-			if x > 1e-6 && y > 1e-6 && z > 1e-6 {
-				mw = [3]float64{x, y, z}
-			}
-		}
-	}
-	return mw, true
+	return p.wtpt, true
 }
 
-// applyAbsIntentSrc 在绝对色度渲染意图下按ICC Annex D.3.2利用媒体白点将D50相对XYZ缩放为绝对色度XYZ
+// applyAbsIntentSrc 在绝对色度渲染意图下按显示配置chad或ICC Annex D.3.2媒体白点将D50相对XYZ转换为绝对色度XYZ
 // 入参: intent 渲染意图, xyzX X分量切片, xyzY Y分量切片, xyzZ Z分量切片
 func (p *iccProfileParsed) applyAbsIntentSrc(intent RenderingIntent, xyzX, xyzY, xyzZ []float64) {
 	if intent != IntentAbsolute {
 		return
+	}
+	if p.profileClass == "mntr" && p.hasChad {
+		if invChad, ok := mat3Inv(p.chad); ok {
+			for i := range xyzX {
+				xyzX[i], xyzY[i], xyzZ[i] = mat3Vec(invChad, xyzX[i], xyzY[i], xyzZ[i])
+			}
+			return
+		}
 	}
 	mw, ok := p.mediaWhiteXYZ()
 	if !ok {
@@ -990,11 +1015,19 @@ func (p *iccProfileParsed) applyAbsIntentSrc(intent RenderingIntent, xyzX, xyzY,
 	}
 }
 
-// applyAbsIntentDst 在绝对色度渲染意图下按ICC Annex D.3.2将绝对XYZ按目标媒体白点逆缩放回D50相对XYZ
+// applyAbsIntentDst 在绝对色度渲染意图下按显示配置chad或ICC Annex D.3.2将绝对XYZ逆转换回D50相对XYZ
 // 入参: intent 渲染意图, xyzX X分量切片, xyzY Y分量切片, xyzZ Z分量切片
 func (p *iccProfileParsed) applyAbsIntentDst(intent RenderingIntent, xyzX, xyzY, xyzZ []float64) {
 	if intent != IntentAbsolute {
 		return
+	}
+	if p.profileClass == "mntr" && p.hasChad {
+		if _, ok := mat3Inv(p.chad); ok {
+			for i := range xyzX {
+				xyzX[i], xyzY[i], xyzZ[i] = mat3Vec(p.chad, xyzX[i], xyzY[i], xyzZ[i])
+			}
+			return
+		}
 	}
 	mw, ok := p.mediaWhiteXYZ()
 	if !ok {
@@ -1113,6 +1146,22 @@ func xyzD50ToCIELab(x, y, z float64) (float64, float64, float64) {
 // 返回: bool 是否成功完成转换
 func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, intent RenderingIntent, srcNits float32, oim OpsinInverseMatrix, xyzX, xyzY, xyzZ []float64) bool {
 	n := len(xyzX)
+	if ce.ColorSpace != ColorSpaceXYB && (ce.ColorSpace == ColorSpaceGray || numColor == 1) {
+		r := make([]float32, n)
+		copy(r, planes[0])
+		applyTransferEOTF(r, nil, nil, ce, srcNits)
+		tx, ty, tz := iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2]
+		if intent == IntentAbsolute {
+			tx, ty, tz = xyToXYZ(whitePointXY(ce))
+		}
+		for i := range n {
+			lv := float64(r[i])
+			xyzX[i] = lv * tx
+			xyzY[i] = lv * ty
+			xyzZ[i] = lv * tz
+		}
+		return true
+	}
 	r := make([]float32, n)
 	g := make([]float32, n)
 	b := make([]float32, n)
@@ -1136,7 +1185,7 @@ func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, inte
 		applyTransferEOTF(r, g, b, ce, srcNits)
 	}
 	wx, wy, wz := xyToXYZ(whitePointXY(ce))
-	if ce.ColorSpace == ColorSpaceGray || numColor == 1 {
+	if numColor == 1 {
 		tx, ty, tz := iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2]
 		if intent == IntentAbsolute {
 			tx, ty, tz = wx, wy, wz

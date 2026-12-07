@@ -44,6 +44,8 @@ type PushDecoder struct {
 	emittedFrames      int
 	lastAttemptLen     int
 	lastProgressiveLen int
+	lastCompleteLen    int
+	eofFinalized       bool
 }
 
 // StreamEncoder 表示支持单帧前瞻的流式逐帧动画编码器，每推入新帧即编码并释放上一帧像素内存
@@ -54,8 +56,10 @@ type StreamEncoder struct {
 	opts            EncodeOptions
 	closed          bool
 	initialized     bool
+	stickyErr       error
 	useModular      bool
 	useXYB          bool
+	exceedsLevel5   bool
 	needContainer   bool
 	streamContainer bool
 	jxlpIdx         uint32
@@ -63,6 +67,7 @@ type StreamEncoder struct {
 	canvasH         int
 	hdr             *codestreamHeader
 	protoColorCh    int
+	protoBitDepth   BitDepth
 	protoExtra      []ExtraChannelInfo
 	alphaIdx        int
 	csBuf           bytes.Buffer
@@ -157,6 +162,33 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		return StreamNeedMoreInput, ErrClosed
 	}
 	if p.done {
+		needTailRefresh := detectFormat(p.buf) == FormatContainer && (len(p.buf) > p.lastCompleteLen || (p.eof && !p.eofFinalized))
+		if !needTailRefresh {
+			p.mu.Unlock()
+			return StreamComplete, nil
+		}
+		tailBuf := p.buf[:len(p.buf):len(p.buf)]
+		tailEOF := p.eof
+		tailOpts := p.opts
+		p.mu.Unlock()
+		parseOpts := tailOpts
+		parseOpts.AllowPartialFiles = tailEOF && tailOpts.AllowPartialFiles
+		dec, err := newDecoderFromBytes(ctx, tailBuf, parseOpts)
+		if err != nil {
+			if !tailEOF && pushIsIncompleteErr(err) {
+				return StreamNeedMoreInput, nil
+			}
+			return StreamNeedMoreInput, err
+		}
+		info := dec.Info()
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return StreamNeedMoreInput, ErrClosed
+		}
+		p.info = &info
+		p.lastCompleteLen = len(tailBuf)
+		p.eofFinalized = tailEOF
 		p.mu.Unlock()
 		return StreamComplete, nil
 	}
@@ -209,12 +241,31 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		return StreamBasicInfo, nil
 	}
 	if allFramesEmitted {
+		var refreshed *Info
+		if detectFormat(buf) == FormatContainer {
+			parseOpts := opts
+			parseOpts.AllowPartialFiles = eof && opts.AllowPartialFiles
+			dec, err := newDecoderFromBytes(ctx, buf, parseOpts)
+			if err != nil {
+				if !eof && pushIsIncompleteErr(err) {
+					return StreamNeedMoreInput, nil
+				}
+				return StreamNeedMoreInput, err
+			}
+			inf := dec.Info()
+			refreshed = &inf
+		}
 		p.mu.Lock()
 		if p.closed {
 			p.mu.Unlock()
 			return StreamNeedMoreInput, ErrClosed
 		}
+		if refreshed != nil {
+			p.info = refreshed
+		}
 		p.done = true
+		p.lastCompleteLen = len(buf)
+		p.eofFinalized = eof
 		p.mu.Unlock()
 		return StreamComplete, nil
 	}
@@ -241,7 +292,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 			return StreamNeedMoreInput, nil
 		}
 	}
-	if curInfo.HaveAnimation {
+	if curInfo.HaveAnimation || opts.Uncoalesced {
 		if !eof && len(buf) == lastAttempt {
 			return StreamNeedMoreInput, nil
 		}
@@ -287,6 +338,8 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 				p.info = info
 			}
 			p.done = true
+			p.lastCompleteLen = len(buf)
+			p.eofFinalized = eof
 			p.mu.Unlock()
 			return StreamComplete, nil
 		}
@@ -324,6 +377,8 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		p.raster = r
 		p.curFrame = &Frame{Raster: r, Image: r.Image()}
 		p.done = true
+		p.lastCompleteLen = len(buf)
+		p.eofFinalized = true
 		p.mu.Unlock()
 		return StreamComplete, nil
 	}
@@ -345,6 +400,8 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 				p.raster = r
 				p.curFrame = &Frame{Raster: r, Image: r.Image()}
 				p.done = true
+				p.lastCompleteLen = len(buf)
+				p.eofFinalized = false
 				p.mu.Unlock()
 				return StreamComplete, nil
 			}
@@ -468,6 +525,8 @@ func (p *PushDecoder) Reset() {
 	p.emittedFrames = 0
 	p.lastAttemptLen = 0
 	p.lastProgressiveLen = 0
+	p.lastCompleteLen = 0
+	p.eofFinalized = false
 }
 
 // Close 关闭PushDecoder并释放内部输入缓冲与解码缓存
@@ -495,6 +554,36 @@ func NewStreamEncoder(w io.Writer, info Info, opts *EncodeOptions) (*StreamEncod
 	if opts != nil {
 		o = *opts
 	}
+	if o.Level != 0 && o.Level != 5 && o.Level != 10 {
+		return nil, unsupportedErr("container", "unsupported jxll level")
+	}
+	for _, b := range o.ExtraBoxes {
+		if isReservedCoreBoxType(b.Type) {
+			return nil, formatErr("container", "reserved core box type not allowed in ExtraBoxes")
+		}
+	}
+	if len(o.Exif) > 0 && uint64(o.ExifTIFFOffset) > uint64(len(o.Exif)) {
+		return nil, formatErr("container", "Exif tiff_header_offset exceeds payload")
+	}
+	for i, ex := range o.Exifs {
+		if len(ex) == 0 {
+			continue
+		}
+		var off uint32
+		if i < len(o.ExifTIFFOffsets) {
+			off = o.ExifTIFFOffsets[i]
+		} else if i == 0 && len(o.Exif) == 0 {
+			off = o.ExifTIFFOffset
+		}
+		if uint64(off) > uint64(len(ex)) {
+			return nil, formatErr("container", "Exif tiff_header_offset exceeds payload")
+		}
+	}
+	if o.GainMap != nil {
+		if err := validateGainMap(o.GainMap); err != nil {
+			return nil, err
+		}
+	}
 	if info.Width > 0 && info.Height > 0 {
 		if err := checkLimitsPixels(o.Limits, uint64(info.Width), uint64(info.Height)); err != nil {
 			return nil, err
@@ -521,6 +610,9 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 	if se.closed {
 		return ErrClosed
 	}
+	if se.stickyErr != nil {
+		return se.stickyErr
+	}
 	if frame.SaveAsReference > 3 {
 		return formatErrf("encoder", "frame %d save_as_reference out of range", se.frameCount)
 	}
@@ -539,11 +631,12 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 	if err := validateRasterForEncode(r); err != nil {
 		return err
 	}
+	r = ensureFloatPlanes(r)
 	fo := mergeFrameEncodeOptions(se.opts, frame.Options)
 	if !se.initialized {
 		r = prepareRasterForEncode(r, fo)
 		if err := se.initHeader(ctx, r, frame, fo); err != nil {
-			return err
+			return se.fail(err)
 		}
 	} else {
 		if !se.hdr.haveAnimation && (frame.Duration > 0 || frame.Timecode > 0) {
@@ -558,9 +651,16 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 		if r.ColorChannels != se.protoColorCh || len(r.ExtraChannels) != len(se.protoExtra) {
 			return formatErrf("encoder", "frame %d channel layout mismatch", se.frameCount)
 		}
+		if r.BitDepth.BitsPerSample > 0 && se.protoBitDepth.BitsPerSample > 0 && r.BitDepth != se.protoBitDepth {
+			return formatErrf("encoder", "frame %d bit depth mismatch", se.frameCount)
+		}
 		for e, ec := range r.ExtraChannels {
-			if ec.Type != se.protoExtra[e].Type || ec.AlphaAssociated != se.protoExtra[e].AlphaAssociated {
+			ec0 := se.protoExtra[e]
+			if ec.Type != ec0.Type || ec.AlphaAssociated != ec0.AlphaAssociated || ec.DimShift != ec0.DimShift {
 				return formatErrf("encoder", "frame %d extra channel %d metadata mismatch", se.frameCount, e)
+			}
+			if ec.BitDepth.BitsPerSample > 0 && ec0.BitDepth.BitsPerSample > 0 && ec.BitDepth != ec0.BitDepth {
+				return formatErrf("encoder", "frame %d extra channel %d bit depth mismatch", se.frameCount, e)
 			}
 		}
 		r = prepareRasterForEncode(r, fo)
@@ -636,7 +736,7 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 	}
 	if se.pending != nil {
 		if err := se.flushPending(ctx, false); err != nil {
-			return err
+			return se.fail(err)
 		}
 	}
 	se.pending = &streamPendingFrame{
@@ -668,18 +768,22 @@ func (se *StreamEncoder) CloseContext(ctx context.Context) error {
 	se.mu.Lock()
 	defer se.mu.Unlock()
 	if se.closed {
-		return nil
+		return se.stickyErr
+	}
+	if se.stickyErr != nil {
+		se.closed = true
+		return se.stickyErr
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	se.closed = true
 	if se.pending == nil {
-		return formatErr("encoder", "no frames added to stream encoder")
+		return se.fail(formatErr("encoder", "no frames added to stream encoder"))
 	}
 	se.pending.saveRef = 0
 	if err := se.flushPending(ctx, true); err != nil {
-		return err
+		return se.fail(err)
 	}
 	if !se.needContainer {
 		return nil
@@ -687,18 +791,15 @@ func (se *StreamEncoder) CloseContext(ctx context.Context) error {
 	if se.streamContainer {
 		var tail []byte
 		for _, b := range se.opts.ExtraBoxes {
-			if isReservedCoreBoxType(b.Type) {
-				return formatErr("container", "reserved core box type not allowed in ExtraBoxes")
-			}
 			var err error
 			tail, err = appendMaybeCompressedBox(tail, b.Type, b.Data, b.Compressed, se.opts.BrotliEffort)
 			if err != nil {
-				return err
+				return se.fail(err)
 			}
 		}
 		if len(tail) > 0 {
 			if _, err := se.w.Write(tail); err != nil {
-				return err
+				return se.fail(err)
 			}
 		}
 		return nil
@@ -723,7 +824,10 @@ func (se *StreamEncoder) CloseContext(ctx context.Context) error {
 			Entries: entries,
 		}
 	}
-	return writeEncodedOutput(se.w, se.csBuf.Bytes(), se.hdr, fi, se.opts)
+	if err := writeEncodedOutput(se.w, se.csBuf.Bytes(), se.hdr, fi, se.opts, se.exceedsLevel5); err != nil {
+		return se.fail(err)
+	}
+	return nil
 }
 
 // pushCheckSignaturePrefix 校验增量输入前缀是否可能为合法JXL裸码流或容器签名
@@ -776,6 +880,7 @@ func pushIsIncompleteErr(err error) bool {
 	if errors.As(err, &fe) {
 		switch fe.Detail {
 		case "unexpected end of bitstream",
+			"unexpected end of data",
 			"read past end of section",
 			"skipBits past end of bitstream",
 			"preview frame payload truncated",
@@ -783,10 +888,25 @@ func pushIsIncompleteErr(err error) bool {
 			"truncated box header",
 			"truncated extended box size",
 			"box extends past end of file",
+			"truncated ftyp box",
+			"truncated jxll box",
 			"truncated brob box",
 			"truncated jxlp box",
+			"truncated jxlp index",
 			"missing terminating jxlp box",
 			"container missing codestream box",
+			"truncated Exif box",
+			"truncated gain map box",
+			"truncated gain map metadata",
+			"truncated gain map colour encoding",
+			"truncated gain map ICC",
+			"invalid frame count",
+			"truncated tick unit",
+			"truncated entry offset",
+			"truncated entry duration",
+			"truncated entry frame count",
+			"truncated ICC header data",
+			"empty brotli stream",
 			"frame TOC total length exceeds remaining data",
 			"truncated LFGlobal section",
 			"truncated LF group section",
@@ -795,7 +915,10 @@ func pushIsIncompleteErr(err error) bool {
 			"codestream produced no visible frames":
 			return true
 		}
-		if fe.Op == "brotli" && (strings.Contains(fe.Detail, "EOF") || strings.Contains(fe.Detail, "eof")) {
+		if fe.Op == "brotli" && (strings.Contains(fe.Detail, "EOF") || strings.Contains(fe.Detail, "eof") || strings.Contains(fe.Detail, "truncated")) {
+			return true
+		}
+		if (fe.Op == "icc" || fe.Op == "entropy") && (strings.Contains(fe.Detail, "unexpected end") || strings.Contains(fe.Detail, "truncated")) {
 			return true
 		}
 	}
@@ -854,7 +977,7 @@ func pushTryDecodePreview(ctx context.Context, data []byte, opts DecodeOptions, 
 		return nil, false, nil
 	}
 	prevOpts := opts
-	prevOpts.AllowPartialFiles = false
+	prevOpts.AllowPartialFiles = eof && opts.AllowPartialFiles
 	dec.opts = prevOpts
 	prev, err := dec.DecodePreview(ctx)
 	if err != nil {
@@ -1054,6 +1177,7 @@ func (se *StreamEncoder) initHeader(ctx context.Context, r *Raster, firstFrame F
 	se.canvasW = canvasW
 	se.canvasH = canvasH
 	se.protoColorCh = r.ColorChannels
+	se.protoBitDepth = r.BitDepth
 	se.protoExtra = append([]ExtraChannelInfo(nil), r.ExtraChannels...)
 	se.alphaIdx = r.AlphaIndex()
 	se.useModular = shouldUseModular(r, se.opts)
@@ -1077,6 +1201,16 @@ func (se *StreamEncoder) initHeader(ctx context.Context, r *Raster, firstFrame F
 	level, err := resolveCodestreamLevel(hdr, se.opts.Level)
 	if err != nil {
 		return err
+	}
+	firstMod := resolveFrameUseModular(r, fo, hdr, se.useModular)
+	if (firstMod && resolveGroupSizeShift(fo) > 1) || fo.ProgressiveDC > 2 {
+		se.exceedsLevel5 = true
+		if se.opts.Level == 5 {
+			return formatErr("encoder", "codestream frame options exceed Level 5 limits")
+		}
+		if se.opts.Level == 0 && level == 5 {
+			level = 10
+		}
 	}
 	se.hdr = hdr
 	se.needContainer = se.opts.Format == FormatContainer ||
@@ -1119,13 +1253,10 @@ func (se *StreamEncoder) initHeader(ctx context.Context, r *Raster, firstFrame F
 // 入参: level 目标容器档次（5或10）, o 编码选项
 // 返回: []byte 容器前导字节流, error 元数据校验或压缩错误
 func buildStreamContainerPrefix(level uint8, o EncodeOptions) ([]byte, error) {
-	if level != 0 && level != 5 && level != 10 {
-		return nil, unsupportedErr("container", "unsupported jxll level")
-	}
 	out := make([]byte, 0, 256)
 	out = append(out, jxlContainerSig...)
 	out = append(out, jxlFtypBox...)
-	if level != 0 && level != 5 {
+	if level != 5 {
 		out = appendBox(out, [4]byte{'j', 'x', 'l', 'l'}, []byte{level})
 	}
 	return appendContainerMetaBoxes(out, o.Exif, o.ExifTIFFOffset, o.Exifs, o.ExifTIFFOffsets, o.XML, o.JUMBF, o.GainMap, o.CompressMeta, o.BrotliEffort)
@@ -1140,6 +1271,12 @@ func (se *StreamEncoder) flushPending(ctx context.Context, isLast bool) error {
 	frameOffset := se.writtenBytes
 	fo := mergeFrameEncodeOptions(se.opts, p.frame.Options)
 	frameUseModular := resolveFrameUseModular(p.raster, fo, se.hdr, se.useModular)
+	if (frameUseModular && resolveGroupSizeShift(fo) > 1) || fo.ProgressiveDC > 2 {
+		se.exceedsLevel5 = true
+		if se.opts.Level == 5 {
+			return formatErr("encoder", "codestream frame options exceed Level 5 limits")
+		}
+	}
 	fh := buildFrameHeaderForRaster(p.raster, se.hdr, fo, frameUseModular, isLast, p.frame.Duration, p.frame.Timecode, p.frame.Name, p.blend, p.haveCrop, int32(p.frame.X0), int32(p.frame.Y0), p.saveRef)
 	if len(p.ecBlend) > 0 {
 		fh.ecBlendingInfo = p.ecBlend
@@ -1161,11 +1298,16 @@ func (se *StreamEncoder) flushPending(ctx context.Context, isLast bool) error {
 			}
 		}
 		if busy[0] {
+			foundSlot := false
 			for _, cand := range [3]uint8{3, 2, 1} {
 				if !busy[cand] {
 					patchSlot = cand
+					foundSlot = true
 					break
 				}
+			}
+			if !foundSlot {
+				return formatErr("encoder", "no free reference slot available for patches")
 			}
 		}
 	}
@@ -1195,14 +1337,17 @@ func (se *StreamEncoder) flushPending(ctx context.Context, isLast bool) error {
 	if err := se.writeRawChunk(fbw.bytes(), isLast); err != nil {
 		return err
 	}
+	if fh.canReference {
+		se.savedSlot[fh.saveAsReference] = true
+	}
 	if se.opts.IncludeIndex && se.hdr.haveAnimation {
 		isVisible := p.frame.Duration > 0 || isLast
 		var needMask uint8
-		if (p.haveCrop || p.blend.Mode != BlendReplace) && p.blend.Source != 0 {
+		if p.haveCrop || p.blend.Mode != BlendReplace {
 			needMask |= 1 << p.blend.Source
 		}
 		for _, eb := range p.ecBlend {
-			if (p.haveCrop || eb.Mode != BlendReplace) && eb.Source != 0 {
+			if p.haveCrop || eb.Mode != BlendReplace {
 				needMask |= 1 << eb.Source
 			}
 		}
@@ -1218,7 +1363,8 @@ func (se *StreamEncoder) flushPending(ctx context.Context, isLast bool) error {
 			}
 			se.idxEntries = se.idxEntries[:keep]
 		}
-		isSelfContained := !p.haveCrop && p.blend.Mode == BlendReplace
+		isSelfContained := !p.haveCrop && p.blend.Mode == BlendReplace &&
+			len(fo.Patches) == 0 && !fo.UseLFFrame && fo.ProgressiveDC == 0
 		if isSelfContained {
 			for _, eb := range p.ecBlend {
 				if eb.Mode != BlendReplace {
@@ -1227,7 +1373,7 @@ func (se *StreamEncoder) flushPending(ctx context.Context, isLast bool) error {
 				}
 			}
 		}
-		if se.frameCount == 0 || (isVisible && isSelfContained) {
+		if se.frameCount == 0 || (isVisible && isSelfContained && se.accFrames > 0) {
 			if len(se.idxEntries) > 0 {
 				se.idxEntries[len(se.idxEntries)-1].duration = se.accDur
 				se.idxEntries[len(se.idxEntries)-1].frameCount = se.accFrames
@@ -1236,8 +1382,8 @@ func (se *StreamEncoder) flushPending(ctx context.Context, isLast bool) error {
 			se.accDur = 0
 			se.accFrames = 0
 		}
-		if p.saveRef != 0 {
-			bit := uint8(1 << p.saveRef)
+		if fh.canReference {
+			bit := uint8(1 << fh.saveAsReference)
 			for i := range se.idxEntries {
 				se.idxEntries[i].writtenMask |= bit
 			}
@@ -1284,6 +1430,9 @@ func (se *StreamEncoder) writeRawChunk(chunk []byte, isLast bool) error {
 			}
 		}
 	} else if se.needContainer {
+		if err := checkLimitsMemory(se.opts.Limits, uint64(se.csBuf.Len())+uint64(len(chunk)), "stream encoder codestream buffer"); err != nil {
+			return err
+		}
 		se.csBuf.Write(chunk)
 	} else {
 		if _, err := se.w.Write(chunk); err != nil {
@@ -1292,4 +1441,14 @@ func (se *StreamEncoder) writeRawChunk(chunk []byte, isLast bool) error {
 	}
 	se.writtenBytes += uint64(len(chunk))
 	return nil
+}
+
+// fail 记录首个不可恢复的编码或写入错误为粘滞错误以阻断后续操作产生损坏码流
+// 入参: err 发生的错误
+// 返回: error 记录的粘滞错误
+func (se *StreamEncoder) fail(err error) error {
+	if err != nil && se.stickyErr == nil {
+		se.stickyErr = err
+	}
+	return se.stickyErr
 }

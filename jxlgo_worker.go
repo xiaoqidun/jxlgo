@@ -47,10 +47,7 @@ func (e *workerPanicError) Unwrap() error {
 // 返回: int 规范化后的正整数并发数
 func normalizeWorkers(requested int) int {
 	if requested <= 0 {
-		requested = runtime.GOMAXPROCS(0)
-	}
-	if requested < 1 {
-		return 1
+		return runtime.GOMAXPROCS(0)
 	}
 	return requested
 }
@@ -78,15 +75,34 @@ func runWorkers(ctx context.Context, workers, tasks int, fn func(context.Context
 	}
 	workers = resolveWorkers(workers, tasks)
 	if workers <= 1 {
-		for i := range tasks {
-			if err := ctx.Err(); err != nil {
-				return err
+		var panicVal any
+		var panicStack []byte
+		var hasPanic bool
+		var retErr error
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					hasPanic = true
+					panicVal = r
+					panicStack = debug.Stack()
+				}
+			}()
+			for i := range tasks {
+				if err := ctx.Err(); err != nil {
+					retErr = err
+					return
+				}
+				if err := fn(ctx, i); err != nil {
+					retErr = err
+					return
+				}
 			}
-			if err := fn(ctx, i); err != nil {
-				return err
-			}
+			retErr = ctx.Err()
+		}()
+		if hasPanic {
+			panic(&workerPanicError{value: panicVal, stack: panicStack})
 		}
-		return ctx.Err()
+		return retErr
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
