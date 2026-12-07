@@ -66,16 +66,29 @@ func (br *bitReader) remainingBits() int {
 // 入参: n 预读比特数
 // 返回: uint64 预读得到的无符号整数值
 func (br *bitReader) peekBits(n int) uint64 {
-	if n == 0 {
+	if n <= 0 {
 		return 0
+	}
+	if n > 64 {
+		n = 64
 	}
 	if br.bits < n {
 		br.refill()
 	}
-	if n >= 64 {
-		return br.buf
+	v := br.buf
+	if br.bits < n && br.bytePos < len(br.data) {
+		b := br.bits
+		pos := br.bytePos
+		for b < n && pos < len(br.data) {
+			v |= uint64(br.data[pos]) << b
+			pos++
+			b += 8
+		}
 	}
-	return br.buf & ((uint64(1) << n) - 1)
+	if n == 64 {
+		return v
+	}
+	return v & ((uint64(1) << n) - 1)
 }
 
 // consumeBits 推进读取位置跳过指定比特数并在越界时累加overrun计数

@@ -399,6 +399,9 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 			if err != nil {
 				return nil, err
 			}
+			if fh.frameType == FrameLF && fh.ecUpsampling[i] != 1 {
+				return nil, formatErr("frame", "LF frame extra channel must use upsampling 1")
+			}
 			if (uint64(fh.ecUpsampling[i]) << hdr.extraChannels[i].DimShift) < uint64(fh.upsampling) {
 				return nil, formatErr("frame", "extra channel effective upsampling less than colour upsampling")
 			}

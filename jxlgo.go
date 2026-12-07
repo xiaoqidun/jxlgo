@@ -376,6 +376,25 @@ type GainMap struct {
 	Codestream       []byte
 }
 
+// GainMapMetadata 描述ISO/IEC 21496-1 HDR增益图元数据参数
+type GainMapMetadata struct {
+	Version           uint16
+	MultiChannel      bool
+	UseBaseColorSpace bool
+	BaseHDRHeadroom   float64
+	AltHDRHeadroom    float64
+	GainMapMin        [3]float64
+	GainMapMax        [3]float64
+	Gamma             [3]float64
+	BaseOffset        [3]float64
+	AltOffset         [3]float64
+}
+
+// ColorManagementSystem 定义外部色彩管理系统转换接口，用于处理CLUT或CMYK等复杂ICC配置
+type ColorManagementSystem interface {
+	Transform(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncoding, dstICC []byte, planes [][]float32, numColor int) ([][]float32, bool)
+}
+
 // Info 描述JXL文件或码流的完整元信息
 // Width与Height为应用方向变换后的显示尺寸，CodedWidth与CodedHeight为原始编码尺寸，IntrinsicWidth与IntrinsicHeight为固有显示尺寸
 // ColorEncoding、ICCProfile、ToneMapping与ExtraChannels描述色彩与通道布局，Exif、Exifs、XML、JUMBF、FrameIndex、GainMap与Boxes保留容器元数据
@@ -405,6 +424,7 @@ type Info struct {
 	Exif               []byte
 	Exifs              [][]byte
 	ExifTIFFOffset     uint32
+	ExifTIFFOffsets    []uint32
 	XML                [][]byte
 	JUMBF              [][]byte
 	FrameIndex         *FrameIndex
@@ -455,8 +475,8 @@ type Diagnostic struct {
 // DecodeOptions 指定解码并发、方向、色彩与资源上限配置
 // Workers限制并发Goroutine数量（零值自动按GOMAXPROCS选择），Limits指定输入、像素与内存上限，KeepOrientation为真时保留原始编码方向不旋转翻转
 // SkipPreview为真时跳过内嵌预览帧解码，RenderSpotColor为真时将专色通道叠加合成至主画面，Uncoalesced为真时输出未合成的原始图层或帧
-// AllowPartialFiles为真时允许容错解码截断或不完整码流，MaxPasses限制渐进帧最多解码Pass数，Downsampling按目标下采样倍率（2、4或8）提前停止解码
-// OutputColorEncoding与DisplayNits控制目标色彩空间转换与HDR色调映射，Warning接收非致命诊断回调
+// UnpremultiplyAlpha为真时将预乘Alpha色彩还原为非预乘Alpha，AllowPartialFiles为真时允许容错解码截断或不完整码流，MaxPasses限制渐进帧最多解码Pass数，Downsampling按目标下采样倍率（2、4或8）提前停止解码
+// OutputColorEncoding、DisplayNits与CMS控制目标色彩空间转换、HDR色调映射及外部色彩管理系统，Warning接收非致命诊断回调
 type DecodeOptions struct {
 	Workers             int
 	Limits              Limits
@@ -464,11 +484,13 @@ type DecodeOptions struct {
 	SkipPreview         bool
 	RenderSpotColor     bool
 	Uncoalesced         bool
+	UnpremultiplyAlpha  bool
 	AllowPartialFiles   bool
 	MaxPasses           int
 	Downsampling        uint32
 	OutputColorEncoding *ColorEncoding
 	DisplayNits         float32
+	CMS                 ColorManagementSystem
 	Warning             func(Diagnostic)
 }
 

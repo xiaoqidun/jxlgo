@@ -56,6 +56,202 @@ type iccMatrixTRC struct {
 	trc       [3]iccCurve
 }
 
+// ParseGainMapMetadata 解析ISO/IEC 21496-1二进制HDR增益图元数据载荷
+// 入参: raw 增益图元数据原始字节切片
+// 返回: GainMapMetadata 解析得到的增益图元数据参数, error 格式或版本错误
+func ParseGainMapMetadata(raw []byte) (GainMapMetadata, error) {
+	var meta GainMapMetadata
+	if len(raw) < 20 {
+		return meta, formatErr("gainmap", "truncated gain map metadata")
+	}
+	minVer := binary.BigEndian.Uint16(raw[0:2])
+	if minVer != 0 {
+		return meta, unsupportedErr("gainmap", "unsupported gain map metadata version")
+	}
+	meta.Version = binary.BigEndian.Uint16(raw[2:4])
+	flags := raw[4]
+	meta.MultiChannel = flags&0x80 != 0
+	meta.UseBaseColorSpace = flags&0x40 != 0
+	pos := 5
+	readURat := func() (float64, error) {
+		if pos+8 > len(raw) {
+			return 0, formatErr("gainmap", "truncated gain map metadata")
+		}
+		num := binary.BigEndian.Uint32(raw[pos : pos+4])
+		den := binary.BigEndian.Uint32(raw[pos+4 : pos+8])
+		pos += 8
+		if den == 0 {
+			return 0, formatErr("gainmap", "zero gain map denominator")
+		}
+		return float64(num) / float64(den), nil
+	}
+	readSRat := func() (float64, error) {
+		if pos+8 > len(raw) {
+			return 0, formatErr("gainmap", "truncated gain map metadata")
+		}
+		num := int32(binary.BigEndian.Uint32(raw[pos : pos+4]))
+		den := binary.BigEndian.Uint32(raw[pos+4 : pos+8])
+		pos += 8
+		if den == 0 {
+			return 0, formatErr("gainmap", "zero gain map denominator")
+		}
+		return float64(num) / float64(den), nil
+	}
+	var err error
+	if meta.BaseHDRHeadroom, err = readURat(); err != nil {
+		return meta, err
+	}
+	if meta.AltHDRHeadroom, err = readURat(); err != nil {
+		return meta, err
+	}
+	nCh := 1
+	if meta.MultiChannel {
+		nCh = 3
+	}
+	for c := range nCh {
+		if meta.GainMapMin[c], err = readSRat(); err != nil {
+			return meta, err
+		}
+		if meta.GainMapMax[c], err = readSRat(); err != nil {
+			return meta, err
+		}
+		if meta.Gamma[c], err = readURat(); err != nil {
+			return meta, err
+		}
+		if meta.Gamma[c] <= 0 {
+			return meta, formatErr("gainmap", "non-positive gain map gamma")
+		}
+		if meta.BaseOffset[c], err = readSRat(); err != nil {
+			return meta, err
+		}
+		if meta.AltOffset[c], err = readSRat(); err != nil {
+			return meta, err
+		}
+	}
+	if !meta.MultiChannel {
+		for c := 1; c < 3; c++ {
+			meta.GainMapMin[c] = meta.GainMapMin[0]
+			meta.GainMapMax[c] = meta.GainMapMax[0]
+			meta.Gamma[c] = meta.Gamma[0]
+			meta.BaseOffset[c] = meta.BaseOffset[0]
+			meta.AltOffset[c] = meta.AltOffset[0]
+		}
+	}
+	return meta, nil
+}
+
+// ApplyGainMap 按ISO/IEC 21496-1规范将基础图像与增益图合成输出指定显示Headroom（log2峰值比）对应的线性光光栅
+// 入参: base 基础图像光栅, gainMap 增益图光栅, meta 解析后的增益图元数据, displayHeadroom 目标显示对数动态范围余量（0表示基础SDR）
+// 返回: *Raster 合成后的32位浮点线性光光栅图像, error 参数或尺寸错误
+func ApplyGainMap(base, gainMap *Raster, meta GainMapMetadata, displayHeadroom float64) (*Raster, error) {
+	if base == nil || gainMap == nil || base.Width <= 0 || base.Height <= 0 || gainMap.Width <= 0 || gainMap.Height <= 0 {
+		return nil, formatErr("gainmap", "invalid base or gain map raster")
+	}
+	if len(base.Planes) < base.ColorChannels || len(gainMap.Planes) < 1 {
+		return nil, formatErr("gainmap", "missing raster planes")
+	}
+	w, h := base.Width, base.Height
+	gw, gh := gainMap.Width, gainMap.Height
+	nPix := w * h
+	var weight float64
+	if meta.AltHDRHeadroom > meta.BaseHDRHeadroom {
+		weight = clamp01((displayHeadroom - meta.BaseHDRHeadroom) / (meta.AltHDRHeadroom - meta.BaseHDRHeadroom))
+	} else if meta.AltHDRHeadroom < meta.BaseHDRHeadroom {
+		weight = -clamp01((meta.BaseHDRHeadroom - displayHeadroom) / (meta.BaseHDRHeadroom - meta.AltHDRHeadroom))
+	}
+	r := make([]float32, nPix)
+	g := make([]float32, nPix)
+	b := make([]float32, nPix)
+	if base.ColorChannels == 1 {
+		copy(r, base.Planes[0])
+		copy(g, base.Planes[0])
+		copy(b, base.Planes[0])
+	} else {
+		copy(r, base.Planes[0])
+		copy(g, base.Planes[1])
+		copy(b, base.Planes[2])
+	}
+	applyTransferEOTF(r, g, b, base.ColorEncoding, 255.0)
+	sampleGM := func(plane []float32, x, y int) float64 {
+		if gw == w && gh == h {
+			return float64(plane[y*gw+x])
+		}
+		fx := (float64(x)+0.5)*float64(gw)/float64(w) - 0.5
+		fy := (float64(y)+0.5)*float64(gh)/float64(h) - 0.5
+		x0 := int(math.Floor(fx))
+		y0 := int(math.Floor(fy))
+		tx := fx - float64(x0)
+		ty := fy - float64(y0)
+		x1 := min(gw-1, max(0, x0+1))
+		y1 := min(gh-1, max(0, y0+1))
+		x0 = min(gw-1, max(0, x0))
+		y0 = min(gh-1, max(0, y0))
+		v00 := float64(plane[y0*gw+x0])
+		v10 := float64(plane[y0*gw+x1])
+		v01 := float64(plane[y1*gw+x0])
+		v11 := float64(plane[y1*gw+x1])
+		return (v00*(1-tx)+v10*tx)*(1-ty) + (v01*(1-tx)+v11*tx)*ty
+	}
+	outColor := [3][]float32{r, g, b}
+	for c := range 3 {
+		gmCh := 0
+		if meta.MultiChannel && c < len(gainMap.Planes) {
+			gmCh = c
+		}
+		gmPlane := gainMap.Planes[gmCh]
+		invGamma := 1.0
+		if meta.Gamma[c] > 0 {
+			invGamma = 1.0 / meta.Gamma[c]
+		}
+		gMin := meta.GainMapMin[c]
+		gSpan := meta.GainMapMax[c] - gMin
+		bOff := meta.BaseOffset[c]
+		aOff := meta.AltOffset[c]
+		dst := outColor[c]
+		for y := range h {
+			row := y * w
+			for x := range w {
+				gv := clamp01(sampleGM(gmPlane, x, y))
+				if invGamma != 1.0 {
+					gv = math.Pow(gv, invGamma)
+				}
+				logBoost := gMin + gSpan*gv
+				val := (float64(dst[row+x])+bOff)*math.Exp2(logBoost*weight) - aOff
+				dst[row+x] = float32(val)
+			}
+		}
+	}
+	numColor := base.ColorChannels
+	if numColor != 1 {
+		numColor = 3
+	}
+	numExtra := len(base.ExtraChannels)
+	planes := make([][]float32, numColor+numExtra)
+	if numColor == 1 {
+		planes[0] = r
+	} else {
+		planes[0], planes[1], planes[2] = r, g, b
+	}
+	for e := range numExtra {
+		if base.ColorChannels+e < len(base.Planes) {
+			planes[numColor+e] = append([]float32(nil), base.Planes[base.ColorChannels+e]...)
+		}
+	}
+	outCE := base.ColorEncoding
+	outCE.WantICC = false
+	outCE.HaveGamma = false
+	outCE.TransferFunction = TransferLinear
+	return &Raster{
+		Width:         w,
+		Height:        h,
+		ColorChannels: numColor,
+		BitDepth:      BitDepth{FloatSample: true, BitsPerSample: 32, ExpBits: 8},
+		ColorEncoding: outCE,
+		ExtraChannels: append([]ExtraChannelInfo(nil), base.ExtraChannels...),
+		Planes:        planes,
+	}, nil
+}
+
 // mat3Mul 计算两个3x3矩阵的乘积
 // 入参: a 左操作数矩阵, b 右操作数矩阵
 // 返回: mat3 矩阵乘积结果
@@ -435,8 +631,11 @@ func (c *iccCurve) fromLinear(y float64) float64 {
 			return (math.Pow(y, invG) - b) / a
 		case 4:
 			yd := cc*d + f
-			if y < yd && cc > 1e-12 {
-				return (y - f) / cc
+			if y < yd {
+				if cc > 1e-12 {
+					return (y - f) / cc
+				}
+				return d
 			}
 			v := y - e
 			if v <= 0 {
@@ -559,6 +758,9 @@ func linearSRGBToTargetMatrix(ce ColorEncoding) (mat3, bool) {
 	invDst, ok3 := mat3Inv(mDst)
 	if !ok3 {
 		return mat3{1, 0, 0, 0, 1, 0, 0, 0, 1}, false
+	}
+	if ce.RenderingIntent == IntentAbsolute {
+		return mat3Mul(invDst, mSRGB), true
 	}
 	adapt := bradfordAdaptMatrix(whitePointXY(srgbCE), whitePointXY(ce))
 	return mat3Mul(invDst, mat3Mul(adapt, mSRGB)), true
@@ -1089,20 +1291,50 @@ func applyTargetTransferOETF(planes [][]float32, hdr *codestreamHeader) {
 	applyTransferOETF(planes[0], planes[1], planes[2], ce, hdr.toneMapping.IntensityTarget)
 }
 
-// applyToneMappingLinear 对线性光平面执行亮度保持平滑高光滚降色调映射
-// 入参: rPlane 红色或灰度线性平面, gPlane 绿色线性平面（灰度时为nil）, bPlane 蓝色线性平面（灰度时为nil）, ce 目标色彩编码, srcNits 源峰值亮度（尼特）, dstNits 目标峰值亮度（尼特）
-func applyToneMappingLinear(rPlane, gPlane, bPlane []float32, ce ColorEncoding, srcNits, dstNits float64) {
+// applyToneMappingLinear 对线性光平面执行Rec.2408风格保留SDR膝点的亮度平滑高光滚降色调映射
+// 入参: rPlane 红色或灰度线性平面, gPlane 绿色线性平面（灰度时为nil）, bPlane 蓝色线性平面（灰度时为nil）, ce 目标色彩编码, tm 源HDR色调映射参数, srcNits 源峰值亮度（尼特）, dstNits 目标峰值亮度（尼特）
+func applyToneMappingLinear(rPlane, gPlane, bPlane []float32, ce ColorEncoding, tm ToneMapping, srcNits, dstNits float64) {
 	if dstNits <= 0 || srcNits <= dstNits {
 		return
 	}
 	peak := srcNits / dstNits
-	invPeakSq := 1.0 / (peak * peak)
+	knee := 0.5
+	if tm.LinearBelow > 0 {
+		if tm.RelativeToMax {
+			knee = clamp01(float64(tm.LinearBelow) * peak)
+		} else {
+			knee = clamp01(float64(tm.LinearBelow) / dstNits)
+		}
+	}
+	if knee > 0.85 {
+		knee = 0.85
+	}
+	minRatio := 0.0
+	if tm.MinNits > 0 {
+		minRatio = clamp01(float64(tm.MinNits) / dstNits)
+	}
+	mapLuma := func(l float64) float64 {
+		if l <= minRatio {
+			return 0
+		}
+		l = (l - minRatio) / max(1e-9, 1.0-minRatio)
+		if l <= knee {
+			return l
+		}
+		if l >= peak {
+			return 1.0
+		}
+		x := l - knee
+		span := max(1e-9, peak-knee)
+		head := 1.0 - knee
+		return knee + x*(1.0+x*(head/(span*span)))/(1.0+x/head)
+	}
 	n := len(rPlane)
 	if gPlane == nil || bPlane == nil {
 		for i := range n {
 			l := float64(rPlane[i]) * peak
 			if l > 0 {
-				l = l * (1.0 + l*invPeakSq) / (1.0 + l)
+				l = mapLuma(l)
 			}
 			rPlane[i] = float32(l)
 		}
@@ -1115,7 +1347,7 @@ func applyToneMappingLinear(rPlane, gPlane, bPlane []float32, ce ColorEncoding, 
 		b := float64(bPlane[i]) * peak
 		l := wr*r + wg*g + wb*b
 		if l > 1e-12 {
-			lOut := l * (1.0 + l*invPeakSq) / (1.0 + l)
+			lOut := mapLuma(l)
 			s := lOut / l
 			r *= s
 			g *= s
@@ -1143,19 +1375,20 @@ func isHDRTransfer(ce ColorEncoding) bool {
 	return !ce.WantICC && !ce.HaveGamma && (ce.TransferFunction == TransferPQ || ce.TransferFunction == TransferHLG)
 }
 
-// convertOutputColorSpace 将解码后的通道平面转换到目标色彩空间并按需执行HDR色调映射
-// 入参: planes 画布通道平面切片, srcLinear 输入主色平面是否已处于源色域线性光空间, srcCE 源色彩编码, srcICC 源ICC配置, srcIntensityTarget 源峰值亮度（尼特）, dstCE 目标色彩编码（nil保持源编码）, displayNits 目标显示峰值亮度（尼特，非正数自动推导）, numColor 源主色通道数
+// convertOutputColorSpace 将解码后的通道平面转换到目标色彩空间并按需执行HDR色调映射与外部CMS变换
+// 入参: planes 画布通道平面切片, srcLinear 输入主色平面是否已处于源色域线性光空间, hdr 码流头配置, dstCE 目标色彩编码（nil保持源编码）, displayNits 目标显示峰值亮度（尼特，非正数自动推导）, cms 可选外部色彩管理系统, numColor 源主色通道数
 // 返回: [][]float32 转换后的通道平面切片, ColorEncoding 输出色彩编码, int 输出主色通道数
 func convertOutputColorSpace(
 	planes [][]float32,
 	srcLinear bool,
-	srcCE ColorEncoding,
-	srcICC []byte,
-	srcIntensityTarget float32,
+	hdr *codestreamHeader,
 	dstCE *ColorEncoding,
 	displayNits float32,
+	cms ColorManagementSystem,
 	numColor int,
 ) ([][]float32, ColorEncoding, int) {
+	srcCE := hdr.colorEncoding
+	srcICC := hdr.iccProfile
 	targetCE := srcCE
 	if dstCE != nil {
 		targetCE = *dstCE
@@ -1172,6 +1405,15 @@ func convertOutputColorSpace(
 			targetCE.TransferFunction = TransferSRGB
 		}
 	}
+	if cms != nil && !srcLinear && displayNits <= 0 && dstCE != nil {
+		if converted, ok := cms.Transform(srcCE, srcICC, targetCE, nil, planes, numColor); ok {
+			outC := 3
+			if targetCE.ColorSpace == ColorSpaceGray {
+				outC = 1
+			}
+			return converted, targetCE, outC
+		}
+	}
 	n := len(planes[0])
 	r := make([]float32, n)
 	g := make([]float32, n)
@@ -1185,13 +1427,25 @@ func convertOutputColorSpace(
 		copy(g, planes[1])
 		copy(b, planes[2])
 	}
-	srcNits := float64(srcIntensityTarget)
+	srcNits := float64(hdr.toneMapping.IntensityTarget)
 	if srcNits <= 0 {
 		if isHDRTransfer(srcCE) {
 			srcNits = 1000.0
 		} else {
 			srcNits = 255.0
 		}
+	}
+	if srcCE.ColorSpace == ColorSpaceXYB {
+		if targetCE.ColorSpace == ColorSpaceXYB {
+			numExtra := len(planes) - numColor
+			outPlanes := make([][]float32, 3+numExtra)
+			outPlanes[0], outPlanes[1], outPlanes[2] = r, g, b
+			copy(outPlanes[3:], planes[numColor:])
+			return outPlanes, targetCE, 3
+		}
+		xybToLinearSRGB(r, g, b, hdr.opsinMatrix, float32(srcNits))
+		srcLinear = true
+		srcCE = defaultColorEncoding(false)
 	}
 	if !srcLinear {
 		if srcCE.WantICC {
@@ -1219,6 +1473,10 @@ func convertOutputColorSpace(
 		} else {
 			applyTransferEOTF(r, g, b, srcCE, float32(srcNits))
 		}
+	} else if srcCE.WantICC {
+		srcCE.WantICC = false
+		srcCE.Primaries = PrimariesSRGB
+		srcCE.WhitePoint = WhitePointD65
 	}
 	if !srcCE.WantICC && numColor == 3 {
 		if m, need := linearSRGBToTargetMatrix(srcCE); need {
@@ -1238,6 +1496,30 @@ func convertOutputColorSpace(
 			outNits = srcNits
 		}
 	}
+	tmSrcNits := srcNits
+	if !isHDRTransfer(targetCE) && srcCE.TransferFunction == TransferPQ && tmSrcNits <= outNits {
+		maxVal := 1.0
+		for i := range n {
+			maxVal = max(maxVal, max(float64(r[i]), max(float64(g[i]), float64(b[i]))))
+		}
+		if maxVal > 1.0 {
+			tmSrcNits = max(tmSrcNits*maxVal, outNits*1.01)
+			invMax := float32(1.0 / maxVal)
+			for i := range n {
+				r[i] *= invMax
+				g[i] *= invMax
+				b[i] *= invMax
+			}
+		}
+	}
+	if targetCE.ColorSpace == ColorSpaceXYB {
+		xp, yp, bp := linearSRGBToXYB(r, g, b, hdr.opsinMatrix, float32(outNits))
+		numExtra := len(planes) - numColor
+		outPlanes := make([][]float32, 3+numExtra)
+		outPlanes[0], outPlanes[1], outPlanes[2] = xp, yp, bp
+		copy(outPlanes[3:], planes[numColor:])
+		return outPlanes, targetCE, 3
+	}
 	outNumColor := 3
 	var gOut, bOut []float32
 	if targetCE.ColorSpace == ColorSpaceGray {
@@ -1247,17 +1529,26 @@ func convertOutputColorSpace(
 		}
 	} else {
 		gOut, bOut = g, b
-		if m, need := linearSRGBToTargetMatrix(targetCE); need {
+		if targetCE.WantICC {
+			if mtrc := parseICCMatrixTRC(srcICC); mtrc != nil && !mtrc.isGray {
+				if invM, ok := mat3Inv(mtrc.iccToSRGB); ok {
+					for i := range n {
+						tr, tg, tb := mat3Vec(invM, float64(r[i]), float64(g[i]), float64(b[i]))
+						r[i], g[i], b[i] = float32(tr), float32(tg), float32(tb)
+					}
+				}
+			}
+		} else if m, need := linearSRGBToTargetMatrix(targetCE); need {
 			for i := range n {
 				tr, tg, tb := mat3Vec(m, float64(r[i]), float64(g[i]), float64(b[i]))
 				r[i], g[i], b[i] = float32(tr), float32(tg), float32(tb)
 			}
 		}
 	}
-	if srcNits > outNits {
-		applyToneMappingLinear(r, gOut, bOut, targetCE, srcNits, outNits)
-	} else if outNits > srcNits && isHDRTransfer(targetCE) {
-		sc := float32(srcNits / outNits)
+	if tmSrcNits > outNits {
+		applyToneMappingLinear(r, gOut, bOut, targetCE, hdr.toneMapping, tmSrcNits, outNits)
+	} else if outNits > tmSrcNits && isHDRTransfer(targetCE) {
+		sc := float32(tmSrcNits / outNits)
 		for i := range n {
 			r[i] *= sc
 			if gOut != nil {
@@ -1266,7 +1557,23 @@ func convertOutputColorSpace(
 			}
 		}
 	}
-	applyTransferOETF(r, gOut, bOut, targetCE, float32(outNits))
+	if targetCE.WantICC {
+		if mtrc := parseICCMatrixTRC(srcICC); mtrc != nil {
+			if outNumColor == 1 || mtrc.isGray {
+				for i := range n {
+					r[i] = float32(mtrc.trc[0].fromLinear(float64(r[i])))
+				}
+			} else {
+				for i := range n {
+					r[i] = float32(mtrc.trc[0].fromLinear(float64(r[i])))
+					g[i] = float32(mtrc.trc[1].fromLinear(float64(g[i])))
+					b[i] = float32(mtrc.trc[2].fromLinear(float64(b[i])))
+				}
+			}
+		}
+	} else {
+		applyTransferOETF(r, gOut, bOut, targetCE, float32(outNits))
+	}
 	numExtra := len(planes) - numColor
 	outPlanes := make([][]float32, outNumColor+numExtra)
 	if outNumColor == 1 {

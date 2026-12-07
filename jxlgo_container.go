@@ -197,10 +197,13 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 			compressed := false
 			if boxType == [4]byte{'b', 'r', 'o', 'b'} {
 				if len(payload) < 4 {
+					if allowPartial && (hasJxlc || jxlpBuf.Len() > 0) {
+						break
+					}
 					return nil, formatErr("container", "truncated brob box")
 				}
 				copy(effType[:], payload[:4])
-				if effType == [4]byte{'b', 'r', 'o', 'b'} || effType == [4]byte{'j', 'b', 'r', 'd'} || (effType[0] == 'j' && effType[1] == 'x' && effType[2] == 'l') {
+				if effType == [4]byte{'b', 'r', 'o', 'b'} || effType == [4]byte{'j', 'b', 'r', 'd'} || effType == [4]byte{'f', 't', 'y', 'p'} || effType == [4]byte{'J', 'X', 'L', ' '} || (effType[0] == 'j' && effType[1] == 'x' && effType[2] == 'l') {
 					return nil, formatErr("container", "forbidden payload box type inside brob")
 				}
 				brobLimits := limits
@@ -212,6 +215,9 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 				}
 				dec, err := brotliDecompress(payload[4:], brobLimits)
 				if err != nil {
+					if allowPartial && (hasJxlc || jxlpBuf.Len() > 0) {
+						break
+					}
 					return nil, err
 				}
 				if err := addMem(uint64(len(dec)), "container brob payload exceeds memory limit"); err != nil {
@@ -243,6 +249,9 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 				hasJxlc = true
 				res.codestream = effData
 			case [4]byte{'j', 'x', 'l', 'p'}:
+				if allowPartial && truncatedBox && len(effData) < 4 && jxlpBuf.Len() > 0 {
+					break
+				}
 				if hasJxlc || jxlpEnded || len(effData) < 4 {
 					return nil, formatErr("container", "invalid jxlp box")
 				}
@@ -343,26 +352,46 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return nil, err
 	}
+	shouldStopOnParseErr := func(br *bitReader, perr error) bool {
+		if errors.Is(perr, ErrLimit) || errors.Is(perr, ErrUnsupported) {
+			return true
+		}
+		if br.overrun > 0 || br.remainingBits() <= 64 {
+			return false
+		}
+		var fe *FormatError
+		if errors.As(perr, &fe) && fe.Detail == "unexpected end of bitstream" {
+			return false
+		}
+		return true
+	}
 	head := sig[:nSig]
 	if len(head) >= 2 && bytes.Equal(head[:2], jxlCodestreamSig) {
 		cs := append([]byte(nil), head...)
-		chunk := make([]byte, 4096)
+		chunkSize := 4096
 		for {
 			br := newBitReader(cs)
 			hdr, perr := readCodestreamHeader(br, limits)
 			if perr == nil {
 				return hdr, nil
 			}
-			if err == io.EOF || err == io.ErrUnexpectedEOF || errors.Is(perr, ErrLimit) || errors.Is(perr, ErrUnsupported) {
+			if err == io.EOF || err == io.ErrUnexpectedEOF || shouldStopOnParseErr(br, perr) {
 				return nil, perr
 			}
+			chunk := make([]byte, chunkSize)
 			nr, rerr := r.Read(chunk)
 			if nr > 0 {
 				totalRead += uint64(nr)
 				if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
 					return nil, limErr
 				}
+				if memErr := checkLimitsMemory(limits, uint64(len(cs))+uint64(nr), "streaming header buffer"); memErr != nil {
+					return nil, memErr
+				}
 				cs = append(cs, chunk[:nr]...)
+				if chunkSize < 256*1024 {
+					chunkSize *= 2
+				}
 			}
 			if rerr == io.EOF {
 				err = io.EOF
@@ -383,7 +412,7 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 	var hasJxlp bool
 	var jxlpEnded bool
 	var expectedJxlpIdx uint32
-	chunk := make([]byte, 4096)
+	chunkSize := 4096
 	for {
 		var bh [8]byte
 		_, herr := readExact(bh[:])
@@ -424,8 +453,14 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 			payloadLen = uint64(rawSize - 8)
 		}
 		if boxIdx == 1 {
-			if boxType != [4]byte{'f', 't', 'y', 'p'} || unbounded || payloadLen < 12 || (payloadLen-8)%4 != 0 || payloadLen > 4096 {
+			if boxType != [4]byte{'f', 't', 'y', 'p'} || unbounded || payloadLen < 12 || (payloadLen-8)%4 != 0 {
 				return nil, formatErr("container", "second box must be ftyp")
+			}
+			if memErr := checkLimitsMemory(limits, payloadLen, "streaming ftyp box"); memErr != nil {
+				return nil, memErr
+			}
+			if payloadLen > 1<<20 {
+				return nil, formatErr("container", "ftyp box exceeds maximum size")
 			}
 			ftyp := make([]byte, payloadLen)
 			if _, ferr := readExact(ftyp); ferr != nil {
@@ -482,15 +517,19 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 			}
 			rem := payloadLen
 			for unbounded || rem > 0 {
-				want := len(chunk)
+				want := chunkSize
 				if !unbounded && uint64(want) > rem {
 					want = int(rem)
 				}
-				nr, rerr := r.Read(chunk[:want])
+				chunk := make([]byte, want)
+				nr, rerr := r.Read(chunk)
 				if nr > 0 {
 					totalRead += uint64(nr)
 					if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
 						return nil, limErr
+					}
+					if memErr := checkLimitsMemory(limits, uint64(len(csBuf))+uint64(nr), "streaming header buffer"); memErr != nil {
+						return nil, memErr
 					}
 					if !unbounded {
 						rem -= uint64(nr)
@@ -501,8 +540,11 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 					if perr == nil {
 						return hdr, nil
 					}
-					if errors.Is(perr, ErrLimit) || errors.Is(perr, ErrUnsupported) {
+					if shouldStopOnParseErr(br, perr) {
 						return nil, perr
+					}
+					if chunkSize < 256*1024 {
+						chunkSize *= 2
 					}
 				}
 				if rerr == io.EOF {
@@ -710,12 +752,8 @@ func parseGainMap(data []byte, limits Limits) (*GainMap, error) {
 	if altICCSize > uint64(len(data)-pos) {
 		return nil, formatErr("jhgm", "truncated gain map ICC")
 	}
-	if gm.HasAltColor {
-		if gm.AltColorEncoding.WantICC != (altICCSize > 0) {
-			return nil, formatErr("jhgm", "gain map alternate colour encoding ICC presence mismatch")
-		}
-	} else if altICCSize > 0 {
-		return nil, formatErr("jhgm", "gain map ICC present without alternate colour encoding")
+	if gm.HasAltColor && gm.AltColorEncoding.WantICC != (altICCSize > 0) {
+		return nil, formatErr("jhgm", "gain map alternate colour encoding ICC presence mismatch")
 	}
 	if altICCSize > 0 {
 		br := newBitReader(data[pos : pos+int(altICCSize)])
@@ -753,12 +791,8 @@ func encodeGainMap(gm *GainMap) ([]byte, error) {
 	if len(gm.Metadata) > 0xffff {
 		return nil, formatErr("jhgm", "gain map metadata exceeds 65535 bytes")
 	}
-	if gm.HasAltColor {
-		if gm.AltColorEncoding.WantICC != (len(gm.AltICC) > 0) {
-			return nil, formatErr("jhgm", "gain map alternate colour encoding ICC presence mismatch")
-		}
-	} else if len(gm.AltICC) > 0 {
-		return nil, formatErr("jhgm", "gain map ICC present without alternate colour encoding")
+	if gm.HasAltColor && gm.AltColorEncoding.WantICC != (len(gm.AltICC) > 0) {
+		return nil, formatErr("jhgm", "gain map alternate colour encoding ICC presence mismatch")
 	}
 	if len(gm.Codestream) > 0 && detectFormat(gm.Codestream) != FormatCodestream {
 		return nil, formatErr("jhgm", "gain map payload must be bare JXL codestream")
@@ -821,7 +855,7 @@ func appendMaybeCompressedBox(dst []byte, boxType [4]byte, payload []byte, compr
 	if !compress {
 		return appendBox(dst, boxType, payload), nil
 	}
-	if boxType == [4]byte{'b', 'r', 'o', 'b'} || boxType == [4]byte{'j', 'b', 'r', 'd'} || (boxType[0] == 'j' && boxType[1] == 'x' && boxType[2] == 'l') {
+	if boxType == [4]byte{'b', 'r', 'o', 'b'} || boxType == [4]byte{'j', 'b', 'r', 'd'} || boxType == [4]byte{'f', 't', 'y', 'p'} || boxType == [4]byte{'J', 'X', 'L', ' '} || (boxType[0] == 'j' && boxType[1] == 'x' && boxType[2] == 'l') {
 		return nil, formatErr("container", "forbidden payload box type inside brob")
 	}
 	comp, err := brotliCompress(payload, brotli.DefaultCompression)
@@ -838,6 +872,9 @@ func appendMaybeCompressedBox(dst []byte, boxType [4]byte, payload []byte, compr
 // 入参: codestream 完整JXL码流, level jxll档次（0或5省略）, exif 主Exif数据, exifOffset 首条Exif的TIFF偏移, exifs 多条Exif列表, xmls XMP/XML列表, jumbfs JUMBF列表, fi 可选帧索引, gm 可选增益图, jbrd 可选JPEG重建数据, extraBoxes 自定义扩展盒列表, compressMeta 是否压缩元数据盒, partialSize jxlp分片字节大小（非正数使用jxlc）, headerLen 首个jxlp分片优先对齐的码流头长度
 // 返回: []byte 封装完成的JXL容器字节切片, error 子盒序列化或压缩失败时返回错误
 func buildContainer(codestream []byte, level uint8, exif []byte, exifOffset uint32, exifs [][]byte, xmls [][]byte, jumbfs [][]byte, fi *FrameIndex, gm *GainMap, jbrd []byte, extraBoxes []Box, compressMeta bool, partialSize int, headerLen int) ([]byte, error) {
+	if level != 0 && level != 5 && level != 10 {
+		return nil, unsupportedErr("container", "unsupported jxll level")
+	}
 	out := make([]byte, 0, len(codestream)+256)
 	out = append(out, jxlContainerSig...)
 	out = append(out, jxlFtypBox...)
@@ -874,16 +911,20 @@ func buildContainer(codestream []byte, level uint8, exif []byte, exifOffset uint
 	if len(jbrd) > 0 {
 		out = appendBox(out, [4]byte{'j', 'b', 'r', 'd'}, jbrd)
 	}
-	allExifs := exifs
-	if len(allExifs) == 0 && len(exif) > 0 {
-		allExifs = [][]byte{exif}
+	var allExifs [][]byte
+	if len(exif) > 0 {
+		allExifs = append(allExifs, exif)
 	}
+	allExifs = append(allExifs, exifs...)
 	for i, ex := range allExifs {
 		if len(ex) == 0 {
 			continue
 		}
 		off := uint32(0)
 		if i == 0 {
+			if uint64(exifOffset) > uint64(len(ex)) {
+				return nil, formatErr("container", "Exif tiff_header_offset exceeds payload")
+			}
 			off = exifOffset
 		}
 		exifBuf := make([]byte, 4+len(ex))

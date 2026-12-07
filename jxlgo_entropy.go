@@ -341,7 +341,7 @@ func buildHuffTable(lengths []uint8, singleSym int) (huffTable, error) {
 		var maxSub [huffRootSize]uint8
 		var tmpCode [16]uint32
 		copy(tmpCode[:], nextCode[:])
-		for sym, l := range lengths {
+		for _, l := range lengths {
 			if l == 0 {
 				continue
 			}
@@ -354,7 +354,6 @@ func buildHuffTable(lengths []uint8, singleSym int) (huffTable, error) {
 					maxSub[rIdx] = l - huffRootBits
 				}
 			}
-			_ = sym
 		}
 		var totalSub uint32
 		for rIdx := range huffRootSize {
@@ -699,7 +698,7 @@ func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error)
 					if err != nil {
 						return ansDist{}, err
 					}
-					if i == 0 || i+int(rle)+3 >= alphabetSize {
+					if i+int(rle)+3 >= alphabetSize {
 						return ansDist{}, formatErr("entropy", "ANS RLE exceeds alphabet size")
 					}
 					same[i] = int(rle) + 5
@@ -1196,9 +1195,12 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 	return r, nil
 }
 
-// checkFinalState 校验rANS解码结束时的状态值是否等于标准终态签名
-// 返回: error 终态不匹配错误
+// checkFinalState 校验熵解码结束时LZ77未消费长度归零且rANS状态等于标准终态签名
+// 返回: error 未消费令牌或终态不匹配错误
 func (ed *entropyDecoder) checkFinalState() error {
+	if ed.numToCopy != 0 {
+		return formatErr("entropy", "unconsumed LZ77 copy tokens at end of stream")
+	}
 	if ed.usePrefix || !ed.stateInited {
 		return nil
 	}
@@ -2048,7 +2050,7 @@ func encodeLZ77DistCode(d uint32, distMultiplier uint32) uint32 {
 		if cand < 1 {
 			cand = 1
 		}
-		if uint32(cand) == d {
+		if cand == int64(d) {
 			return uint32(idx)
 		}
 	}

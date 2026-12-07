@@ -1229,7 +1229,7 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 // applyAdaptiveLFSmoothing 对VarDCT解码后的低频平面执行自适应平滑滤波以抑制块间条带
 // 入参: vd VarDCT帧数据结构, fh 当前帧头
 func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
-	if fh.flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) != 0 || vd.anySub {
+	if fh.flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) != 0 || fh.doYCbCr || vd.anySub {
 		return
 	}
 	invScale := 65536.0 / (float64(vd.quantizer.globalScale) * float64(vd.quantizer.quantLF))
@@ -1245,33 +1245,6 @@ func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
 		wAdj    = 0.20345139757231578
 		wDiag   = 0.0334829185968739
 	)
-	if vd.anySub {
-		for c := range 3 {
-			w, h := vd.lfBlocksW[c], vd.lfBlocksH[c]
-			if w < 3 || h < 3 {
-				continue
-			}
-			p := vd.lfPlanes[c]
-			out := make([]float64, w*h)
-			copy(out, p)
-			for y := 1; y < h-1; y++ {
-				for x := 1; x < w-1; x++ {
-					idx := y*w + x
-					s := p[idx]
-					adj := p[idx-1] + p[idx+1] + p[idx-w] + p[idx+w]
-					diag := p[idx-w-1] + p[idx-w+1] + p[idx+w-1] + p[idx+w+1]
-					wa := wCenter*s + wAdj*adj + wDiag*diag
-					gap := max(0.5, math.Abs(wa-s)*invDC[c])
-					f := 3.0 - 4.0*gap
-					if f > 0 {
-						out[idx] = (wa-s)*f + s
-					}
-				}
-			}
-			vd.lfPlanes[c] = out
-		}
-		return
-	}
 	w, h := vd.lfBlocksW[0], vd.lfBlocksH[0]
 	if w < 3 || h < 3 {
 		return

@@ -104,14 +104,15 @@ type modularTransform struct {
 	sp         []squeezeParam
 }
 
-// modularChannel 表示单个Modular整数通道的尺寸、移位及像素缓冲数据
+// modularChannel 表示单个Modular整数通道的尺寸、移位、量化步长及像素缓冲数据
 type modularChannel struct {
-	w       int
-	h       int
-	hshift  int
-	vshift  int
-	decoded bool
-	data    []int32
+	w         int
+	h         int
+	hshift    int
+	vshift    int
+	quantStep int32
+	decoded   bool
+	data      []int32
 }
 
 // modularImage 表示Modular子流或全局图像中的元通道、图像通道、变换序列及预测参数
@@ -489,6 +490,9 @@ func applyTransformMeta(mi *modularImage, tr *modularTransform) error {
 			if ch.w != w0 || ch.h != h0 || ch.hshift != hs0 || ch.vshift != vs0 {
 				return formatErr("modular", "Palette channel dimensions mismatch")
 			}
+		}
+		if uint64(tr.nbColours)*uint64(tr.numC) > 1<<24 {
+			return formatErr("modular", "Palette meta channel size excessive")
 		}
 		meta := modularChannel{w: tr.nbColours, h: tr.numC, hshift: -1, vshift: -1}
 		idxCh := modularChannel{w: w0, h: h0, hshift: hs0, vshift: vs0}
@@ -928,8 +932,8 @@ func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTr
 		return nil
 	}
 	var prevRefs []int
-	if tree.maxProperty >= 16 {
-		for j := chIdx - 1; j >= 0; j-- {
+	if tree.maxProperty >= 16 && chIdx >= mi.nbMetaChannels {
+		for j := chIdx - 1; j >= mi.nbMetaChannels; j-- {
 			pj := &mi.channels[j]
 			if pj.decoded && len(pj.data) >= w*h && pj.w == w && pj.h == h && pj.hshift == ch.hshift && pj.vshift == ch.vshift {
 				prevRefs = append(prevRefs, j)
@@ -1258,8 +1262,8 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 						}
 					} else if c < 3 && k < 189 {
 						if k < 64 {
-							shift := max(0, bps-3)
-							val = int64((k>>(2*c))&3)*maxVal/4 + (int64(1) << shift)
+							off := (int64(1) << bps) >> 3
+							val = int64((k>>(2*c))&3)*maxVal/4 + off
 						} else {
 							k -= 64
 							for range c {
@@ -1269,15 +1273,15 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 						}
 					}
 				} else if tr.numC == 1 {
-					k := -idx - 1
-					step := int64((k >> 1) + 1)
+					k := -int64(idx) - 1
+					step := (k >> 1) + 1
 					if k&1 == 0 {
 						val = step
 					} else {
 						val = -step
 					}
 				} else if c < 3 {
-					k := (-idx - 1) % 143
+					k := (-int64(idx) - 1) % 143
 					val = int64(kDeltaPalette[(k+1)>>1][c])
 					if k&1 == 0 {
 						val = -val
@@ -1527,6 +1531,9 @@ func decodeModularLFGroup(br *bitReader, gmod *modularImage, globalTree *maTree,
 		if ch.decoded || ch.hshift < 3 || ch.vshift < 3 {
 			continue
 		}
+		if (ch.hshift > 0 && x0%(1<<ch.hshift) != 0) || (ch.vshift > 0 && y0%(1<<ch.vshift) != 0) {
+			continue
+		}
 		cx := x0 >> ch.hshift
 		cy := y0 >> ch.vshift
 		cw := min((gw+(1<<ch.hshift)-1)>>ch.hshift, ch.w-cx)
@@ -1625,6 +1632,9 @@ func decodeModularGroup(br *bitReader, gmod *modularImage, globalTree *maTree, f
 		}
 		ms := min(ch.hshift, ch.vshift)
 		if ms < minShift || ms >= maxShift {
+			continue
+		}
+		if (ch.hshift > 0 && x0%(1<<ch.hshift) != 0) || (ch.vshift > 0 && y0%(1<<ch.vshift) != 0) {
 			continue
 		}
 		cx := x0 >> ch.hshift
@@ -1965,8 +1975,8 @@ func horizFSqueeze(in modularChannel) (modularChannel, modularChannel) {
 	if hs >= 0 {
 		hs++
 	}
-	return modularChannel{w: w1, h: h, hshift: hs, vshift: in.vshift, data: out1},
-		modularChannel{w: w2, h: h, hshift: hs, vshift: in.vshift, data: out2}
+	return modularChannel{w: w1, h: h, hshift: hs, vshift: in.vshift, quantStep: in.quantStep, data: out1},
+		modularChannel{w: w2, h: h, hshift: hs, vshift: in.vshift, quantStep: in.quantStep, data: out2}
 }
 
 // vertFSqueeze 对单通道执行垂直方向Squeeze正向小波分解
@@ -2023,8 +2033,8 @@ func vertFSqueeze(in modularChannel) (modularChannel, modularChannel) {
 	if vs >= 0 {
 		vs++
 	}
-	return modularChannel{w: w, h: h1, hshift: in.hshift, vshift: vs, data: out1},
-		modularChannel{w: w, h: h2, hshift: in.hshift, vshift: vs, data: out2}
+	return modularChannel{w: w, h: h1, hshift: in.hshift, vshift: vs, quantStep: in.quantStep, data: out1},
+		modularChannel{w: w, h: h2, hshift: in.hshift, vshift: vs, quantStep: in.quantStep, data: out2}
 }
 
 // applyForwardDefaultSqueeze 按默认Squeeze参数序列对Modular图像执行正向多级小波分解
@@ -2070,7 +2080,7 @@ func tryForwardPalette(channels []modularChannel, maxColors int) (modularChannel
 		return modularChannel{}, modularChannel{}, modularTransform{}, false
 	}
 	for c := 1; c < numC; c++ {
-		if channels[c].w != w || channels[c].h != h {
+		if channels[c].w != w || channels[c].h != h || channels[c].hshift != channels[0].hshift || channels[c].vshift != channels[0].vshift {
 			return modularChannel{}, modularChannel{}, modularTransform{}, false
 		}
 	}
@@ -2326,13 +2336,6 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 		encodeEntropyStreamPrefix(bw, 1, nil, []uint8{0}, nil)
 		return nil
 	}
-	quantActive := false
-	for _, q := range cfg.quantSteps {
-		if q > 1 {
-			quantActive = true
-			break
-		}
-	}
 	preds := make([]uint8, numCh)
 	qSteps := make([]int32, numCh)
 	for i := range numCh {
@@ -2347,13 +2350,15 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 			} else {
 				preds[i] = 0
 			}
-			origIdx := i - mi.nbMetaChannels
-			if origIdx < len(cfg.quantSteps) && cfg.quantSteps[origIdx] > 1 {
-				qSteps[i] = cfg.quantSteps[origIdx]
-			} else if quantActive && len(cfg.quantSteps) > 0 && cfg.quantSteps[0] > 1 {
-				qSteps[i] = cfg.quantSteps[0]
+			if mi.channels[i].quantStep > 1 {
+				qSteps[i] = mi.channels[i].quantStep
 			} else {
-				qSteps[i] = 1
+				origIdx := i - mi.nbMetaChannels
+				if mi.channels[i].quantStep == 0 && origIdx < len(cfg.quantSteps) && cfg.quantSteps[origIdx] > 1 {
+					qSteps[i] = cfg.quantSteps[origIdx]
+				} else {
+					qSteps[i] = 1
+				}
 			}
 			continue
 		}
@@ -2453,21 +2458,26 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 				predVal := modPredict(ln.predictor, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
 				rawDiff := int64(src[rowOff+x]) - predVal - int64(ln.offset)
 				mul := int64(ln.multiplier)
-				var qDiff int64
+				var qDiff32 int32
+				var recVal int32
 				if mul <= 1 {
-					qDiff = rawDiff
-				} else if rawDiff >= 0 {
-					qDiff = (rawDiff + mul/2) / mul
+					qDiff32 = int32(rawDiff)
+					recVal = int32(predVal + int64(qDiff32) + int64(ln.offset))
 				} else {
-					qDiff = -((-rawDiff + mul/2) / mul)
+					var qDiff int64
+					if rawDiff >= 0 {
+						qDiff = (rawDiff + mul/2) / mul
+					} else {
+						qDiff = -((-rawDiff + mul/2) / mul)
+					}
+					qDiff32 = int32(clamp64(qDiff, math.MinInt32, math.MaxInt32))
+					recVal = int32(predVal + int64(qDiff32)*mul + int64(ln.offset))
 				}
-				rec64 := clamp64(predVal+qDiff*mul+int64(ln.offset), math.MinInt32, math.MaxInt32)
-				recVal := int32(rec64)
 				rec[rowOff+x] = recVal
 				if wst != nil {
 					wst.update(x, int64(recVal))
 				}
-				tokens = append(tokens, entropyToken{ctx: uint16(ln.ctx), val: packSigned(int32(clamp64(qDiff, math.MinInt32, math.MaxInt32)))})
+				tokens = append(tokens, entropyToken{ctx: uint16(ln.ctx), val: packSigned(qDiff32)})
 			}
 		}
 	}
@@ -2504,7 +2514,15 @@ func encodeModularSubstreamEx(bw *bitWriter, channels []modularChannel, cfg modu
 	for i, ch := range channels {
 		cp := make([]int32, len(ch.data))
 		copy(cp, ch.data)
-		mi.channels[i] = modularChannel{w: ch.w, h: ch.h, hshift: ch.hshift, vshift: ch.vshift, data: cp}
+		qs := ch.quantStep
+		if qs <= 0 {
+			if i < len(cfg.quantSteps) && cfg.quantSteps[i] > 0 {
+				qs = cfg.quantSteps[i]
+			} else {
+				qs = 1
+			}
+		}
+		mi.channels[i] = modularChannel{w: ch.w, h: ch.h, hshift: ch.hshift, vshift: ch.vshift, quantStep: qs, data: cp}
 	}
 	quantActive := false
 	for _, q := range cfg.quantSteps {

@@ -124,7 +124,7 @@ func (r *Raster) BlackIndex() int {
 // Image 将Raster转换为最匹配的标准库image.Image
 // 返回: image.Image 转换后的标准库图像
 func (r *Raster) Image() image.Image {
-	if r == nil || r.Width <= 0 || r.Height <= 0 || len(r.Planes) == 0 {
+	if r == nil || r.Width <= 0 || r.Height <= 0 || (len(r.Planes) == 0 && len(r.IntPlanes) == 0) {
 		return image.NewNRGBA(image.Rectangle{})
 	}
 	hi, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
@@ -132,15 +132,40 @@ func (r *Raster) Image() image.Image {
 		return image.NewNRGBA(image.Rectangle{})
 	}
 	nPix := int(nPixU)
+	planes := r.Planes
+	if len(planes) == 0 && len(r.IntPlanes) > 0 {
+		planes = make([][]float32, len(r.IntPlanes))
+		baseBD := r.BitDepth
+		if baseBD.BitsPerSample == 0 {
+			baseBD.BitsPerSample = 8
+		}
+		for c, ip := range r.IntPlanes {
+			if len(ip) < nPix {
+				continue
+			}
+			chBD := baseBD
+			if c >= r.ColorChannels && c-r.ColorChannels < len(r.ExtraChannels) && r.ExtraChannels[c-r.ColorChannels].BitDepth.BitsPerSample > 0 {
+				chBD = r.ExtraChannels[c-r.ColorChannels].BitDepth
+			}
+			fp := make([]float32, nPix)
+			for i := range nPix {
+				fp[i] = modularIntToFloat(ip[i], chBD)
+			}
+			planes[c] = fp
+		}
+	}
 	rect := image.Rect(0, 0, r.Width, r.Height)
 	alphaIdx := r.AlphaIndex()
 	blackIdx := r.BlackIndex()
 	highDepth := r.BitDepth.FloatSample || r.BitDepth.BitsPerSample > 8
-	if r.ColorChannels == 3 && blackIdx >= 0 && len(r.Planes) > 3+blackIdx {
-		cPlane := r.Planes[0]
-		mPlane := r.Planes[1]
-		yPlane := r.Planes[2]
-		kPlane := r.Planes[3+blackIdx]
+	if alphaIdx >= 0 && (r.ExtraChannels[alphaIdx].BitDepth.FloatSample || r.ExtraChannels[alphaIdx].BitDepth.BitsPerSample > 8) {
+		highDepth = true
+	}
+	if r.ColorChannels == 3 && blackIdx >= 0 && len(planes) > 3+blackIdx {
+		cPlane := planes[0]
+		mPlane := planes[1]
+		yPlane := planes[2]
+		kPlane := planes[3+blackIdx]
 		if len(cPlane) < nPix || len(mPlane) < nPix || len(yPlane) < nPix || len(kPlane) < nPix {
 			return image.NewNRGBA(image.Rectangle{})
 		}
@@ -160,10 +185,36 @@ func (r *Raster) Image() image.Image {
 			return img
 		}
 		var aPlane []float32
-		if alphaIdx >= 0 && 3+alphaIdx < len(r.Planes) && len(r.Planes[3+alphaIdx]) >= nPix {
-			aPlane = r.Planes[3+alphaIdx]
+		var premul bool
+		if alphaIdx >= 0 && 3+alphaIdx < len(planes) && len(planes[3+alphaIdx]) >= nPix {
+			aPlane = planes[3+alphaIdx]
+			premul = r.ExtraChannels[alphaIdx].AlphaAssociated
 		}
 		if highDepth {
+			if premul {
+				img := image.NewRGBA64(rect)
+				for y := range r.Height {
+					rowOff := y * r.Width
+					dstOff := y * img.Stride
+					for x := range r.Width {
+						kv := clamp01(float64(kPlane[rowOff+x]))
+						av := floatToUint16(aPlane[rowOff+x])
+						rv := min(floatToUint16(float32(clamp01(float64(cPlane[rowOff+x]))*kv)), av)
+						gv := min(floatToUint16(float32(clamp01(float64(mPlane[rowOff+x]))*kv)), av)
+						bv := min(floatToUint16(float32(clamp01(float64(yPlane[rowOff+x]))*kv)), av)
+						o := dstOff + x*8
+						img.Pix[o] = byte(rv >> 8)
+						img.Pix[o+1] = byte(rv)
+						img.Pix[o+2] = byte(gv >> 8)
+						img.Pix[o+3] = byte(gv)
+						img.Pix[o+4] = byte(bv >> 8)
+						img.Pix[o+5] = byte(bv)
+						img.Pix[o+6] = byte(av >> 8)
+						img.Pix[o+7] = byte(av)
+					}
+				}
+				return img
+			}
 			img := image.NewNRGBA64(rect)
 			for y := range r.Height {
 				rowOff := y * r.Width
@@ -190,6 +241,23 @@ func (r *Raster) Image() image.Image {
 			}
 			return img
 		}
+		if premul {
+			img := image.NewRGBA(rect)
+			for y := range r.Height {
+				rowOff := y * r.Width
+				dstOff := y * img.Stride
+				for x := range r.Width {
+					kv := clamp01(float64(kPlane[rowOff+x]))
+					av := floatToUint8(aPlane[rowOff+x])
+					o := dstOff + x*4
+					img.Pix[o] = min(floatToUint8(float32(clamp01(float64(cPlane[rowOff+x]))*kv)), av)
+					img.Pix[o+1] = min(floatToUint8(float32(clamp01(float64(mPlane[rowOff+x]))*kv)), av)
+					img.Pix[o+2] = min(floatToUint8(float32(clamp01(float64(yPlane[rowOff+x]))*kv)), av)
+					img.Pix[o+3] = av
+				}
+			}
+			return img
+		}
 		img := image.NewNRGBA(rect)
 		for y := range r.Height {
 			rowOff := y * r.Width
@@ -210,7 +278,7 @@ func (r *Raster) Image() image.Image {
 		return img
 	}
 	if r.ColorChannels == 1 && alphaIdx < 0 {
-		yPlane := r.Planes[0]
+		yPlane := planes[0]
 		if len(yPlane) < nPix {
 			return image.NewNRGBA(image.Rectangle{})
 		}
@@ -239,20 +307,20 @@ func (r *Raster) Image() image.Image {
 	}
 	var rPlane, gPlane, bPlane, aPlane []float32
 	if r.ColorChannels == 1 {
-		rPlane = r.Planes[0]
-		gPlane = r.Planes[0]
-		bPlane = r.Planes[0]
-	} else if len(r.Planes) >= 3 {
-		rPlane = r.Planes[0]
-		gPlane = r.Planes[1]
-		bPlane = r.Planes[2]
+		rPlane = planes[0]
+		gPlane = planes[0]
+		bPlane = planes[0]
+	} else if len(planes) >= 3 {
+		rPlane = planes[0]
+		gPlane = planes[1]
+		bPlane = planes[2]
 	}
 	if len(rPlane) < nPix || len(gPlane) < nPix || len(bPlane) < nPix {
 		return image.NewNRGBA(image.Rectangle{})
 	}
 	var premul bool
-	if alphaIdx >= 0 && r.ColorChannels+alphaIdx < len(r.Planes) && len(r.Planes[r.ColorChannels+alphaIdx]) >= nPix {
-		aPlane = r.Planes[r.ColorChannels+alphaIdx]
+	if alphaIdx >= 0 && r.ColorChannels+alphaIdx < len(planes) && len(planes[r.ColorChannels+alphaIdx]) >= nPix {
+		aPlane = planes[r.ColorChannels+alphaIdx]
 		premul = r.ExtraChannels[alphaIdx].AlphaAssociated
 	}
 	if highDepth {
@@ -1085,7 +1153,15 @@ func checkPixBounds(w, h, bpp int, bounds, rect image.Rectangle, stride, pixLen 
 // 入参: img 源YCbCr图像, bounds 目标裁剪边界
 // 返回: error 边界非法或平面缓冲不足时返回错误
 func checkYCbCrBounds(img *image.YCbCr, bounds image.Rectangle) error {
-	if !bounds.In(img.Rect) || img.YStride < 0 || img.CStride < 0 {
+	w := bounds.Dx()
+	cw := w
+	switch img.SubsampleRatio {
+	case image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420:
+		cw = (bounds.Max.X+1)/2 - bounds.Min.X/2
+	case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+		cw = (bounds.Max.X+3)/4 - bounds.Min.X/4
+	}
+	if !bounds.In(img.Rect) || img.YStride < w || img.CStride < cw {
 		return formatErr("raster", "YCbCr bounds or stride out of range")
 	}
 	minX, minY := bounds.Min.X, bounds.Min.Y

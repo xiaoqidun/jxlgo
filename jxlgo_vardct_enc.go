@@ -799,7 +799,7 @@ func collectPassGroupTokens(vd *vardctFrameData, fh *frameHeader, groupIdx int, 
 	return tokens
 }
 
-// splitVarDCTPasses 按多Pass移位配置将VarDCT块量化系数拆分为各渐进Pass的残差系数
+// splitVarDCTPasses 按多Pass移位与下采样配置将VarDCT块量化系数拆分为各渐进Pass的残差系数
 // 入参: vd VarDCT帧数据结构, passes 多Pass渐进配置
 // 返回: [][3][][]int32 按Pass索引与通道组织的量化系数切片
 func splitVarDCTPasses(vd *vardctFrameData, passes PassesInfo) [][3][][]int32 {
@@ -813,6 +813,7 @@ func splitVarDCTPasses(vd *vardctFrameData, passes PassesInfo) [][3][][]int32 {
 			res[p][c] = make([][]int32, len(vd.blockCoeffs[c]))
 		}
 	}
+	splitSpectral := np >= 2 && len(passes.Downsample) > 0 && passes.Downsample[0] == 2 && len(passes.LastPass) > 0 && passes.LastPass[0] == 0
 	for c := range 3 {
 		for idx, qArr := range vd.blockCoeffs[c] {
 			if qArr == nil {
@@ -820,6 +821,52 @@ func splitVarDCTPasses(vd *vardctFrameData, passes PassesInfo) [][3][][]int32 {
 			}
 			rem := make([]int32, len(qArr))
 			copy(rem, qArr)
+			if splitSpectral && idx < len(vd.blockMeta) {
+				info := dctTypes[vd.blockMeta[idx].dctType]
+				cols, rows := info.cols, info.rows
+				lfCols, lfRows := max(1, cols/2), max(1, rows/2)
+				out0 := make([]int32, len(qArr))
+				any0 := false
+				for y := range lfRows {
+					for x := range lfCols {
+						pos := y*cols + x
+						if pos < len(rem) && rem[pos] != 0 {
+							out0[pos] = rem[pos]
+							rem[pos] = 0
+							any0 = true
+						}
+					}
+				}
+				if any0 {
+					res[0][c][idx] = out0
+				}
+				for p := 1; p < np; p++ {
+					var sh uint
+					if p < np-1 && p < len(passes.Shift) {
+						sh = uint(passes.Shift[p])
+					}
+					out := make([]int32, len(qArr))
+					anyNZ := false
+					for i, v := range rem {
+						if v == 0 {
+							continue
+						}
+						part := v
+						if sh > 0 {
+							part = v / int32(1<<sh)
+						}
+						if part != 0 {
+							out[i] = part
+							rem[i] -= part << sh
+							anyNZ = true
+						}
+					}
+					if anyNZ {
+						res[p][c][idx] = out
+					}
+				}
+				continue
+			}
 			for p := range np {
 				var sh uint
 				if p < np-1 && p < len(passes.Shift) {
@@ -852,10 +899,22 @@ func splitVarDCTPasses(vd *vardctFrameData, passes PassesInfo) [][3][][]int32 {
 	return res
 }
 
+// safeExtraModularPredictor 根据码流头扩展通道位深选择不会引发高位溢出分叉的安全Modular预测器
+// 入参: hdr 码流头配置
+// 返回: uint8 安全Modular预测器编号（0或5）
+func safeExtraModularPredictor(hdr *codestreamHeader) uint8 {
+	for _, ec := range hdr.extraChannels {
+		if ec.BitDepth.FloatSample || ec.BitDepth.BitsPerSample >= 31 {
+			return 0
+		}
+	}
+	return 5
+}
+
 // encodeVarDCTLFGroupStream 编码单个VarDCT低频组的直流通道、低频扩展通道与高频块元数据流
-// 入参: bw 位流写入器, vd VarDCT帧数据结构, fh 当前帧头, lfGroupIdx 当前低频组索引, extraChans 待随帧编码的扩展Modular通道列表, extraQuant 各扩展通道量化步长
+// 入参: bw 位流写入器, vd VarDCT帧数据结构, fh 当前帧头, hdr 码流头配置, lfGroupIdx 当前低频组索引, extraChans 待随帧编码的扩展Modular通道列表, extraQuant 各扩展通道量化步长
 // 返回: error 编码错误
-func encodeVarDCTLFGroupStream(bw *bitWriter, vd *vardctFrameData, fh *frameHeader, lfGroupIdx int, extraChans []modularChannel, extraQuant []int32) error {
+func encodeVarDCTLFGroupStream(bw *bitWriter, vd *vardctFrameData, fh *frameHeader, hdr *codestreamHeader, lfGroupIdx int, extraChans []modularChannel, extraQuant []int32) error {
 	codedW, codedH := fh.codedSize()
 	lfgd := fh.groupDim() * 8
 	lfx := (codedW + lfgd - 1) / lfgd
@@ -924,7 +983,7 @@ func encodeVarDCTLFGroupStream(bw *bitWriter, vd *vardctFrameData, fh *frameHead
 			}
 		}
 		if len(lfSub) > 0 {
-			if err := encodeModularSubstreamEx(bw, lfSub, modularEncodeConfig{predictor: 5, quantSteps: lfQ, useANS: true}); err != nil {
+			if err := encodeModularSubstreamEx(bw, lfSub, modularEncodeConfig{predictor: safeExtraModularPredictor(hdr), quantSteps: lfQ, useANS: true}); err != nil {
 				return err
 			}
 		}
@@ -1048,11 +1107,11 @@ func encodeVarDCTCore(
 		}
 		bw.writeBool(false)
 		if len(globalExtra) > 0 {
-			if err := encodeModularSubstreamEx(bw, globalExtra, modularEncodeConfig{predictor: 5, quantSteps: globalQuant, useANS: true}); err != nil {
+			if err := encodeModularSubstreamEx(bw, globalExtra, modularEncodeConfig{predictor: safeExtraModularPredictor(hdr), quantSteps: globalQuant, useANS: true}); err != nil {
 				return nil, err
 			}
 		}
-		if err := encodeVarDCTLFGroupStream(bw, vd, fh, 0, nil, nil); err != nil {
+		if err := encodeVarDCTLFGroupStream(bw, vd, fh, hdr, 0, nil, nil); err != nil {
 			return nil, err
 		}
 		if err := writeDequantMatrices(bw, raw8); err != nil {
@@ -1084,7 +1143,7 @@ func encodeVarDCTCore(
 	}
 	lfgBW.writeBool(false)
 	if len(globalExtra) > 0 {
-		if err := encodeModularSubstreamEx(lfgBW, globalExtra, modularEncodeConfig{predictor: 5, quantSteps: globalQuant, useANS: true}); err != nil {
+		if err := encodeModularSubstreamEx(lfgBW, globalExtra, modularEncodeConfig{predictor: safeExtraModularPredictor(hdr), quantSteps: globalQuant, useANS: true}); err != nil {
 			return nil, err
 		}
 	} else if len(extraChans) > 0 {
@@ -1093,13 +1152,13 @@ func encodeVarDCTCore(
 		if err := lfgBW.writeU32(0, 0, 0, 1, 0, 2, 4, 18, 8); err != nil {
 			return nil, err
 		}
-		encodeModularSingleTree(lfgBW, 5)
+		encodeModularSingleTree(lfgBW, safeExtraModularPredictor(hdr))
 		encodeEntropyStreamPrefix(lfgBW, 1, nil, []uint8{0}, nil)
 	}
 	sections[0] = lfgBW.bytes()
 	if err := runWorkers(ctx, workers, numLFGroups, func(_ context.Context, lfg int) error {
 		bw := newBitWriter(1024)
-		if err := encodeVarDCTLFGroupStream(bw, vd, fh, lfg, remExtra, remQuant); err != nil {
+		if err := encodeVarDCTLFGroupStream(bw, vd, fh, hdr, lfg, remExtra, remQuant); err != nil {
 			return err
 		}
 		sections[1+lfg] = bw.bytes()
@@ -1170,7 +1229,7 @@ func encodeVarDCTCore(
 					}
 				}
 				if len(sub) > 0 {
-					if err := encodeModularSubstreamEx(gbw, sub, modularEncodeConfig{predictor: 5, quantSteps: subQ, useANS: true}); err != nil {
+					if err := encodeModularSubstreamEx(gbw, sub, modularEncodeConfig{predictor: safeExtraModularPredictor(hdr), quantSteps: subQ, useANS: true}); err != nil {
 						return err
 					}
 				}
@@ -1256,6 +1315,38 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 		dm.mats[idx], err = buildDefaultQuantMatrix(idx)
 		if err != nil {
 			return nil, nil, err
+		}
+	}
+	var raw8 *rawDequant8x8
+	if fh.doYCbCr && vd.anySub {
+		raw8 = &rawDequant8x8{denom: f16ToF32(0x1004)}
+		raw8.mats[1] = [64]int32{
+			16, 11, 10, 16, 24, 40, 51, 61,
+			12, 12, 14, 19, 26, 58, 60, 55,
+			14, 13, 16, 24, 40, 57, 69, 56,
+			14, 17, 22, 29, 51, 87, 80, 62,
+			18, 22, 37, 56, 68, 109, 103, 77,
+			24, 35, 55, 64, 81, 104, 113, 92,
+			49, 64, 78, 87, 103, 121, 120, 101,
+			72, 92, 95, 98, 112, 100, 103, 99,
+		}
+		cBase := [64]int32{
+			17, 18, 24, 47, 99, 99, 99, 99,
+			18, 21, 26, 66, 99, 99, 99, 99,
+			24, 26, 56, 99, 99, 99, 99, 99,
+			47, 66, 99, 99, 99, 99, 99, 99,
+			99, 99, 99, 99, 99, 99, 99, 99,
+			99, 99, 99, 99, 99, 99, 99, 99,
+			99, 99, 99, 99, 99, 99, 99, 99,
+			99, 99, 99, 99, 99, 99, 99, 99,
+		}
+		raw8.mats[0] = cBase
+		raw8.mats[2] = cBase
+		for c := range 3 {
+			dm.mats[dctTypes[dct8x8].quantIdx][c] = make([]float64, 64)
+			for pos := range 64 {
+				dm.mats[dctTypes[dct8x8].quantIdx][c][pos] = float64(raw8.mats[c][pos]) * float64(raw8.denom)
+			}
 		}
 	}
 	vd.dequant = dm
@@ -1653,11 +1744,11 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 	var extraChans []modularChannel
 	var extraQuant []int32
 	if len(raster.ExtraChannels) > 0 {
-		allChans := rasterToModularChannels(raster, hdr.bitDepth, fh.upsampling, fh.ecUpsampling, opts.AlreadyDownsampled)
+		allChans := rasterToModularChannels(raster, hdr.bitDepth, hdr.extraChannels, fh.upsampling, fh.ecUpsampling, opts.AlreadyDownsampled)
 		extraChans = allChans[raster.ColorChannels:]
 		extraQuant = computeExtraQuantSteps(raster.ExtraChannels, opts)
 	}
-	sections, err := encodeVarDCTCore(ctx, fh, hdr, vd, lfDef, corrDef, nil, extraChans, extraQuant, feat, opts.Workers)
+	sections, err := encodeVarDCTCore(ctx, fh, hdr, vd, lfDef, corrDef, raw8, extraChans, extraQuant, feat, opts.Workers)
 	if err != nil {
 		return nil, nil, err
 	}

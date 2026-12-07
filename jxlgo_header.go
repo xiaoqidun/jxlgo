@@ -958,6 +958,9 @@ func readCodestreamHeader(br *bitReader, limits Limits) (*codestreamHeader, erro
 				if err != nil {
 					return nil, err
 				}
+				if err := checkLimitsPixels(limits, uint64(hdr.preview.Width), uint64(hdr.preview.Height)); err != nil {
+					return nil, err
+				}
 			}
 			hdr.haveAnimation, err = br.readBool()
 			if err != nil {
