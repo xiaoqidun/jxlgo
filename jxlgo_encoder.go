@@ -87,6 +87,17 @@ func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *Encode
 	return writeEncodedOutput(w, cs, hdr, nil, o)
 }
 
+// EncodeBuffer 将交错像素缓冲区编码为JXL裸码流或容器并写入w
+// 入参: ctx 取消与超时控制Context, w 输出写入器, src 源交错像素缓冲, opts 编码选项
+// 返回: error 转换、编码或写入错误
+func EncodeBuffer(ctx context.Context, w io.Writer, src *PixelBuffer, opts *EncodeOptions) error {
+	r, err := RasterFromBuffer(src)
+	if err != nil {
+		return err
+	}
+	return EncodeRaster(ctx, w, r, opts)
+}
+
 // EncodeAnimation 将多帧动画或图层序列编码为JXL裸码流或容器并写入w
 // 入参: ctx 取消与超时控制Context, w 输出写入器, anim 待编码动画序列, opts 编码选项
 // 返回: error 编码或写入错误
@@ -800,6 +811,9 @@ func buildFrameHeaderForRaster(
 		}
 		for (uint64(eu)<<hdr.extraChannels[i].DimShift) < uint64(up) && eu < 8 {
 			eu <<= 1
+		}
+		for (uint64(eu)<<hdr.extraChannels[i].DimShift) > 8 && eu > 1 {
+			eu >>= 1
 		}
 		ecUp[i] = eu
 		ecBlend[i] = blend
@@ -1870,7 +1884,7 @@ func encodeVarDCTCodestream(ctx context.Context, raster *Raster, opts EncodeOpti
 		return nil, nil, err
 	}
 	if fh.flags&FlagUseLFFrame != 0 {
-		lfFrames, err := encodeLFFramesFromVarDCT(ctx, vd, hdr, opts, dcLevel)
+		lfFrames, err := encodeLFFramesFromVarDCT(ctx, vd, raster, hdr, opts, dcLevel)
 		if err != nil {
 			return nil, nil, err
 		}

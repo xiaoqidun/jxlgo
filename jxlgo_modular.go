@@ -209,50 +209,28 @@ func readWPHeader(br *bitReader) (wpParams, error) {
 }
 
 // decodeMATree 从位读取器解码Modular元自适应决策树结构并初始化叶节点熵解码器
-// 入参: br 源位读取器
+// 入参: br 源位读取器, maxNodes 允许的最大树节点总数
 // 返回: *maTree 解码完成的决策树, error 解码或结构校验错误
-func decodeMATree(br *bitReader) (*maTree, error) {
+func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 	edTree, err := newEntropyDecoder(br, 6)
 	if err != nil {
 		return nil, err
 	}
-	var nodes []maNode
-	type maNodeBound struct {
-		depth int
-		mins  map[int32]int32
-		maxs  map[int32]int32
+	if sym, ok := edTree.singleSymbol(1); ok && sym > 0 {
+		return nil, formatErr("modular", "degenerate infinite MA tree")
 	}
-	bounds := []maNodeBound{{depth: 0}}
+	var nodes []maNode
+	depths := []uint16{0}
 	ctxID := uint32(0)
 	nodesLeft := 1
 	usesWP := false
 	maxProp := int32(-1)
-	lastBitPos := br.bitPos()
-	stalledNodes := 0
-	cloneMap := func(src map[int32]int32) map[int32]int32 {
-		dst := make(map[int32]int32, len(src)+1)
-		for k, v := range src {
-			dst[k] = v
-		}
-		return dst
-	}
 	for nodesLeft > 0 {
-		curBitPos := br.bitPos()
-		if curBitPos == lastBitPos && edTree.numToCopy == 0 {
-			stalledNodes++
-			if stalledNodes > 4096 {
-				return nil, formatErr("modular", "MA tree zero-bit loop detected")
-			}
-		} else {
-			lastBitPos = curBitPos
-			stalledNodes = 0
-		}
-		if len(nodes)+nodesLeft > 1<<20 {
+		if len(nodes)+nodesLeft > maxNodes {
 			return nil, formatErr("modular", "MA tree node count excessive")
 		}
 		curIdx := len(nodes)
-		curBound := bounds[curIdx]
-		bounds[curIdx] = maNodeBound{}
+		curDepth := depths[curIdx]
 		nodesLeft--
 		propU, err := edTree.readUint(br, 1)
 		if err != nil {
@@ -263,7 +241,7 @@ func decodeMATree(br *bitReader) (*maTree, error) {
 		}
 		prop := int32(propU) - 1
 		if prop >= 0 {
-			if curBound.depth >= 2048 {
+			if curDepth >= 2048 {
 				return nil, formatErr("modular", "MA tree height exceeds limit")
 			}
 			if prop > maxProp {
@@ -277,17 +255,6 @@ func decodeMATree(br *bitReader) (*maTree, error) {
 				return nil, err
 			}
 			splitVal := unpackSigned(valU)
-			lo := int32(math.MinInt32)
-			hi := int32(math.MaxInt32)
-			if v, ok := curBound.mins[prop]; ok {
-				lo = v
-			}
-			if v, ok := curBound.maxs[prop]; ok {
-				hi = v
-			}
-			if splitVal < lo || splitVal >= hi {
-				return nil, formatErr("modular", "MA tree split value out of property bounds")
-			}
 			left := uint32(len(nodes) + nodesLeft + 1)
 			right := left + 1
 			nodes = append(nodes, maNode{
@@ -296,14 +263,7 @@ func decodeMATree(br *bitReader) (*maTree, error) {
 				left:     left,
 				right:    right,
 			})
-			leftMins := cloneMap(curBound.mins)
-			leftMins[prop] = splitVal + 1
-			rightMaxs := cloneMap(curBound.maxs)
-			rightMaxs[prop] = splitVal
-			bounds = append(bounds,
-				maNodeBound{depth: curBound.depth + 1, mins: leftMins, maxs: curBound.maxs},
-				maNodeBound{depth: curBound.depth + 1, mins: curBound.mins, maxs: rightMaxs},
-			)
+			depths = append(depths, curDepth+1, curDepth+1)
 			nodesLeft += 2
 		} else {
 			pred, err := edTree.readUint(br, 2)
@@ -348,6 +308,50 @@ func decodeMATree(br *bitReader) (*maTree, error) {
 	}
 	if err := edTree.finish(br); err != nil {
 		return nil, err
+	}
+	if maxProp >= 0 {
+		mins := make([]int32, maxProp+1)
+		maxs := make([]int32, maxProp+1)
+		for i := range mins {
+			mins[i] = math.MinInt32
+			maxs[i] = math.MaxInt32
+		}
+		type dfsItem struct {
+			nodeIdx uint32
+			prop    int32
+			val     int32
+			action  uint8
+		}
+		stack := []dfsItem{{nodeIdx: 0}}
+		for len(stack) > 0 {
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			switch top.action {
+			case 1:
+				mins[top.prop] = top.val
+				continue
+			case 2:
+				maxs[top.prop] = top.val
+				continue
+			case 3:
+				maxs[top.prop] = top.val
+			}
+			nd := nodes[top.nodeIdx]
+			if nd.property < 0 {
+				continue
+			}
+			p := nd.property
+			if nd.value < mins[p] || nd.value >= maxs[p] {
+				return nil, formatErr("modular", "MA tree split value out of property bounds")
+			}
+			stack = append(stack,
+				dfsItem{prop: p, val: maxs[p], action: 2},
+				dfsItem{nodeIdx: nd.right, prop: p, val: nd.value, action: 3},
+				dfsItem{prop: p, val: mins[p], action: 1},
+				dfsItem{nodeIdx: nd.left},
+			)
+			mins[p] = nd.value + 1
+		}
 	}
 	numLeaves := (len(nodes) + 1) / 2
 	edData, err := newEntropyDecoder(br, numLeaves)
@@ -528,10 +532,11 @@ func applyTransformMeta(mi *modularImage, tr *modularTransform) error {
 				return formatErr("modular", "Palette channel dimensions mismatch")
 			}
 		}
-		if uint64(tr.nbColours)*uint64(tr.numC) > 1<<24 {
+		palW := tr.nbColours + tr.nbDeltas
+		if uint64(palW)*uint64(tr.numC) > 1<<24 {
 			return formatErr("modular", "Palette meta channel size excessive")
 		}
-		meta := modularChannel{w: tr.nbColours, h: tr.numC, hshift: -1, vshift: -1}
+		meta := modularChannel{w: palW, h: tr.numC, hshift: -1, vshift: -1}
 		idxCh := modularChannel{w: w0, h: h0, hshift: hs0, vshift: vs0}
 		next := make([]modularChannel, 0, len(mi.channels)-tr.numC+2)
 		next = append(next, meta)
@@ -1140,6 +1145,29 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 		}
 	}
 	maxW := uint32(0)
+	if maxDim > 0 {
+		lfgd := maxDim * 8
+		for i := mi.nbMetaChannels; i < len(mi.channels); i++ {
+			ch := &mi.channels[i]
+			if ch.w == 0 || ch.h == 0 || ch.hshift < 0 || ch.vshift < 0 {
+				continue
+			}
+			if ch.w <= maxDim && ch.h <= maxDim {
+				continue
+			}
+			maxShift := max(ch.hshift, ch.vshift)
+			if maxShift > 30 {
+				return formatErr("modular", "invalid channel shift")
+			}
+			if ch.hshift >= 3 && ch.vshift >= 3 {
+				if (lfgd >> maxShift) <= 0 {
+					return formatErr("modular", "channel shift exceeds LF group dimension")
+				}
+			} else if (maxDim >> maxShift) <= 0 {
+				return formatErr("modular", "channel shift exceeds group dimension")
+			}
+		}
+	}
 	var toDecode []int
 	for i := range mi.channels {
 		ch := &mi.channels[i]
@@ -1158,7 +1186,7 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 	if len(toDecode) > 0 {
 		tree := globalTree
 		if !useGlobal {
-			tree, err = decodeMATree(br)
+			tree, err = decodeMATree(br, 1<<20)
 			if err != nil {
 				return err
 			}
@@ -1282,7 +1310,8 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 	w, h := src.w, src.h
 	nbCol := tr.nbColours
 	nbDel := tr.nbDeltas
-	if len(src.data) < w*h || paletteCh.w < nbCol || paletteCh.h < tr.numC || len(paletteCh.data) < paletteCh.w*tr.numC {
+	palSize := nbCol + nbDel
+	if len(src.data) < w*h || paletteCh.w < palSize || paletteCh.h < tr.numC || len(paletteCh.data) < paletteCh.w*tr.numC {
 		return formatErr("modular", "palette channel data truncated")
 	}
 	bps := mi.bitDepth
@@ -1318,11 +1347,11 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 				}
 				isDelta := idx < nbDel
 				var val int64
-				if idx >= 0 && idx < nbCol {
+				if idx >= 0 && idx < palSize {
 					val = int64(palRow[idx])
-				} else if idx >= nbCol {
-					k := idx - nbCol
-					if c < 3 && k < 189 {
+				} else if idx >= palSize {
+					k := idx - palSize
+					if c < 3 {
 						if k < 64 {
 							off := int64(1) << max(0, bps-3)
 							val = int64((k>>(2*c))&3)*maxVal/4 + off
@@ -1642,15 +1671,13 @@ func passShiftRange(passes PassesInfo, passIdx int) (minShift, maxShift int) {
 			if int(passes.LastPass[n]) == p {
 				minShift = bits.TrailingZeros32(passes.Downsample[n])
 				found = true
-				break
 			}
 		}
 		if !found {
-			if p == int(passes.NumPasses)-1 {
-				minShift = 0
-			} else {
-				minShift = maxShift
-			}
+			minShift = maxShift
+		}
+		if p == int(passes.NumPasses)-1 {
+			minShift = 0
 		}
 	}
 	return minShift, maxShift

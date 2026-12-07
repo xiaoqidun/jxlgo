@@ -49,8 +49,29 @@ func writeRestorationFilter(bw *bitWriter, rf RestorationFilter, encoding Encodi
 		return formatErr("frame", "invalid EPF iterations")
 	}
 	if rf.EPFIters > 0 {
-		if rf.EPFSigmaCustom && (rf.EPFQuantMul < 0 || rf.EPFPass0Scale < 0 || rf.EPFPass2Scale < 0 || rf.EPFBorderSADMul < 0) {
-			return formatErr("frame", "negative EPF sigma parameter")
+		if encoding == EncodingVarDCT && rf.EPFSharpCustom {
+			for i := range 8 {
+				v := float64(rf.EPFSharpLUT[i])
+				if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+					return formatErr("frame", "invalid EPF sharp LUT value")
+				}
+			}
+		}
+		if rf.EPFWeightCustom {
+			for i := range 3 {
+				v := float64(rf.EPFChannelScale[i])
+				if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+					return formatErr("frame", "invalid EPF channel scale")
+				}
+			}
+		}
+		if rf.EPFSigmaCustom {
+			for _, f := range []float32{rf.EPFQuantMul, rf.EPFPass0Scale, rf.EPFPass2Scale, rf.EPFBorderSADMul} {
+				v := float64(f)
+				if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+					return formatErr("frame", "invalid EPF sigma parameter")
+				}
+			}
 		}
 		if encoding == EncodingModular && (math.IsNaN(float64(rf.EPFSigmaModular)) || math.IsInf(float64(rf.EPFSigmaModular), 0) || rf.EPFSigmaModular < 1e-8) {
 			return formatErr("frame", "invalid EPF modular sigma")
@@ -89,7 +110,8 @@ func writeRestorationFilter(bw *bitWriter, rf RestorationFilter, encoding Encodi
 			for i := range 3 {
 				bw.writeF16(rf.EPFChannelScale[i])
 			}
-			bw.writeBits(0, 32)
+			bw.writeF16(0.45)
+			bw.writeF16(0.6)
 		}
 		bw.writeBool(rf.EPFSigmaCustom)
 		if rf.EPFSigmaCustom {
@@ -178,8 +200,10 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 			return formatErr("frame", "LF frame must use upsampling 1")
 		}
 	}
-	if !hdr.xybEncoded && fh.flags&(FlagNoise|FlagSplines) != 0 {
-		return formatErr("frame", "noise and splines require XYB encoding")
+	if fh.encoding == EncodingVarDCT && fh.doYCbCr {
+		if _, _, anySub := computeVarDCTChannelShifts(fh); anySub {
+			fh.flags |= FlagSkipAdaptiveLFSmoothing
+		}
 	}
 	bw.zeroPadToByte()
 	bw.writeBool(false)
@@ -207,8 +231,12 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 			if i < len(fh.ecUpsampling) && fh.ecUpsampling[i] > 0 {
 				eu = fh.ecUpsampling[i]
 			}
-			if (uint64(eu) << hdr.extraChannels[i].DimShift) < uint64(up) {
+			totalECUp := uint64(eu) << hdr.extraChannels[i].DimShift
+			if totalECUp < uint64(up) {
 				return formatErr("frame", "extra channel effective upsampling less than colour upsampling")
+			}
+			if totalECUp > 8 {
+				return formatErr("frame", "extra channel effective upsampling exceeds 8")
 			}
 			if err := bw.writeU32(eu, 1, 0, 2, 0, 4, 0, 8, 0); err != nil {
 				return err
@@ -504,7 +532,7 @@ func extractLF(coeffs []float64, dctType int) []float64 {
 	return idct2D(scaled, info.coveredY, info.coveredX)
 }
 
-// applyInverseGaborish 在VarDCT编码前对三通道平面执行两次迭代逆Gaborish锐化以抵消解码滤波平滑
+// applyInverseGaborish 在VarDCT编码前对三通道平面执行多轮稳定迭代逆Gaborish锐化以抵消解码滤波平滑
 // 入参: planes 待原地锐化的三通道浮点平面, w 填充后平面宽度, h 填充后平面高度, rf 恢复滤波配置
 func applyInverseGaborish(planes [3][]float32, w, h int, rf RestorationFilter) {
 	if !rf.Gaborish || w <= 0 || h <= 0 {
@@ -527,9 +555,14 @@ func applyInverseGaborish(planes [3][]float32, w, h int, rf RestorationFilter) {
 		wc := invSum
 		wa := w1 * invSum
 		wd := w2 * invSum
+		minEig := min(wc-4.0*math.Abs(wa)+4.0*wd, wc-4.0*math.Abs(wd))
+		maxEig := wc + 4.0*math.Abs(wa) + 4.0*math.Abs(wd)
+		if minEig <= 0.05 || maxEig >= 1.95 {
+			continue
+		}
 		orig := planes[c]
 		copy(cur, orig)
-		for range 2 {
+		for range 6 {
 			for y := range h {
 				ym := mirrorCoord(y-1, h) * w
 				y0 := y * w
@@ -981,7 +1014,7 @@ func encodeVarDCTLFGroupStream(bw *bitWriter, vd *vardctFrameData, fh *frameHead
 			return err
 		}
 	}
-	if len(extraChans) > 0 {
+	if fh.flags&FlagUseLFFrame == 0 && len(extraChans) > 0 {
 		var lfSub []modularChannel
 		var lfQ []int32
 		for ci, ch := range extraChans {
@@ -1311,19 +1344,23 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 		baseHFMul = 8
 	}
 	gsFloat := math.Round(65536.0 * targetQ / float64(baseHFMul))
+	for gsFloat > 73728 && baseHFMul < 256 {
+		baseHFMul = min(int32(256), baseHFMul*2)
+		gsFloat = math.Round(65536.0 * targetQ / float64(baseHFMul))
+	}
 	if gsFloat < 1 {
 		gsFloat = 1
 	}
-	if gsFloat > 65535 {
-		gsFloat = 65535
+	if gsFloat > 73728 {
+		gsFloat = 73728
 	}
 	gs := uint32(gsFloat)
-	qlfFloat := math.Round(65536.0 / (float64(gs) * math.Max(0.2, dist)))
+	qlfFloat := math.Round(65536.0 / (float64(gs) * math.Max(0.05, dist)))
 	if qlfFloat < 1 {
 		qlfFloat = 1
 	}
-	if qlfFloat > 256 {
-		qlfFloat = 256
+	if qlfFloat > 65536 {
+		qlfFloat = 65536
 	}
 	qlf := uint32(qlfFloat)
 	lfDequant := [3]float32{1.0 / 4096.0, 1.0 / 512.0, 1.0 / 256.0}
@@ -1393,6 +1430,9 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 	oim := hdr.opsinMatrix
 	qbn := float64(oim.QuantBiasNumerator)
 	if vd.anySub {
+		if fh.restoration.Gaborish {
+			applyInverseGaborish(srcP, w, h, fh.restoration)
+		}
 		for i := range vd.blockMeta {
 			vd.blockMeta[i] = vardctBlockMeta{dctType: dct8x8, hfMul: baseHFMul, isStart: true}
 			vd.sharpness[i] = 4
@@ -1510,25 +1550,31 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 				}
 				dt := uint8(dct8x8)
 				cx, cy := 1, 1
+				rectVar := func(rx, ry int) float64 {
+					vy := blockRectVariance(padded[1], padW, bx*8, by*8, rx, ry)
+					vx := blockRectVariance(padded[0], padW, bx*8, by*8, rx, ry) * 6.0
+					vb := blockRectVariance(padded[2], padW, bx*8, by*8, rx, ry) * 1.5
+					return max(vy, max(vx, vb))
+				}
 				if effort >= 5 {
 					switch {
-					case effort >= 8 && isFreeRect(bx, by, 8, 8) && blockRectVariance(padded[1], padW, bx*8, by*8, 64, 64) < 0.00004*dist:
+					case effort >= 8 && isFreeRect(bx, by, 8, 8) && rectVar(64, 64) < 0.00004*dist:
 						dt, cx, cy = dct64x64, 8, 8
-					case isFreeRect(bx, by, 4, 4) && blockRectVariance(padded[1], padW, bx*8, by*8, 32, 32) < 0.00015*dist:
+					case isFreeRect(bx, by, 4, 4) && rectVar(32, 32) < 0.00015*dist:
 						dt, cx, cy = dct32x32, 4, 4
-					case effort >= 7 && isFreeRect(bx, by, 4, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 32, 16) < 0.00025*dist:
+					case effort >= 7 && isFreeRect(bx, by, 4, 2) && rectVar(32, 16) < 0.00025*dist:
 						dt, cx, cy = dct16x32, 4, 2
-					case effort >= 7 && isFreeRect(bx, by, 2, 4) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 32) < 0.00025*dist:
+					case effort >= 7 && isFreeRect(bx, by, 2, 4) && rectVar(16, 32) < 0.00025*dist:
 						dt, cx, cy = dct32x16, 2, 4
-					case isFreeRect(bx, by, 2, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 16) < 0.0006*dist:
+					case isFreeRect(bx, by, 2, 2) && rectVar(16, 16) < 0.0006*dist:
 						dt, cx, cy = dct16x16, 2, 2
-					case effort >= 7 && isFreeRect(bx, by, 2, 1) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 8) < 0.0008*dist:
+					case effort >= 7 && isFreeRect(bx, by, 2, 1) && rectVar(16, 8) < 0.0008*dist:
 						dt, cx, cy = dct8x16, 2, 1
-					case effort >= 7 && isFreeRect(bx, by, 1, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 8, 16) < 0.0008*dist:
+					case effort >= 7 && isFreeRect(bx, by, 1, 2) && rectVar(8, 16) < 0.0008*dist:
 						dt, cx, cy = dct16x8, 1, 2
 					}
 				}
-				v8 := blockRectVariance(padded[1], padW, bx*8, by*8, cx*8, cy*8)
+				v8 := rectVar(cx*8, cy*8)
 				if dt == dct8x8 && effort >= 8 && v8 > 0.04 {
 					vt := blockRectVariance(padded[1], padW, bx*8, by*8, 8, 4)
 					vb := blockRectVariance(padded[1], padW, bx*8, by*8+4, 8, 4)
@@ -1561,14 +1607,20 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 					}
 				}
 				mul := baseHFMul
-				if v8 > 0.015 {
-					mul = max(int32(1), int32(math.Round(float64(baseHFMul)*0.75)))
+				if v8 > 0.08 {
+					mul = min(int32(256), int32(math.Round(float64(baseHFMul)*1.15)))
+				} else if v8 > 0.015 {
+					mul = max(int32(1), int32(math.Round(float64(baseHFMul)*0.85)))
 				} else if v8 < 0.0004 {
 					mul = min(int32(256), int32(math.Round(float64(baseHFMul)*1.2)))
 				}
 				sh := int32(4)
-				if v8 > 0.008 {
+				if v8 > 0.06 {
+					sh = 0
+				} else if v8 > 0.015 {
 					sh = 2
+				} else if v8 > 0.004 {
+					sh = 3
 				} else if v8 < 0.0005 {
 					sh = 6
 				}
@@ -1784,9 +1836,9 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 }
 
 // encodeModularLFFrame 从VarDCT低频平面构造并编码指定级别的独立Modular低频参考帧比特流
-// 入参: ctx 控制取消的Context, vd 来源VarDCT数据结构, hdr 码流头, lfLevel 目标LF帧级别（1或2）, workers 并发工作Goroutine数量
+// 入参: ctx 控制取消的Context, vd 来源VarDCT数据结构, srcRaster 源光栅（用于下采样扩展通道）, hdr 码流头, lfLevel 目标LF帧级别（1或2）, workers 并发工作Goroutine数量
 // 返回: []byte 完整独立Modular LF帧字节切片, error 编码错误
-func encodeModularLFFrame(ctx context.Context, vd *vardctFrameData, hdr *codestreamHeader, lfLevel uint8, workers int) ([]byte, error) {
+func encodeModularLFFrame(ctx context.Context, vd *vardctFrameData, srcRaster *Raster, hdr *codestreamHeader, lfLevel uint8, workers int) ([]byte, error) {
 	lfFH := &frameHeader{
 		frameType:      FrameLF,
 		encoding:       EncodingModular,
@@ -1838,11 +1890,24 @@ func encodeModularLFFrame(ctx context.Context, vd *vardctFrameData, hdr *codestr
 		{w: cw, h: ch, data: xData},
 		{w: cw, h: ch, data: bData},
 	}
-	for _, ec := range hdr.extraChannels {
+	for e, ec := range hdr.extraChannels {
 		ds := int(ec.DimShift)
 		ew := (cw + (1 << ds) - 1) >> ds
 		eh := (ch + (1 << ds) - 1) >> ds
-		chans = append(chans, modularChannel{w: ew, h: eh, hshift: ds, vshift: ds, data: make([]int32, ew*eh)})
+		ed := make([]int32, ew*eh)
+		if srcRaster != nil && srcRaster.ColorChannels+e < len(srcRaster.Planes) && srcRaster.Width > 0 && srcRaster.Height > 0 {
+			srcP := srcRaster.Planes[srcRaster.ColorChannels+e]
+			if len(srcP) >= srcRaster.Width*srcRaster.Height {
+				for y := range eh {
+					sy := min(y*srcRaster.Height/max(1, eh), srcRaster.Height-1)
+					for x := range ew {
+						sx := min(x*srcRaster.Width/max(1, ew), srcRaster.Width-1)
+						ed[y*ew+x] = floatToModularInt(srcP[sy*srcRaster.Width+sx], ec.BitDepth)
+					}
+				}
+			}
+		}
+		chans = append(chans, modularChannel{w: ew, h: eh, hshift: ds, vshift: ds, data: ed})
 	}
 	cfg := modularEncodeConfig{predictor: 5, useANS: true}
 	sections, err := encodeModularFrameSections(ctx, chans, cfg, lfFH, hdr, nil, workers)
@@ -1867,11 +1932,11 @@ func encodeModularLFFrame(ctx context.Context, vd *vardctFrameData, hdr *codestr
 }
 
 // encodeLFFramesFromVarDCT 按指定级数（1或2）生成独立低频参考帧序列，2级时依次输出lfLevel=2与lfLevel=1递归LF帧
-// 入参: ctx 控制取消的Context, vd 主帧VarDCT数据结构, hdr 码流头, opts 主帧编码选项, dcLevel 渐进低频参考帧级数（1或2）
+// 入参: ctx 控制取消的Context, vd 主帧VarDCT数据结构, srcRaster 主帧源光栅, hdr 码流头, opts 主帧编码选项, dcLevel 渐进低频参考帧级数（1或2）
 // 返回: [][]byte 按码流写入顺序排列的LF帧字节切片列表, error 编码错误
-func encodeLFFramesFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *codestreamHeader, opts EncodeOptions, dcLevel int) ([][]byte, error) {
+func encodeLFFramesFromVarDCT(ctx context.Context, vd *vardctFrameData, srcRaster *Raster, hdr *codestreamHeader, opts EncodeOptions, dcLevel int) ([][]byte, error) {
 	if dcLevel <= 1 || ((hdr.width+7)/8 <= 8 && (hdr.height+7)/8 <= 8) {
-		b, err := encodeModularLFFrame(ctx, vd, hdr, 1, opts.Workers)
+		b, err := encodeModularLFFrame(ctx, vd, srcRaster, hdr, 1, opts.Workers)
 		if err != nil {
 			return nil, err
 		}
@@ -1910,7 +1975,20 @@ func encodeLFFramesFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *cod
 		planes[c] = p
 	}
 	for e := range hdr.extraChannels {
-		planes[3+e] = make([]float32, lf1W*lf1H)
+		ep := make([]float32, lf1W*lf1H)
+		if srcRaster != nil && srcRaster.ColorChannels+e < len(srcRaster.Planes) && srcRaster.Width > 0 && srcRaster.Height > 0 {
+			srcP := srcRaster.Planes[srcRaster.ColorChannels+e]
+			if len(srcP) >= srcRaster.Width*srcRaster.Height {
+				for y := range lf1H {
+					sy := min(y*srcRaster.Height/max(1, lf1H), srcRaster.Height-1)
+					for x := range lf1W {
+						sx := min(x*srcRaster.Width/max(1, lf1W), srcRaster.Width-1)
+						ep[y*lf1W+x] = srcP[sy*srcRaster.Width+sx]
+					}
+				}
+			}
+		}
+		planes[3+e] = ep
 	}
 	lf1Raster := &Raster{
 		Width:         lf1W,
@@ -1941,7 +2019,7 @@ func encodeLFFramesFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *cod
 	if err != nil {
 		return nil, err
 	}
-	lf2Bytes, err := encodeModularLFFrame(ctx, vd1, hdr, 2, opts.Workers)
+	lf2Bytes, err := encodeModularLFFrame(ctx, vd1, lf1Raster, hdr, 2, opts.Workers)
 	if err != nil {
 		return nil, err
 	}

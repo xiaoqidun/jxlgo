@@ -14,7 +14,10 @@
 
 package jxlgo
 
-import "math"
+import (
+	"math"
+	"unicode/utf8"
+)
 
 // frameHeader 保存解码后的JXL帧头全部控制字段与派生状态标志
 type frameHeader struct {
@@ -349,6 +352,9 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 		return nil, err
 	}
 	fh.frameType = FrameType(ft)
+	if isPreview && fh.frameType != FrameRegular {
+		return nil, formatErr("frame", "preview frame must be regular")
+	}
 	enc, err := br.readBits(1)
 	if err != nil {
 		return nil, err
@@ -368,9 +374,6 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 	if fh.flags&^validFrameFlags != 0 {
 		return nil, unsupportedErr("frame", "unsupported frame flags")
 	}
-	if !hdr.xybEncoded && (fh.flags&(FlagNoise|FlagSplines)) != 0 {
-		return nil, formatErr("frame", "noise and splines require XYB encoding")
-	}
 	if fh.frameType == FrameLF && (fh.flags&(FlagNoise|FlagPatches|FlagSplines)) != 0 {
 		return nil, formatErr("frame", "LF frame forbids noise, patches and splines")
 	}
@@ -387,6 +390,11 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 				return nil, err
 			}
 			fh.jpegUpsampling[i] = uint8(ju)
+		}
+		if fh.encoding == EncodingVarDCT && fh.flags&FlagSkipAdaptiveLFSmoothing == 0 {
+			if _, _, anySub := computeVarDCTChannelShifts(fh); anySub {
+				return nil, formatErr("frame", "chroma subsampling forbids adaptive LF smoothing")
+			}
 		}
 	}
 	if (fh.flags & FlagUseLFFrame) == 0 {
@@ -556,6 +564,9 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 			}
 			nb[i] = byte(v)
 		}
+		if !utf8.Valid(nb) {
+			return nil, formatErr("frame", "invalid UTF-8 frame name")
+		}
 		fh.name = string(nb)
 	}
 	fh.restoration, err = readRestorationFilter(br, fh.encoding)
@@ -648,21 +659,37 @@ func readPermutation(br *bitReader, ed *entropyDecoder, size, skip int) ([]int, 
 		if err != nil {
 			return nil, err
 		}
-		if int(v) >= size-i {
+		if uint64(v) >= uint64(size-i) {
 			return nil, formatErr("toc", "lehmer code out of range")
 		}
 		lehmer[i] = int(v)
 	}
-	temp := make([]int, size)
-	for i := range size {
-		temp[i] = i
+	bit := make([]int, size+1)
+	for i := 1; i <= size; i++ {
+		bit[i]++
+		if p := i + (i & -i); p <= size {
+			bit[p] += bit[i]
+		}
+	}
+	maxBit := 1
+	for maxBit<<1 <= size {
+		maxBit <<= 1
 	}
 	perm := make([]int, size)
 	for i := range size {
-		idx := lehmer[i]
-		perm[i] = temp[idx]
-		copy(temp[idx:], temp[idx+1:])
-		temp = temp[:len(temp)-1]
+		target := lehmer[i]
+		pos := 0
+		for step := maxBit; step > 0; step >>= 1 {
+			next := pos + step
+			if next <= size && bit[next] <= target {
+				target -= bit[next]
+				pos = next
+			}
+		}
+		perm[i] = pos
+		for j := pos + 1; j <= size; j += j & -j {
+			bit[j]--
+		}
 	}
 	return perm, nil
 }

@@ -174,6 +174,7 @@ type parsedJPEG struct {
 	xmpAppIdxs     []int
 	exifs          [][]byte
 	xmls           [][]byte
+	jumbfs         [][]byte
 }
 
 // ReconstructJPEG 从包含jbrd盒的JXL容器比特级无损重建原始JPEG并写入w
@@ -538,7 +539,7 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 	}
 	var jbrdBytes []byte
 	if o.SkipReconstruction {
-		if len(outExifs) == 0 && len(outXMLs) == 0 && len(o.ExtraBoxes) == 0 && o.PartialCodestreamSize <= 0 && level == 5 {
+		if len(outExifs) == 0 && len(outXMLs) == 0 && len(pj.jumbfs) == 0 && len(o.ExtraBoxes) == 0 && o.PartialCodestreamSize <= 0 && level == 5 {
 			_, err = w.Write(csBytes)
 			return err
 		}
@@ -548,7 +549,7 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 			return err
 		}
 	}
-	container, err := buildContainer(csBytes, level, nil, 0, nil, outExifs, outXMLs, nil, nil, nil, jbrdBytes, o.ExtraBoxes, o.CompressMeta, o.BrotliEffort, o.PartialCodestreamSize, headerLen)
+	container, err := buildContainer(csBytes, level, nil, 0, nil, outExifs, outXMLs, pj.jumbfs, nil, nil, jbrdBytes, o.ExtraBoxes, o.CompressMeta, o.BrotliEffort, o.PartialCodestreamSize, headerLen)
 	if err != nil {
 		return err
 	}
@@ -687,7 +688,7 @@ func parseJBRD(raw []byte, limits Limits) (*jbrdData, error) {
 		if m == 0xD9 {
 			break
 		}
-		if len(jd.markers) > 1<<20 {
+		if len(jd.markers) > 16384 {
 			return nil, formatErr("jbrd", "too many markers")
 		}
 	}
@@ -864,7 +865,7 @@ func parseJBRD(raw []byte, limits Limits) (*jbrdData, error) {
 					return nil, formatErr("jbrd", "missing huffman sentinel symbol 256")
 				}
 			} else {
-				if v >= 256 || seen[v] {
+				if v >= 256 || seen[v] || (!hc.isAC && v >= 12) {
 					return nil, formatErr("jbrd", "invalid or duplicate huffman symbol")
 				}
 				seen[v] = true
@@ -981,12 +982,15 @@ func parseJBRD(raw []byte, limits Limits) (*jbrdData, error) {
 			if err != nil {
 				return nil, err
 			}
+			if nr > 4 {
+				return nil, formatErr("jbrd", "extra zero runs exceed 4")
+			}
 			d, err := br.readU32(0, 0, 1, 3, 9, 5, 41, 28)
 			if err != nil {
 				return nil, err
 			}
 			next := lastEZ + 1 + int64(d)
-			if next > 0xffffffff {
+			if next > 3<<26 {
 				return nil, formatErr("jbrd", "extra zero run block index overflow")
 			}
 			ezr = append(ezr, jbrdExtraZeroRun{numRuns: nr, blockIdx: uint32(next)})
@@ -1448,7 +1452,7 @@ func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHe
 	}
 	var globalTree *maTree
 	if hasGlobalTree {
-		globalTree, err = decodeMATree(lfGlobalBR)
+		globalTree, err = decodeMATree(lfGlobalBR, 1<<22)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1459,7 +1463,7 @@ func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHe
 	}
 	vd := initVarDCTFrameData(fh, lfDequant, q, bctx, corr)
 	if singleSection {
-		if err := decodeVarDCTLFGroup(sharedBR, vd, gmod, globalTree, fh, hdr, 0, numLFGroups); err != nil {
+		if err := decodeVarDCTLFGroup(sharedBR, vd, gmod, globalTree, fh, 0, numLFGroups); err != nil {
 			return nil, nil, err
 		}
 		dm, err := readDequantMatrices(sharedBR, globalTree, numLFGroups)
@@ -1489,7 +1493,7 @@ func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHe
 				return nil, nil, err
 			}
 			lbr := getBR(1 + lfg)
-			if err := decodeVarDCTLFGroup(lbr, vd, gmod, globalTree, fh, hdr, lfg, numLFGroups); err != nil {
+			if err := decodeVarDCTLFGroup(lbr, vd, gmod, globalTree, fh, lfg, numLFGroups); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -1662,10 +1666,10 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 			for bx := range bw {
 				bi := by*bw + bx
 				dcVal := vd.lfQuant[jxlCh][bi] - dcOffset
-				if useCfL && fh.doYCbCr && lfCorr != 0 && compQRaw[c][0] > 0 {
+				if useCfL && lfCorr != 0 && compQRaw[c][0] > 0 {
 					dcVal += int32(math.Round(float64(vd.lfQuant[1][bi]) * lfCorr * float64(qRawY[0]) / float64(compQRaw[c][0])))
 				}
-				if dcVal < -4095 || dcVal > 4095 {
+				if dcVal < -2047 || dcVal > 2047 {
 					return nil, formatErr("jbrd", "reconstructed JPEG DC coefficient out of range")
 				}
 				blks[bi][0] = dcVal
@@ -1970,6 +1974,9 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 	if appIdx != len(jd.appMarkers) || appDataIdx != len(jd.appData) || comIdx != len(jd.comData) ||
 		interIdx != len(jd.intermarkerData) || qtIdx != len(jd.quantTables) || huffIdx != len(jd.huffCodes) || scanIdx != len(jd.scans) {
 		return nil, formatErr("jbrd", "unconsumed jbrd metadata entries")
+	}
+	if bw.hasPadding && bw.padPos != len(bw.padBits) {
+		return nil, formatErr("jbrd", "unconsumed JPEG padding bits")
 	}
 	return out.Bytes(), nil
 }
@@ -2542,6 +2549,8 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 	}
 	jd := &jbrdData{}
 	pj := &parsedJPEG{jd: jd, iccChunks: make(map[int][]byte)}
+	app11Parts := make(map[uint16]map[uint32][]byte)
+	var app11Order []uint16
 	var dcDec [4]jpegHuffDecTable
 	var acDec [4]jpegHuffDecTable
 	var definedQT [4]bool
@@ -2884,6 +2893,16 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			} else if m == 0xE1 && len(segBody) > 29 && string(segBody[:29]) == "http://ns.adobe.com/xap/1.0/\x00" {
 				pj.xmpAppIdxs = append(pj.xmpAppIdxs, appIdx)
 				pj.xmls = append(pj.xmls, append([]byte(nil), segBody[29:]...))
+			} else if m == 0xEB && len(segBody) > 8 && segBody[0] == 'J' && segBody[1] == 'P' {
+				en := binary.BigEndian.Uint16(segBody[2:4])
+				seq := binary.BigEndian.Uint32(segBody[4:8])
+				if seq >= 1 {
+					if app11Parts[en] == nil {
+						app11Order = append(app11Order, en)
+						app11Parts[en] = make(map[uint32][]byte)
+					}
+					app11Parts[en][seq] = append([]byte(nil), segBody[8:]...)
+				}
 			}
 			pos += segLen
 		case m == 0xFE:
@@ -3008,6 +3027,36 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 	if anyZeroPad {
 		jd.hasPadding = true
 		jd.paddingBits = allPadBits
+	}
+	for _, en := range app11Order {
+		parts := app11Parts[en]
+		var buf bytes.Buffer
+		isJumb := false
+		for seq := uint32(1); ; seq++ {
+			seg, ok := parts[seq]
+			if !ok {
+				break
+			}
+			if len(seg) < 8 || string(seg[4:8]) != "jumb" {
+				if seq == 1 {
+					break
+				}
+				buf.Write(seg)
+				continue
+			}
+			isJumb = true
+			rawSz := binary.BigEndian.Uint32(seg[:4])
+			hdrLen := 8
+			if rawSz == 1 && len(seg) >= 16 {
+				hdrLen = 16
+			}
+			if len(seg) > hdrLen {
+				buf.Write(seg[hdrLen:])
+			}
+		}
+		if isJumb && buf.Len() > 0 {
+			pj.jumbfs = append(pj.jumbfs, append([]byte(nil), buf.Bytes()...))
+		}
 	}
 	return pj, nil
 }

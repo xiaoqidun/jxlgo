@@ -946,8 +946,11 @@ func readHFPass(br *bitReader, numPresets, numBlockCtx int) (hfPassData, error) 
 			return hp, err
 		}
 	}
-	numDist := 495 * numPresets * numBlockCtx
-	hp.ed, err = newEntropyDecoder(br, numDist)
+	numDist64 := uint64(495) * uint64(numPresets) * uint64(numBlockCtx)
+	if numDist64 > 1<<24 {
+		return hp, formatErr("vardct", "HF pass context count exceeds limit")
+	}
+	hp.ed, err = newEntropyDecoder(br, int(numDist64))
 	if err != nil {
 		return hp, err
 	}
@@ -1034,9 +1037,9 @@ func initVarDCTFrameData(fh *frameHeader, lfDequant [3]float32, q vardctQuantize
 }
 
 // decodeVarDCTLFGroup 解码单个VarDCT低频组的直流系数、关联Modular通道及高频块元数据
-// 入参: br 低频组位流读取器, vd VarDCT帧数据结构, gmod 全局Modular图像, globalTree 全局Modular决策树, fh 当前帧头, hdr 码流头, lfGroupIdx 当前低频组索引, numLFGroups 低频组总数
+// 入参: br 低频组位流读取器, vd VarDCT帧数据结构, gmod 全局Modular图像, globalTree 全局Modular决策树, fh 当前帧头, lfGroupIdx 当前低频组索引, numLFGroups 低频组总数
 // 返回: error 解码或布局校验错误
-func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage, globalTree *maTree, fh *frameHeader, hdr *codestreamHeader, lfGroupIdx, numLFGroups int) error {
+func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage, globalTree *maTree, fh *frameHeader, lfGroupIdx, numLFGroups int) error {
 	codedW, codedH := fh.codedSize()
 	lfgd := fh.groupDim() * 8
 	lfx := (codedW + lfgd - 1) / lfgd
@@ -1070,7 +1073,7 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 			ch := lfbh >> vd.chanVShift[c]
 			chans[k] = modularChannel{w: cw, h: ch, hshift: vd.chanHShift[c], vshift: vd.chanVShift[c]}
 		}
-		mi := &modularImage{channels: chans, wp: defaultWPParams(), bitDepth: int(hdr.bitDepth.BitsPerSample)}
+		mi := &modularImage{channels: chans, wp: defaultWPParams(), bitDepth: 8}
 		if err := decodeModularSubstream(br, mi, globalTree, 1+lfGroupIdx, 0, true); err != nil {
 			return err
 		}
@@ -1142,7 +1145,7 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 			{w: bwRaw, h: bhRaw},
 		},
 		wp:       defaultWPParams(),
-		bitDepth: int(hdr.bitDepth.BitsPerSample),
+		bitDepth: 8,
 	}
 	if err := decodeModularSubstream(br, hfMeta, globalTree, 1+2*numLFGroups+lfGroupIdx, 0, true); err != nil {
 		return err
@@ -1234,7 +1237,7 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 // applyAdaptiveLFSmoothing 对VarDCT解码后的低频平面执行自适应平滑滤波以抑制块间条带
 // 入参: vd VarDCT帧数据结构, fh 当前帧头
 func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
-	if fh.flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) != 0 {
+	if fh.flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) != 0 || vd.anySub {
 		return
 	}
 	invScale := 65536.0 / (float64(vd.quantizer.globalScale) * float64(vd.quantizer.quantLF))
@@ -1250,33 +1253,6 @@ func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
 		wAdj    = 0.20345139757231578
 		wDiag   = 0.0334829185968739
 	)
-	if vd.anySub {
-		for c := range 3 {
-			w, h := vd.lfBlocksW[c], vd.lfBlocksH[c]
-			if w < 3 || h < 3 {
-				continue
-			}
-			src := vd.lfPlanes[c]
-			dst := make([]float64, w*h)
-			copy(dst, src)
-			for y := 1; y < h-1; y++ {
-				for x := 1; x < w-1; x++ {
-					idx := y*w + x
-					s := src[idx]
-					adj := src[idx-1] + src[idx+1] + src[idx-w] + src[idx+w]
-					diag := src[idx-w-1] + src[idx-w+1] + src[idx+w-1] + src[idx+w+1]
-					wa := wCenter*s + wAdj*adj + wDiag*diag
-					gap := max(0.5, math.Abs(wa-s)*invDC[c])
-					f := 3.0 - 4.0*gap
-					if f > 0 {
-						dst[idx] = (wa-s)*f + s
-					}
-				}
-			}
-			vd.lfPlanes[c] = dst
-		}
-		return
-	}
 	w, h := vd.lfBlocksW[0], vd.lfBlocksH[0]
 	if w < 3 || h < 3 {
 		return

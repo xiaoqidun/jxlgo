@@ -257,6 +257,20 @@ func (d *Decoder) DecodeAll(ctx context.Context) (*Animation, error) {
 	return &Animation{Info: info, Frames: frames}, nil
 }
 
+// DecodeInto 解码主图像并按目标像素格式与步长直接打包写入交错像素缓冲dst
+// 入参: ctx 用于取消控制的Context, dst 目标交错像素缓冲（Data为空时自动分配）
+// 返回: error 解码或缓冲参数错误
+func (d *Decoder) DecodeInto(ctx context.Context, dst *PixelBuffer) error {
+	if dst == nil {
+		return formatErr("decoder", "nil pixel buffer")
+	}
+	r, err := d.DecodeRaster(ctx)
+	if err != nil {
+		return err
+	}
+	return r.PackTo(dst)
+}
+
 // DecodeRaster 解码主图像（首帧或合成静态图）并返回高精度Raster
 // 入参: ctx 用于取消控制的Context
 // 返回: *Raster 主图像光栅数据, error 解码器已关闭或解码错误
@@ -569,7 +583,7 @@ func (d *Decoder) DecodePreview(ctx context.Context) (*Raster, error) {
 	if err != nil {
 		return nil, err
 	}
-	if pfh.frameType != FrameRegular && pfh.frameType != FrameSkipProgressive {
+	if pfh.frameType != FrameRegular {
 		return nil, formatErr("frame", "preview frame must be regular")
 	}
 	prevHdr := *hdr
@@ -1269,18 +1283,24 @@ func resolveMaxPasses(fh *frameHeader, opts DecodeOptions, isVarDCT bool) int {
 		maxPasses = opts.MaxPasses
 	}
 	if opts.Downsampling > 1 && maxPasses > 0 {
-		matched := false
+		hasDS8 := false
+		firstMatch := -1
 		for i := range int(fh.passes.NumDS) {
-			if fh.passes.Downsample[i] >= opts.Downsampling {
-				tp := int(fh.passes.LastPass[i]) + 1
-				if tp < maxPasses {
-					maxPasses = tp
-				}
-				matched = true
+			ds := fh.passes.Downsample[i]
+			if ds >= 8 {
+				hasDS8 = true
+			}
+			if ds <= opts.Downsampling && firstMatch < 0 {
+				firstMatch = i
 			}
 		}
-		if !matched && isVarDCT && opts.Downsampling >= 8 {
+		if isVarDCT && opts.Downsampling >= 8 && !hasDS8 {
 			maxPasses = 0
+		} else if firstMatch >= 0 {
+			tp := int(fh.passes.LastPass[firstMatch]) + 1
+			if tp < maxPasses {
+				maxPasses = tp
+			}
 		}
 	}
 	return maxPasses
@@ -1369,7 +1389,7 @@ func decodeSingleFrame(
 		}
 	}
 	if fh.flags&FlagSplines != 0 {
-		splines, err = decodeSplines(lfGlobalBR, opts.Limits)
+		splines, err = decodeSplines(lfGlobalBR, hdr, opts.Limits)
 		if err != nil {
 			return nil, err
 		}
@@ -1413,7 +1433,7 @@ func decodeSingleFrame(
 	}
 	var globalTree *maTree
 	if hasGlobalTree {
-		globalTree, err = decodeMATree(lfGlobalBR)
+		globalTree, err = decodeMATree(lfGlobalBR, 1<<22)
 		if err != nil {
 			return nil, err
 		}
@@ -1563,7 +1583,7 @@ func decodeSingleFrame(
 	}
 	if singleSection {
 		if vd != nil {
-			if err := decodeVarDCTLFGroup(sharedBR, vd, gmod, globalTree, fh, hdr, 0, numLFGroups); err != nil {
+			if err := decodeVarDCTLFGroup(sharedBR, vd, gmod, globalTree, fh, 0, numLFGroups); err != nil {
 				return nil, err
 			}
 			applyAdaptiveLFSmoothing(vd, fh)
@@ -1607,7 +1627,7 @@ func decodeSingleFrame(
 			}
 			lbr := getBR(1 + lfg)
 			if vd != nil {
-				if err := decodeVarDCTLFGroup(lbr, vd, gmod, globalTree, fh, hdr, lfg, numLFGroups); err != nil {
+				if err := decodeVarDCTLFGroup(lbr, vd, gmod, globalTree, fh, lfg, numLFGroups); err != nil {
 					if opts.AllowPartialFiles {
 						continue
 					}
@@ -1847,20 +1867,11 @@ func decodeSingleFrame(
 		applyJPEGUpsampling(planes, ws, hs, fh.jpegUpsampling, codedW, codedH)
 	}
 	if fh.restoration.Gaborish || fh.restoration.EPFIters > 0 {
-		if numColor == 3 {
-			applyGaborish(planes[:3], codedW, codedH, fh.restoration)
-			if vd != nil {
-				applyEPF(planes[:3], codedW, codedH, fh.restoration, true, vd.sigmaMap, vd.blocksW)
-			} else {
-				applyEPF(planes[:3], codedW, codedH, fh.restoration, false, nil, 0)
-			}
-		} else if numColor == 1 {
-			c0 := append([]float32(nil), planes[0]...)
-			c2 := append([]float32(nil), planes[0]...)
-			tri := [][]float32{c0, planes[0], c2}
-			applyGaborish(tri, codedW, codedH, fh.restoration)
-			applyEPF(tri, codedW, codedH, fh.restoration, false, nil, 0)
-			planes[0] = tri[1]
+		applyGaborish(planes[:numColor], codedW, codedH, fh.restoration)
+		if vd != nil && numColor == 3 {
+			applyEPF(planes[:3], codedW, codedH, fh.restoration, true, vd.sigmaMap, vd.blocksW)
+		} else {
+			applyEPF(planes[:numColor], codedW, codedH, fh.restoration, false, nil, 0)
 		}
 	}
 	if fh.lfLevel > 0 {
@@ -1883,7 +1894,7 @@ func decodeSingleFrame(
 				return nil, err
 			}
 		}
-		if splines != nil && hdr.xybEncoded {
+		if splines != nil && numColor == 3 {
 			renderSplines(planes, frameW, frameH, splines)
 		}
 	} else {
@@ -1892,7 +1903,7 @@ func decodeSingleFrame(
 				return nil, err
 			}
 		}
-		if splines != nil && hdr.xybEncoded {
+		if splines != nil && numColor == 3 {
 			renderSplines(planes, codedW, codedH, splines)
 		}
 		for c := range numColor {
@@ -1908,7 +1919,7 @@ func decodeSingleFrame(
 			}
 		}
 	}
-	if fh.flags&FlagNoise != 0 && hdr.xybEncoded {
+	if fh.flags&FlagNoise != 0 && numColor == 3 {
 		renderNoise(planes, frameW, frameH, fh.groupDim(), noise, st.visFrameIdx, st.invisFrameIdx, baseCorrX, baseCorrB)
 	}
 	if fh.saveBeforeCT && (fh.frameType == FrameReferenceOnly || fh.canReference) {
@@ -2023,7 +2034,24 @@ func decodeSingleFrame(
 		canvas, outCE, outICC, outColorCh, cmsUsed = convertOutputColorSpace(canvas, isLinear, hdr, opts.OutputColorEncoding, opts.OutputICCProfile, opts.DisplayNits, opts.CMS, outColorCh)
 		rawIntPlanes = nil
 		dstIsCMYK := len(outICC) >= 20 && string(outICC[16:20]) == "CMYK"
-		if cmsUsed && !dstIsCMYK {
+		if cmsUsed && dstIsCMYK && len(canvas) == 4+len(outExtra) {
+			bi := -1
+			for e, ec := range outExtra {
+				if ec.Type == ExtraChannelBlack {
+					bi = e
+					break
+				}
+			}
+			if bi >= 0 {
+				repacked := make([][]float32, 3+len(outExtra))
+				copy(repacked[:3], canvas[:3])
+				copy(repacked[3:], canvas[4:])
+				repacked[3+bi] = canvas[3]
+				canvas = repacked
+			} else {
+				outExtra = append([]ExtraChannelInfo{{Type: ExtraChannelBlack, BitDepth: hdr.bitDepth}}, outExtra...)
+			}
+		} else if cmsUsed && !dstIsCMYK {
 			blackCount := 0
 			for _, ec := range outExtra {
 				if ec.Type == ExtraChannelBlack {

@@ -15,7 +15,10 @@
 // Package jxlgo 高性能、全功能、纯 Go 语言 JXL 图像编解码库
 package jxlgo
 
-import "image"
+import (
+	"encoding/binary"
+	"image"
+)
 
 const (
 	// FormatUnknown 表示未知封装格式
@@ -191,6 +194,45 @@ const (
 	ChromaSubsampling420 ChromaSubsampling = 4
 )
 
+const (
+	// SampleUint8 表示8位无符号整数像素样本
+	SampleUint8 SampleType = iota
+	// SampleUint16 表示16位无符号整数像素样本
+	SampleUint16
+	// SampleFloat16 表示IEEE754半精度16位浮点像素样本
+	SampleFloat16
+	// SampleFloat32 表示IEEE754单精度32位浮点像素样本
+	SampleFloat32
+)
+
+const (
+	// PixelGray 表示单通道灰度交错布局
+	PixelGray PixelLayout = iota
+	// PixelGrayAlpha 表示灰度加透明度双通道交错布局
+	PixelGrayAlpha
+	// PixelRGB 表示红绿蓝三通道交错布局
+	PixelRGB
+	// PixelRGBA 表示红绿蓝加透明度四通道交错布局
+	PixelRGBA
+	// PixelBGR 表示蓝绿红三通道交错布局
+	PixelBGR
+	// PixelBGRA 表示蓝绿红加透明度四通道交错布局
+	PixelBGRA
+	// PixelCMYK 表示青品黄黑四通道交错布局
+	PixelCMYK
+)
+
+const (
+	// StreamNeedMoreInput 表示增量流式解码器需要更多输入字节
+	StreamNeedMoreInput StreamStatus = iota
+	// StreamBasicInfo 表示已解析出图像基础元信息与容器头
+	StreamBasicInfo
+	// StreamProgressive 表示已有可用的渐进低分辨率或部分解码画面
+	StreamProgressive
+	// StreamComplete 表示完整图像已解码就绪
+	StreamComplete
+)
+
 // Format 表示JXL封装格式
 type Format uint8
 
@@ -232,6 +274,15 @@ type UpsamplingMode uint8
 
 // ChromaSubsampling 表示非JPEG光栅编码时的YCbCr色度子采样模式
 type ChromaSubsampling uint8
+
+// SampleType 表示交错像素缓冲的通道数值存储类型
+type SampleType uint8
+
+// PixelLayout 表示交错像素缓冲的通道排列布局
+type PixelLayout uint8
+
+// StreamStatus 表示增量推送流式解码器的当前状态
+type StreamStatus uint8
 
 // XYChromaticity 表示CIE xy色度坐标
 type XYChromaticity struct {
@@ -391,9 +442,11 @@ type GainMapMetadata struct {
 	AltOffset         [3]float64
 }
 
-// ColorManagementSystem 定义外部色彩管理系统转换接口，用于处理CLUT或CMYK等复杂ICC配置
-// Transform将输入通道平面（前numColor个为主色通道）从源色彩配置转换至目标色彩配置，返回转换后的平面切片及是否完成转换
+// ColorManagementSystem 定义外部或内置色彩管理系统转换接口，用于处理CLUT或CMYK等复杂ICC配置
 type ColorManagementSystem interface {
+	// Transform将输入通道平面（前numColor个为主色通道）从源色彩配置转换至目标色彩配置
+	// 入参: srcCE 源色彩编码, srcICC 源ICC配置字节, dstCE 目标色彩编码, dstICC 目标ICC配置字节, planes 输入通道平面切片, numColor 源主色通道数
+	// 返回: [][]float32 转换后的通道平面切片, bool 是否成功完成色彩转换
 	Transform(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncoding, dstICC []byte, planes [][]float32, numColor int) ([][]float32, bool)
 }
 
@@ -614,4 +667,41 @@ type Frame struct {
 type Animation struct {
 	Info   Info
 	Frames []Frame
+}
+
+// PixelFormat 描述交错像素缓冲的样本类型、通道布局、字节序与预乘Alpha约定
+// ByteOrder为nil时默认采用binary.LittleEndian，Premultiplied仅在含Alpha通道布局中生效
+type PixelFormat struct {
+	SampleType    SampleType
+	Layout        PixelLayout
+	ByteOrder     binary.ByteOrder
+	Premultiplied bool
+}
+
+// PixelBuffer 表示紧凑或自定义行步长的交错像素缓冲区
+// Stride为每行字节数（零值自动按Width与单像素字节数计算），Data为空时PackTo会自动分配，ColorEncoding与ICCProfile供编码输入携带色彩描述
+type PixelBuffer struct {
+	Format        PixelFormat
+	Width         int
+	Height        int
+	Stride        int
+	Data          []byte
+	ColorEncoding *ColorEncoding
+	ICCProfile    []byte
+}
+
+// GainMapEncodeOptions 指定从SDR与HDR光栅自动生成ISO/IEC 21496-1增益图的编码配置
+// MultiChannel启用三通道彩色增益图，UseBaseColorSpace指定在基底色域计算增益，Downsample指定增益图下采样倍率（0或1表示全分辨率）
+// Gamma、BaseOffset与AltOffset配置对数增益映射曲线与防除零偏移，BaseHeadroom与AltHeadroom可显式覆写对数动态范围余量，Distance与Lossless控制内嵌增益图JXL码流压缩质量
+type GainMapEncodeOptions struct {
+	MultiChannel      bool
+	UseBaseColorSpace bool
+	Downsample        int
+	Gamma             float64
+	BaseOffset        float64
+	AltOffset         float64
+	BaseHeadroom      float64
+	AltHeadroom       float64
+	Distance          float32
+	Lossless          bool
 }

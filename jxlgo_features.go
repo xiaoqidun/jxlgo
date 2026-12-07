@@ -189,6 +189,15 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 	if err != nil {
 		return nil, err
 	}
+	pixels := uint64(hdr.width) * uint64(hdr.height)
+	maxRefPatches := uint64(1024) + pixels/4
+	if maxRefPatches > 1<<24 {
+		maxRefPatches = 1 << 24
+	}
+	maxTotalPositions := maxRefPatches * 4
+	if uint64(numPatches) > maxRefPatches {
+		return nil, formatErr("patches", "patch reference count exceeds limit")
+	}
 	if err := checkLimitsMemory(limits, uint64(numPatches)*64, "patches table"); err != nil {
 		return nil, err
 	}
@@ -241,6 +250,9 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 		}
 		posCount := uint64(cnt) + 1
 		totalPositions += posCount
+		if totalPositions > maxTotalPositions {
+			return nil, formatErr("patches", "patch position count exceeds limit")
+		}
 		if err := checkLimitsMemory(limits, totalPositions*uint64(32+(numExtra+1)*16), "patch positions"); err != nil {
 			return nil, err
 		}
@@ -490,7 +502,7 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 								}
 								os := float64(planes[cc][di])
 								ns := float64(rb.planes[srcC][si])
-								if swap {
+								if swap && cMode != BlendReplace {
 									planes[cc][di] = float32(blendSample(cMode, ns, os, na, oa, premul, false, pb.clamp))
 								} else {
 									planes[cc][di] = float32(blendSample(cMode, os, ns, oa, na, premul, false, pb.clamp))
@@ -505,7 +517,7 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 							os := float64(planes[ch][di])
 							ns := float64(rb.planes[rch][si])
 							isA := hasAlpha && (cMode == BlendBlend || cMode == BlendMulAdd) && int(pb.alphaChannel) == cIdx-1
-							if swap {
+							if swap && cMode != BlendReplace {
 								planes[ch][di] = float32(blendSample(cMode, ns, os, na, oa, premul, isA, pb.clamp))
 							} else {
 								planes[ch][di] = float32(blendSample(cMode, os, ns, oa, na, premul, isA, pb.clamp))
@@ -520,9 +532,9 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 }
 
 // decodeSplines 从位流中熵解码样条曲线控制点及量化后的颜色与宽度DCT系数
-// 入参: br 位流读取器, limits 解码资源限制
+// 入参: br 位流读取器, hdr 码流头配置, limits 解码资源限制
 // 返回: *splinesData 解码得到的样条数据, error 格式或解码错误
-func decodeSplines(br *bitReader, limits Limits) (*splinesData, error) {
+func decodeSplines(br *bitReader, hdr *codestreamHeader, limits Limits) (*splinesData, error) {
 	ed, err := newEntropyDecoder(br, 6)
 	if err != nil {
 		return nil, err
@@ -532,9 +544,15 @@ func decodeSplines(br *bitReader, limits Limits) (*splinesData, error) {
 		return nil, err
 	}
 	numSplines := uint64(numSplinesVal) + 1
+	pixels := uint64(hdr.width) * uint64(hdr.height)
+	maxControlPoints := min(uint64(1<<20), max(uint64(1024), pixels/2))
+	if numSplines > maxControlPoints {
+		return nil, formatErr("splines", "spline count exceeds limit")
+	}
 	if err := checkLimitsMemory(limits, numSplines*1024, "splines table"); err != nil {
 		return nil, err
 	}
+	const maxSplineCoord = int64(1 << 23)
 	startX := make([]int64, 0, min(numSplines, 1024))
 	startY := make([]int64, 0, min(numSplines, 1024))
 	var lastX, lastY int64
@@ -555,6 +573,9 @@ func decodeSplines(br *bitReader, limits Limits) (*splinesData, error) {
 			x = int64(unpackSigned(ux)) + lastX
 			y = int64(unpackSigned(uy)) + lastY
 		}
+		if x <= -maxSplineCoord || x >= maxSplineCoord || y <= -maxSplineCoord || y >= maxSplineCoord {
+			return nil, formatErr("splines", "spline start coordinate out of range")
+		}
 		startX = append(startX, x)
 		startY = append(startY, y)
 		lastX = x
@@ -565,9 +586,6 @@ func decodeSplines(br *bitReader, limits Limits) (*splinesData, error) {
 		return nil, err
 	}
 	quantAdjust := unpackSigned(qaU)
-	if quantAdjust < -10000 || quantAdjust > 10000 {
-		return nil, formatErr("splines", "spline quant_adjust out of range")
-	}
 	sd := &splinesData{
 		quantAdjust: quantAdjust,
 		splines:     make([]splineEntry, 0, min(numSplines, 1024)),
@@ -580,6 +598,9 @@ func decodeSplines(br *bitReader, limits Limits) (*splinesData, error) {
 		}
 		ncp := uint64(ncpVal) + 1
 		totalPoints += ncp
+		if totalPoints > maxControlPoints {
+			return nil, formatErr("splines", "spline control point count exceeds limit")
+		}
 		if err := checkLimitsMemory(limits, totalPoints*256, "spline control points"); err != nil {
 			return nil, err
 		}
@@ -600,6 +621,9 @@ func decodeSplines(br *bitReader, limits Limits) (*splinesData, error) {
 			dY += int64(unpackSigned(uy))
 			curX += dX
 			curY += dY
+			if curX <= -maxSplineCoord || curX >= maxSplineCoord || curY <= -maxSplineCoord || curY >= maxSplineCoord {
+				return nil, formatErr("splines", "spline control point out of range")
+			}
 			pts = append(pts, [2]float64{float64(curX), float64(curY)})
 		}
 		se := splineEntry{points: pts}
@@ -800,7 +824,16 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
 			if maxMag*smp.len*absSigma < 1e-7 {
 				continue
 			}
-			radius := min(math.Ceil(8.0*absSigma+2.0), min(float64(max(w, h)), 256.0))
+			radius := math.Ceil(4.0*absSigma + 2.0)
+			if prod := maxMag * smp.len * absSigma; prod > 1e-4 {
+				if r2 := math.Ceil(math.Sqrt(2.0*absSigma*absSigma*math.Log(prod/1e-4))) + 2.0; r2 > radius {
+					radius = r2
+				}
+			}
+			maxDim := float64(max(w, h))
+			if radius > maxDim {
+				radius = maxDim
+			}
 			if smp.x+radius < 0 || smp.x-radius >= float64(w) || smp.y+radius < 0 || smp.y-radius >= float64(h) {
 				continue
 			}
@@ -1194,6 +1227,9 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 			if rb.savedBeforeCT {
 				return nil, formatErr("blend", "blending references pre-color-transform frame")
 			}
+			if rb.width < imgW || rb.height < imgH {
+				return nil, formatErr("blend", "blending reference frame smaller than canvas")
+			}
 			rNumColor := rb.numColor
 			if rNumColor <= 0 {
 				rNumColor = numColor
@@ -1253,7 +1289,7 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 				}
 			} else if cMode == BlendBlend || cMode == BlendMulAdd {
 				ac := int(cbi.AlphaChannel)
-				cOldA = refAlphaAt(cbi.Source, ac, x, y)
+				cOldA = refAlphaAt(fh.ecBlendingInfo[ac].Source, ac, x, y)
 				cNewA = newAlphas[ac]
 				cPremul = hdr.extraChannels[ac].AlphaAssociated
 			}
@@ -1275,7 +1311,7 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 					}
 				} else if eMode == BlendBlend || eMode == BlendMulAdd {
 					ac := int(ebi.AlphaChannel)
-					eOldA = refAlphaAt(ebi.Source, ac, x, y)
+					eOldA = refAlphaAt(fh.ecBlendingInfo[ac].Source, ac, x, y)
 					eNewA = newAlphas[ac]
 					ePremul = hdr.extraChannels[ac].AlphaAssociated
 					isA = ac == e
@@ -1296,23 +1332,19 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) 
 	}
 	n := len(planes[0])
 	ce := hdr.colorEncoding
-	alphaIdx := -1
-	alphaPremul := false
-	for i, ec := range hdr.extraChannels {
-		if ec.Type == ExtraChannelAlpha {
-			alphaIdx = i
-			alphaPremul = ec.AlphaAssociated
-			break
-		}
-	}
-	var aPlane []float32
-	if alphaPremul && alphaIdx >= 0 && numColor+alphaIdx < len(planes) {
-		aPlane = planes[numColor+alphaIdx]
-	}
 	mTarget, needMat := linearSRGBToTargetMatrix(ce)
 	it := hdr.toneMapping.IntensityTarget
 	if it <= 0 {
 		it = 255.0
+	}
+	var premulAlpha []float32
+	for e, ec := range hdr.extraChannels {
+		if ec.Type == ExtraChannelAlpha {
+			if ec.AlphaAssociated && numColor+e < len(planes) {
+				premulAlpha = planes[numColor+e]
+			}
+			break
+		}
 	}
 	for e, ec := range hdr.extraChannels {
 		if ec.Type != ExtraChannelSpotColor || numColor+e >= len(planes) {
@@ -1332,11 +1364,11 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) 
 			}
 			for i := range n {
 				mix := clamp01(float64(sPlane[i]) * sol)
-				sVal := sy
-				if aPlane != nil {
-					sVal *= clamp01(float64(aPlane[i]))
+				spot := sy
+				if premulAlpha != nil {
+					spot *= clamp01(float64(premulAlpha[i]))
 				}
-				planes[0][i] = float32(mix*sVal + (1.0-mix)*float64(planes[0][i]))
+				planes[0][i] = float32(mix*spot + (1.0-mix)*float64(planes[0][i]))
 			}
 			continue
 		}
@@ -1353,13 +1385,13 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) 
 		for i := range n {
 			mix := clamp01(float64(sPlane[i]) * sol)
 			inv := 1.0 - mix
-			aScale := 1.0
-			if aPlane != nil {
-				aScale = clamp01(float64(aPlane[i]))
+			scale := 1.0
+			if premulAlpha != nil {
+				scale = clamp01(float64(premulAlpha[i]))
 			}
-			planes[0][i] = float32(mix*sr*aScale + inv*float64(planes[0][i]))
-			planes[1][i] = float32(mix*sg*aScale + inv*float64(planes[1][i]))
-			planes[2][i] = float32(mix*sb*aScale + inv*float64(planes[2][i]))
+			planes[0][i] = float32(mix*sr*scale + inv*float64(planes[0][i]))
+			planes[1][i] = float32(mix*sg*scale + inv*float64(planes[1][i]))
+			planes[2][i] = float32(mix*sb*scale + inv*float64(planes[2][i]))
 		}
 	}
 }

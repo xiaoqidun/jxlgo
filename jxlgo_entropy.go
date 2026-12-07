@@ -897,14 +897,21 @@ func readContextMap(br *bitReader, numDist int, allowLZ77 bool) ([]uint8, int, e
 			}
 		}
 	}
+	var seen [256]bool
 	maxCluster := 0
+	distinct := 0
 	for _, c := range clusters {
-		if int(c) > maxCluster {
-			maxCluster = int(c)
+		ci := int(c)
+		if ci > maxCluster {
+			maxCluster = ci
+		}
+		if !seen[ci] {
+			seen[ci] = true
+			distinct++
 		}
 	}
 	numClusters := maxCluster + 1
-	if numClusters > numDist || numClusters > 256 {
+	if numClusters > numDist || numClusters > 256 || distinct != numClusters {
 		return nil, 0, formatErr("entropy", "invalid number of clusters")
 	}
 	return clusters, numClusters, nil
@@ -1213,12 +1220,9 @@ func (ed *entropyDecoder) finish(br *bitReader) error {
 	return ed.checkFinalState()
 }
 
-// checkFinalState 校验熵解码结束时LZ77未消费长度归零且rANS状态等于标准终态签名
-// 返回: error 未消费令牌或终态不匹配错误
+// checkFinalState 校验熵解码结束时rANS状态等于标准终态签名
+// 返回: error 终态不匹配错误
 func (ed *entropyDecoder) checkFinalState() error {
-	if ed.numToCopy != 0 {
-		return formatErr("entropy", "unconsumed LZ77 copy tokens at end of stream")
-	}
 	if ed.usePrefix || !ed.stateInited {
 		return nil
 	}
@@ -1226,6 +1230,33 @@ func (ed *entropyDecoder) checkFinalState() error {
 		return formatErrf("entropy", "invalid ANS final state 0x%x", ed.state)
 	}
 	return nil
+}
+
+// singleSymbol 检查指定上下文是否采用无LZ77的单符号退化分布并返回该唯一符号
+// 入参: ctx 上下文索引
+// 返回: uint32 唯一符号值, bool 是否为单符号分布
+func (ed *entropyDecoder) singleSymbol(ctx int) (uint32, bool) {
+	if ed.lz77.enabled || ctx < 0 || ctx >= len(ed.clusters) {
+		return 0, false
+	}
+	cl := int(ed.clusters[ctx])
+	if ed.usePrefix {
+		if cl < len(ed.huff) && ed.huff[cl].root[0].bits == 0 {
+			return uint32(ed.huff[cl].root[0].sym), true
+		}
+		return 0, false
+	}
+	if cl < len(ed.ans) {
+		for sym, cnt := range ed.ans[cl].counts {
+			if cnt == ansTabSize {
+				return uint32(sym), true
+			}
+			if cnt != 0 {
+				return 0, false
+			}
+		}
+	}
+	return 0, false
 }
 
 // encodeHybridUintToken 将32位无符号整数按混合无符号整数配置拆分为令牌及附加位
@@ -1885,6 +1916,12 @@ func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, s
 	const logAlpha = 8
 	const maxAlpha = 1 << logAlpha
 	useANS := preferANS
+	for i := range numClusters {
+		if configs[i].splitExponent > logAlpha {
+			useANS = false
+			break
+		}
+	}
 	maxSym := make([]int, numClusters)
 	for _, st := range streams {
 		for _, t := range st {
@@ -2215,6 +2252,12 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 	const logAlpha = 8
 	const maxAlpha = 1 << logAlpha
 	useANS := preferANS
+	for i := range totalClusters {
+		if allConfigs[i].splitExponent > logAlpha {
+			useANS = false
+			break
+		}
+	}
 	maxSym := make([]int, totalClusters)
 	for _, s := range syms {
 		if int(s.sym)+1 > maxSym[s.cluster] {

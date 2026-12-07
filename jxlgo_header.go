@@ -17,6 +17,7 @@ package jxlgo
 import (
 	"math"
 	"math/bits"
+	"unicode/utf8"
 )
 
 // defaultOpsinInverseMatrix、defaultUp2Weights、defaultUp4Weights、defaultUp8Weights保存规范默认的Opsin逆矩阵与2倍、4倍、8倍不可分离上采样核权重表
@@ -474,6 +475,9 @@ func readExtraChannelInfo(br *bitReader) (ExtraChannelInfo, error) {
 			}
 			nb[i] = byte(v)
 		}
+		if !utf8.Valid(nb) {
+			return ExtraChannelInfo{}, formatErr("header", "invalid UTF-8 extra channel name")
+		}
 		name = string(nb)
 	}
 	ec := ExtraChannelInfo{
@@ -530,6 +534,9 @@ func writeExtraChannelInfo(bw *bitWriter, ec ExtraChannelInfo) error {
 	}
 	if err := writeBitDepth(bw, ec.BitDepth); err != nil {
 		return err
+	}
+	if ec.DimShift > 3 {
+		return formatErrf("header", "invalid extra channel dim_shift %d", ec.DimShift)
 	}
 	if err := bw.writeU32(ec.DimShift, 0, 0, 3, 0, 4, 0, 1, 3); err != nil {
 		return err
@@ -665,30 +672,35 @@ func readColorEncoding(br *bitReader) (ColorEncoding, error) {
 		}
 	}
 	if useDesc {
-		ce.HaveGamma, err = br.readBool()
-		if err != nil {
-			return ce, err
-		}
-		if ce.HaveGamma {
-			g, err := br.readBits(24)
+		if notXYB {
+			ce.HaveGamma, err = br.readBool()
 			if err != nil {
 				return ce, err
 			}
-			if g < 1 || g > 10000000 {
-				return ce, formatErrf("header", "invalid gamma %d", g)
+			if ce.HaveGamma {
+				g, err := br.readBits(24)
+				if err != nil {
+					return ce, err
+				}
+				if g*8192 < 10000000 || g > 10000000 {
+					return ce, formatErrf("header", "invalid gamma %d", g)
+				}
+				ce.Gamma = float64(g) * 1e-7
+			} else {
+				tf, err := br.readEnum()
+				if err != nil {
+					return ce, err
+				}
+				ce.TransferFunction = TransferFunction(tf)
+				switch ce.TransferFunction {
+				case Transfer709, TransferUnknown, TransferLinear, TransferSRGB, TransferPQ, TransferDCI, TransferHLG:
+				default:
+					return ce, formatErrf("header", "invalid transfer function %d", tf)
+				}
 			}
-			ce.Gamma = float64(g) * 1e-7
 		} else {
-			tf, err := br.readEnum()
-			if err != nil {
-				return ce, err
-			}
-			ce.TransferFunction = TransferFunction(tf)
-			switch ce.TransferFunction {
-			case Transfer709, TransferUnknown, TransferLinear, TransferSRGB, TransferPQ, TransferDCI, TransferHLG:
-			default:
-				return ce, formatErrf("header", "invalid transfer function %d", tf)
-			}
+			ce.HaveGamma = true
+			ce.Gamma = 1.0 / 3.0
 		}
 		ri, err := br.readEnum()
 		if err != nil {
@@ -760,17 +772,17 @@ func writeColorEncoding(bw *bitWriter, ce ColorEncoding) error {
 				}
 			}
 		}
-	}
-	bw.writeBool(ce.HaveGamma)
-	if ce.HaveGamma {
-		gf := math.Round(ce.Gamma * 1e7)
-		if math.IsNaN(gf) || math.IsInf(gf, 0) || gf < 1 || gf > 10000000 {
-			return formatErrf("header", "invalid gamma %v", ce.Gamma)
-		}
-		bw.writeBits(uint64(gf), 24)
-	} else {
-		if err := bw.writeEnum(uint32(ce.TransferFunction)); err != nil {
-			return err
+		bw.writeBool(ce.HaveGamma)
+		if ce.HaveGamma {
+			gf := math.Round(ce.Gamma * 1e7)
+			if math.IsNaN(gf) || math.IsInf(gf, 0) || gf < 1221 || gf > 10000000 {
+				return formatErrf("header", "invalid gamma %v", ce.Gamma)
+			}
+			bw.writeBits(uint64(gf), 24)
+		} else {
+			if err := bw.writeEnum(uint32(ce.TransferFunction)); err != nil {
+				return err
+			}
 		}
 	}
 	return bw.writeEnum(uint32(ce.RenderingIntent))

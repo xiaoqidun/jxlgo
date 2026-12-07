@@ -32,10 +32,19 @@ var (
 	jxlFtypBox       = []byte{0x00, 0x00, 0x00, 0x14, 'f', 't', 'y', 'p', 'j', 'x', 'l', ' ', 0x00, 0x00, 0x00, 0x00, 'j', 'x', 'l', ' '}
 )
 
+// Container 表示可无损编辑与重组的ISOBMFF JXL容器结构
+// Level指定容器档次（0或5省略jxll盒，10写入jxll盒），MinorVersion为ftyp次版本号，Boxes按顺序保存除签名、ftyp与jxll外的全部顶层盒
+type Container struct {
+	Level        uint8
+	MinorVersion uint32
+	Boxes        []Box
+}
+
 // parsedContainer 保存解析后的JXL容器或裸码流元数据、原始盒列表与拼接后的主码流
 type parsedContainer struct {
 	format         Format
 	level          uint8
+	minorVersion   uint32
 	codestream     []byte
 	jbrd           []byte
 	exif           []byte
@@ -48,6 +57,365 @@ type parsedContainer struct {
 	gainMap        *GainMap
 	boxes          []Box
 	boxOffsets     []int64
+}
+
+// ReadContainer 从r读取JXL容器或裸码流并构造可无损编辑的Container结构
+// 入参: r 输入字节流读取器, limits 可选资源上限配置
+// 返回: *Container 解析后的容器对象, error 读取、超限或容器结构错误
+func ReadContainer(r io.Reader, limits *Limits) (*Container, error) {
+	if r == nil {
+		return nil, formatErr("container", "nil reader")
+	}
+	var lim Limits
+	if limits != nil {
+		lim = *limits
+	}
+	data, err := readAllWithLimit(r, lim.MaxInputBytes)
+	if err != nil {
+		return nil, err
+	}
+	pc, err := parseContainerOrCodestream(data, lim, false)
+	if err != nil {
+		return nil, err
+	}
+	if pc.format == FormatCodestream {
+		return &Container{
+			Level: 5,
+			Boxes: []Box{{
+				Type: [4]byte{'j', 'x', 'l', 'c'},
+				Data: append([]byte(nil), pc.codestream...),
+			}},
+		}, nil
+	}
+	boxes := make([]Box, 0, len(pc.boxes))
+	for _, b := range pc.boxes {
+		if b.Type == [4]byte{'j', 'x', 'l', 'l'} {
+			continue
+		}
+		boxes = append(boxes, Box{
+			Type:       b.Type,
+			Compressed: b.Compressed,
+			Data:       append([]byte(nil), b.Data...),
+		})
+	}
+	return &Container{
+		Level:        pc.level,
+		MinorVersion: pc.minorVersion,
+		Boxes:        boxes,
+	}, nil
+}
+
+// WrapCodestream 将JXL裸码流与附加容器盒无损封装为ISOBMFF JXL容器并写入w
+// 入参: w 输出写入器, codestream 完整JXL裸码流字节, boxes 可选附加顶层盒列表, partialSize 大于0时按该分片大小切分为jxlp盒
+// 返回: error 码流签名非法、盒型冲突、压缩或写入错误
+func WrapCodestream(w io.Writer, codestream []byte, boxes []Box, partialSize int) error {
+	if w == nil {
+		return formatErr("container", "nil writer")
+	}
+	if detectFormat(codestream) != FormatCodestream {
+		return formatErr("container", "input is not a bare JXL codestream")
+	}
+	level := uint8(5)
+	var preBoxes []Box
+	var postBoxes []Box
+	for _, b := range boxes {
+		if b.Type == [4]byte{'j', 'x', 'l', 'l'} {
+			if len(b.Data) != 1 || (b.Data[0] != 5 && b.Data[0] != 10) {
+				return formatErr("container", "invalid jxll box")
+			}
+			level = b.Data[0]
+			continue
+		}
+		if b.Type == [4]byte{'J', 'X', 'L', ' '} || b.Type == [4]byte{'f', 't', 'y', 'p'} ||
+			b.Type == [4]byte{'j', 'x', 'l', 'c'} || b.Type == [4]byte{'j', 'x', 'l', 'p'} ||
+			b.Type == [4]byte{'b', 'r', 'o', 'b'} {
+			return formatErr("container", "reserved box type not allowed in WrapCodestream")
+		}
+		if b.Type == [4]byte{'j', 'x', 'l', 'i'} || b.Type == [4]byte{'j', 'b', 'r', 'd'} {
+			preBoxes = append(preBoxes, b)
+		} else {
+			postBoxes = append(postBoxes, b)
+		}
+	}
+	out := make([]byte, 0, len(codestream)+128)
+	out = append(out, jxlContainerSig...)
+	out = append(out, jxlFtypBox...)
+	if level != 5 {
+		out = appendBox(out, [4]byte{'j', 'x', 'l', 'l'}, []byte{level})
+	}
+	for _, b := range preBoxes {
+		var err error
+		out, err = appendMaybeCompressedBox(out, b.Type, b.Data, b.Compressed, 0)
+		if err != nil {
+			return err
+		}
+	}
+	if partialSize > 0 {
+		var idx uint32
+		for pos := 0; pos < len(codestream) || idx == 0; {
+			end := min(pos+partialSize, len(codestream))
+			chunk := codestream[pos:end]
+			pos = end
+			rawIdx := idx
+			if pos >= len(codestream) {
+				rawIdx |= 0x80000000
+			}
+			payload := make([]byte, 4+len(chunk))
+			binary.BigEndian.PutUint32(payload[:4], rawIdx)
+			copy(payload[4:], chunk)
+			out = appendBox(out, [4]byte{'j', 'x', 'l', 'p'}, payload)
+			idx++
+			if pos >= len(codestream) {
+				break
+			}
+		}
+	} else {
+		out = appendBox(out, [4]byte{'j', 'x', 'l', 'c'}, codestream)
+	}
+	for _, b := range postBoxes {
+		var err error
+		out, err = appendMaybeCompressedBox(out, b.Type, b.Data, b.Compressed, 0)
+		if err != nil {
+			return err
+		}
+	}
+	_, err := w.Write(out)
+	return err
+}
+
+// UnwrapCodestream 从JXL容器或裸码流中无损提取纯JXL裸码流字节，不触发像素解码
+// 入参: r 输入字节流读取器, limits 可选资源上限配置
+// 返回: []byte 提取出的JXL裸码流副本, error 读取、超限或格式错误
+func UnwrapCodestream(r io.Reader, limits *Limits) ([]byte, error) {
+	if r == nil {
+		return nil, formatErr("container", "nil reader")
+	}
+	var lim Limits
+	if limits != nil {
+		lim = *limits
+	}
+	data, err := readAllWithLimit(r, lim.MaxInputBytes)
+	if err != nil {
+		return nil, err
+	}
+	pc, err := parseContainerOrCodestream(data, lim, false)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), pc.codestream...), nil
+}
+
+// Codestream 按规范重组容器中的jxlc或jxlp分片并返回完整JXL裸码流副本
+// 返回: []byte 重组后的JXL裸码流, error 码流盒缺失、冲突或分片索引非法时返回错误
+func (c *Container) Codestream() ([]byte, error) {
+	if c == nil {
+		return nil, formatErr("container", "nil container")
+	}
+	var hasJxlc bool
+	var hasJxlp bool
+	var jxlcData []byte
+	var jxlpEnded bool
+	var expectedIdx uint32
+	var jxlpBuf bytes.Buffer
+	var jxlpParts map[uint32][]byte
+	var jxlpLastIdx uint32
+	for _, b := range c.Boxes {
+		switch b.Type {
+		case [4]byte{'j', 'x', 'l', 'c'}:
+			if hasJxlc || hasJxlp {
+				return nil, formatErr("container", "duplicate or conflicting jxlc box")
+			}
+			hasJxlc = true
+			jxlcData = b.Data
+		case [4]byte{'j', 'x', 'l', 'p'}:
+			if hasJxlc || len(b.Data) < 4 {
+				return nil, formatErr("container", "invalid jxlp box")
+			}
+			hasJxlp = true
+			rawIdx := binary.BigEndian.Uint32(b.Data[:4])
+			isLast := (rawIdx & 0x80000000) != 0
+			idx := rawIdx & 0x7fffffff
+			if c.MinorVersion == 0 {
+				if jxlpEnded || idx != expectedIdx {
+					return nil, formatErr("container", "out-of-order jxlp index")
+				}
+				expectedIdx++
+				jxlpBuf.Write(b.Data[4:])
+				if isLast {
+					jxlpEnded = true
+				}
+			} else {
+				if jxlpParts == nil {
+					jxlpParts = make(map[uint32][]byte)
+				}
+				if _, dup := jxlpParts[idx]; dup {
+					return nil, formatErr("container", "duplicate jxlp index")
+				}
+				if isLast {
+					if jxlpEnded {
+						return nil, formatErr("container", "duplicate terminating jxlp box")
+					}
+					jxlpEnded = true
+					jxlpLastIdx = idx
+				}
+				jxlpParts[idx] = b.Data[4:]
+			}
+		}
+	}
+	if hasJxlc {
+		return append([]byte(nil), jxlcData...), nil
+	}
+	if !hasJxlp {
+		return nil, formatErr("container", "container missing codestream box")
+	}
+	if !jxlpEnded {
+		return nil, formatErr("container", "missing terminating jxlp box")
+	}
+	if c.MinorVersion != 0 {
+		if uint64(jxlpLastIdx)+1 != uint64(len(jxlpParts)) {
+			return nil, formatErr("container", "non-contiguous jxlp indices")
+		}
+		for i := uint32(0); i <= jxlpLastIdx; i++ {
+			part, ok := jxlpParts[i]
+			if !ok {
+				return nil, formatErr("container", "missing jxlp index")
+			}
+			jxlpBuf.Write(part)
+		}
+	}
+	return append([]byte(nil), jxlpBuf.Bytes()...), nil
+}
+
+// SetBox 在容器中替换首个同类型盒（并清理后续同类型重复盒）或追加新盒
+// 入参: box 待写入或替换的顶层盒（深拷贝Data切片）
+func (c *Container) SetBox(box Box) {
+	if c == nil {
+		return
+	}
+	cp := Box{
+		Type:       box.Type,
+		Compressed: box.Compressed,
+		Data:       append([]byte(nil), box.Data...),
+	}
+	replaced := false
+	dst := c.Boxes[:0]
+	for _, b := range c.Boxes {
+		if b.Type == box.Type {
+			if !replaced {
+				dst = append(dst, cp)
+				replaced = true
+			}
+			continue
+		}
+		dst = append(dst, b)
+	}
+	if !replaced {
+		dst = append(dst, cp)
+	}
+	c.Boxes = dst
+}
+
+// RemoveBox 从容器中移除全部指定4字节类型的顶层盒
+// 入参: boxType 待移除的4字节盒类型标识
+func (c *Container) RemoveBox(boxType [4]byte) {
+	if c == nil {
+		return
+	}
+	dst := c.Boxes[:0]
+	for _, b := range c.Boxes {
+		if b.Type != boxType {
+			dst = append(dst, b)
+		}
+	}
+	c.Boxes = dst
+}
+
+// SetExif 无损设置或替换容器中的Exif元数据盒，自动前置4字节大端TIFF头偏移
+// 入参: exif 原始Exif载荷字节, tiffOffset TIFF头在exif中的起始字节偏移, compress 是否使用brob压缩封装
+func (c *Container) SetExif(exif []byte, tiffOffset uint32, compress bool) {
+	if c == nil {
+		return
+	}
+	buf := make([]byte, 4+len(exif))
+	binary.BigEndian.PutUint32(buf[:4], tiffOffset)
+	copy(buf[4:], exif)
+	c.SetBox(Box{
+		Type:       [4]byte{'E', 'x', 'i', 'f'},
+		Compressed: compress,
+		Data:       buf,
+	})
+}
+
+// SetXMP 无损设置或替换容器中的XMP（xml ）元数据盒
+// 入参: xmp 原始XMP/XML载荷字节, compress 是否使用brob压缩封装
+func (c *Container) SetXMP(xmp []byte, compress bool) {
+	if c == nil {
+		return
+	}
+	c.SetBox(Box{
+		Type:       [4]byte{'x', 'm', 'l', ' '},
+		Compressed: compress,
+		Data:       xmp,
+	})
+}
+
+// SetGainMap 无损编码并设置或替换容器中的ISO/IEC 18181-2 jhgm HDR增益图盒
+// 入参: gm 待封装的HDR增益图结构
+// 返回: error 增益图校验或编码失败时返回错误
+func (c *Container) SetGainMap(gm *GainMap) error {
+	if c == nil {
+		return formatErr("container", "nil container")
+	}
+	payload, err := encodeGainMap(gm)
+	if err != nil {
+		return err
+	}
+	c.SetBox(Box{
+		Type: [4]byte{'j', 'h', 'g', 'm'},
+		Data: payload,
+	})
+	return nil
+}
+
+// WriteTo 按ISOBMFF JXL容器规范无损序列化全部顶层盒并写入w，实现io.WriterTo接口
+// 入参: w 输出写入器
+// 返回: int64 写入的总字节数, error 容器结构非法、压缩或写入错误
+func (c *Container) WriteTo(w io.Writer) (int64, error) {
+	if c == nil || w == nil {
+		return 0, formatErr("container", "nil container or writer")
+	}
+	if c.Level != 0 && c.Level != 5 && c.Level != 10 {
+		return 0, unsupportedErr("container", "unsupported jxll level")
+	}
+	if _, err := c.Codestream(); err != nil {
+		return 0, err
+	}
+	out := make([]byte, 0, 256)
+	out = append(out, jxlContainerSig...)
+	if c.MinorVersion == 0 {
+		out = append(out, jxlFtypBox...)
+	} else {
+		var ftyp [20]byte
+		copy(ftyp[:], jxlFtypBox)
+		binary.BigEndian.PutUint32(ftyp[12:16], c.MinorVersion)
+		out = append(out, ftyp[:]...)
+	}
+	if c.Level == 10 {
+		out = appendBox(out, [4]byte{'j', 'x', 'l', 'l'}, []byte{10})
+	}
+	for _, b := range c.Boxes {
+		if b.Type == [4]byte{'J', 'X', 'L', ' '} || b.Type == [4]byte{'f', 't', 'y', 'p'} ||
+			b.Type == [4]byte{'j', 'x', 'l', 'l'} || b.Type == [4]byte{'b', 'r', 'o', 'b'} {
+			return 0, formatErr("container", "reserved box type not allowed in Container.Boxes")
+		}
+		var err error
+		out, err = appendMaybeCompressedBox(out, b.Type, b.Data, b.Compressed, 0)
+		if err != nil {
+			return 0, err
+		}
+	}
+	n, err := w.Write(out)
+	return int64(n), err
 }
 
 // detectFormat 根据起始魔数识别输入为JXL容器、裸码流或未知格式
@@ -188,9 +556,7 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 				return nil, formatErr("container", "second box must be ftyp")
 			}
 			minorVer = binary.BigEndian.Uint32(payload[4:8])
-			if minorVer > 1 {
-				return nil, unsupportedErr("container", "unsupported ftyp minor version")
-			}
+			res.minorVersion = minorVer
 			hasCompatJXL := false
 			for off := 8; off < len(payload); off += 4 {
 				if bytes.Equal(payload[off:off+4], []byte("jxl ")) {
@@ -534,9 +900,6 @@ func readCodestreamHeaderStreaming(r io.Reader, limits Limits) (*codestreamHeade
 				return nil, formatErr("container", "second box must be ftyp")
 			}
 			minorVer = binary.BigEndian.Uint32(ftyp[4:8])
-			if minorVer > 1 {
-				return nil, unsupportedErr("container", "unsupported ftyp minor version")
-			}
 			hasCompat := false
 			for off := 8; off < len(ftyp); off += 4 {
 				if bytes.Equal(ftyp[off:off+4], []byte("jxl ")) {

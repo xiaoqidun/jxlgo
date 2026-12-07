@@ -94,18 +94,19 @@ func (br *bitReader) peekBits(n int) uint64 {
 // consumeBits 推进读取位置跳过指定比特数并在越界时累加overrun计数
 // 入参: n 要消费的比特数
 func (br *bitReader) consumeBits(n int) {
-	if n == 0 {
+	if n <= 0 {
+		return
+	}
+	if n > 56 {
+		br.consumeBits(32)
+		br.consumeBits(n - 32)
 		return
 	}
 	if br.bits < n {
 		br.refill()
 	}
 	if br.bits >= n {
-		if n >= 64 {
-			br.buf = 0
-		} else {
-			br.buf >>= n
-		}
+		br.buf >>= n
 		br.bits -= n
 		return
 	}
