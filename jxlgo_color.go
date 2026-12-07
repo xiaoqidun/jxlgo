@@ -16,6 +16,7 @@ package jxlgo
 
 import (
 	"encoding/binary"
+	"image"
 	"math"
 )
 
@@ -812,6 +813,26 @@ func linearSRGBToXYB(rPlane, gPlane, bPlane []float32, oim OpsinInverseMatrix, i
 	return xPlane, yPlane, bOut
 }
 
+// rgbToYCbCr 将R、G、B浮点平面转换为JXL内部使用的Cb、Y、Cr平面
+// 入参: rPlane 红色平面, gPlane 绿色平面, bPlane 蓝色平面
+// 返回: []float32 Cb通道平面, []float32 Y通道平面, []float32 Cr通道平面
+func rgbToYCbCr(rPlane, gPlane, bPlane []float32) (cbPlane, yPlane, crPlane []float32) {
+	const bias = 128.0 / 255.0
+	n := len(rPlane)
+	cbPlane = make([]float32, n)
+	yPlane = make([]float32, n)
+	crPlane = make([]float32, n)
+	for i := range n {
+		r := float64(rPlane[i])
+		g := float64(gPlane[i])
+		b := float64(bPlane[i])
+		yPlane[i] = float32(0.299*r + 0.587*g + 0.114*b - bias)
+		cbPlane[i] = float32(-0.1687358916478555*r - 0.3312641083521445*g + 0.5*b)
+		crPlane[i] = float32(0.5*r - 0.4186875891583452*g - 0.0813124108416548*b)
+	}
+	return cbPlane, yPlane, crPlane
+}
+
 // ycbcrToRGB 将JXL内部Cb、Y、Cr平面就地转换为R、G、B平面
 // 入参: cbPlane 输入Cb及输出R平面, yPlane 输入Y及输出G平面, crPlane 输入Cr及输出B平面
 func ycbcrToRGB(cbPlane, yPlane, crPlane []float32) {
@@ -1066,6 +1087,219 @@ func applyTargetTransferOETF(planes [][]float32, hdr *codestreamHeader) {
 		return
 	}
 	applyTransferOETF(planes[0], planes[1], planes[2], ce, hdr.toneMapping.IntensityTarget)
+}
+
+// applyToneMappingLinear 对线性光平面执行亮度保持平滑高光滚降色调映射
+// 入参: rPlane 红色或灰度线性平面, gPlane 绿色线性平面（灰度时为nil）, bPlane 蓝色线性平面（灰度时为nil）, ce 目标色彩编码, srcNits 源峰值亮度（尼特）, dstNits 目标峰值亮度（尼特）
+func applyToneMappingLinear(rPlane, gPlane, bPlane []float32, ce ColorEncoding, srcNits, dstNits float64) {
+	if dstNits <= 0 || srcNits <= dstNits {
+		return
+	}
+	peak := srcNits / dstNits
+	invPeakSq := 1.0 / (peak * peak)
+	n := len(rPlane)
+	if gPlane == nil || bPlane == nil {
+		for i := range n {
+			l := float64(rPlane[i]) * peak
+			if l > 0 {
+				l = l * (1.0 + l*invPeakSq) / (1.0 + l)
+			}
+			rPlane[i] = float32(l)
+		}
+		return
+	}
+	wr, wg, wb := hlgLumaWeights(ce)
+	for i := range n {
+		r := float64(rPlane[i]) * peak
+		g := float64(gPlane[i]) * peak
+		b := float64(bPlane[i]) * peak
+		l := wr*r + wg*g + wb*b
+		if l > 1e-12 {
+			lOut := l * (1.0 + l*invPeakSq) / (1.0 + l)
+			s := lOut / l
+			r *= s
+			g *= s
+			b *= s
+			maxC := max(r, max(g, b))
+			if maxC > 1.0 && maxC > lOut {
+				t := (1.0 - lOut) / (maxC - lOut)
+				r = lOut + (r-lOut)*t
+				g = lOut + (g-lOut)*t
+				b = lOut + (b-lOut)*t
+			}
+		} else {
+			r, g, b = 0, 0, 0
+		}
+		rPlane[i] = float32(r)
+		gPlane[i] = float32(g)
+		bPlane[i] = float32(b)
+	}
+}
+
+// isHDRTransfer 判断目标色彩编码是否采用PQ或HLG高动态范围传递函数
+// 入参: ce 色彩编码配置
+// 返回: bool 是否为HDR传递函数
+func isHDRTransfer(ce ColorEncoding) bool {
+	return !ce.WantICC && !ce.HaveGamma && (ce.TransferFunction == TransferPQ || ce.TransferFunction == TransferHLG)
+}
+
+// convertOutputColorSpace 将解码后的通道平面转换到目标色彩空间并按需执行HDR色调映射
+// 入参: planes 画布通道平面切片, srcLinear 输入主色平面是否已处于源色域线性光空间, srcCE 源色彩编码, srcICC 源ICC配置, srcIntensityTarget 源峰值亮度（尼特）, dstCE 目标色彩编码（nil保持源编码）, displayNits 目标显示峰值亮度（尼特，非正数自动推导）, numColor 源主色通道数
+// 返回: [][]float32 转换后的通道平面切片, ColorEncoding 输出色彩编码, int 输出主色通道数
+func convertOutputColorSpace(
+	planes [][]float32,
+	srcLinear bool,
+	srcCE ColorEncoding,
+	srcICC []byte,
+	srcIntensityTarget float32,
+	dstCE *ColorEncoding,
+	displayNits float32,
+	numColor int,
+) ([][]float32, ColorEncoding, int) {
+	targetCE := srcCE
+	if dstCE != nil {
+		targetCE = *dstCE
+		targetCE.WantICC = false
+	}
+	if targetCE.ColorSpace == ColorSpaceRGB || targetCE.ColorSpace == ColorSpaceGray {
+		if targetCE.WhitePoint == 0 {
+			targetCE.WhitePoint = WhitePointD65
+		}
+		if targetCE.ColorSpace == ColorSpaceRGB && targetCE.Primaries == 0 {
+			targetCE.Primaries = PrimariesSRGB
+		}
+		if !targetCE.HaveGamma && targetCE.TransferFunction == 0 {
+			targetCE.TransferFunction = TransferSRGB
+		}
+	}
+	n := len(planes[0])
+	r := make([]float32, n)
+	g := make([]float32, n)
+	b := make([]float32, n)
+	if numColor == 1 {
+		copy(r, planes[0])
+		copy(g, planes[0])
+		copy(b, planes[0])
+	} else {
+		copy(r, planes[0])
+		copy(g, planes[1])
+		copy(b, planes[2])
+	}
+	srcNits := float64(srcIntensityTarget)
+	if srcNits <= 0 {
+		if isHDRTransfer(srcCE) {
+			srcNits = 1000.0
+		} else {
+			srcNits = 255.0
+		}
+	}
+	if !srcLinear {
+		if srcCE.WantICC {
+			if mtrc := parseICCMatrixTRC(srcICC); mtrc != nil {
+				if mtrc.isGray || numColor == 1 {
+					for i := range n {
+						lv := float32(mtrc.trc[0].toLinear(float64(r[i])))
+						r[i], g[i], b[i] = lv, lv, lv
+					}
+				} else {
+					for i := range n {
+						lr := mtrc.trc[0].toLinear(float64(r[i]))
+						lg := mtrc.trc[1].toLinear(float64(g[i]))
+						lb := mtrc.trc[2].toLinear(float64(b[i]))
+						sr, sg, sb := mat3Vec(mtrc.iccToSRGB, lr, lg, lb)
+						r[i], g[i], b[i] = float32(sr), float32(sg), float32(sb)
+					}
+				}
+				srcCE.WantICC = false
+				srcCE.Primaries = PrimariesSRGB
+				srcCE.WhitePoint = WhitePointD65
+			} else {
+				applyTransferEOTF(r, g, b, srcCE, float32(srcNits))
+			}
+		} else {
+			applyTransferEOTF(r, g, b, srcCE, float32(srcNits))
+		}
+	}
+	if !srcCE.WantICC && numColor == 3 {
+		if m, need := linearSRGBToTargetMatrix(srcCE); need {
+			if invM, ok := mat3Inv(m); ok {
+				for i := range n {
+					sr, sg, sb := mat3Vec(invM, float64(r[i]), float64(g[i]), float64(b[i]))
+					r[i], g[i], b[i] = float32(sr), float32(sg), float32(sb)
+				}
+			}
+		}
+	}
+	outNits := float64(displayNits)
+	if outNits <= 0 {
+		if !isHDRTransfer(targetCE) && (isHDRTransfer(srcCE) || srcNits > 255.0) {
+			outNits = 255.0
+		} else {
+			outNits = srcNits
+		}
+	}
+	outNumColor := 3
+	var gOut, bOut []float32
+	if targetCE.ColorSpace == ColorSpaceGray {
+		outNumColor = 1
+		for i := range n {
+			r[i] = float32(0.21263900587151036*float64(r[i]) + 0.71516867876775593*float64(g[i]) + 0.07219231536073371*float64(b[i]))
+		}
+	} else {
+		gOut, bOut = g, b
+		if m, need := linearSRGBToTargetMatrix(targetCE); need {
+			for i := range n {
+				tr, tg, tb := mat3Vec(m, float64(r[i]), float64(g[i]), float64(b[i]))
+				r[i], g[i], b[i] = float32(tr), float32(tg), float32(tb)
+			}
+		}
+	}
+	if srcNits > outNits {
+		applyToneMappingLinear(r, gOut, bOut, targetCE, srcNits, outNits)
+	} else if outNits > srcNits && isHDRTransfer(targetCE) {
+		sc := float32(srcNits / outNits)
+		for i := range n {
+			r[i] *= sc
+			if gOut != nil {
+				gOut[i] *= sc
+				bOut[i] *= sc
+			}
+		}
+	}
+	applyTransferOETF(r, gOut, bOut, targetCE, float32(outNits))
+	numExtra := len(planes) - numColor
+	outPlanes := make([][]float32, outNumColor+numExtra)
+	if outNumColor == 1 {
+		outPlanes[0] = r
+	} else {
+		outPlanes[0], outPlanes[1], outPlanes[2] = r, g, b
+	}
+	copy(outPlanes[outNumColor:], planes[numColor:])
+	return outPlanes, targetCE, outNumColor
+}
+
+// invertOrientationRect 将应用EXIF方向后的输出矩形区域逆映射回未旋转原始编码画布坐标系
+// 入参: rect 输出坐标系中的矩形区域, rawW 原始编码画布宽度, rawH 原始编码画布高度, ori 图像方向枚举
+// 返回: image.Rectangle 原始编码画布坐标系中的对应矩形区域
+func invertOrientationRect(rect image.Rectangle, rawW, rawH int, ori Orientation) image.Rectangle {
+	switch ori {
+	case OrientationFlipHorizontal:
+		return image.Rect(rawW-rect.Max.X, rect.Min.Y, rawW-rect.Min.X, rect.Max.Y)
+	case OrientationRotate180:
+		return image.Rect(rawW-rect.Max.X, rawH-rect.Max.Y, rawW-rect.Min.X, rawH-rect.Min.Y)
+	case OrientationFlipVertical:
+		return image.Rect(rect.Min.X, rawH-rect.Max.Y, rect.Max.X, rawH-rect.Min.Y)
+	case OrientationTranspose:
+		return image.Rect(rect.Min.Y, rect.Min.X, rect.Max.Y, rect.Max.X)
+	case OrientationRotate90CW:
+		return image.Rect(rect.Min.Y, rawH-rect.Max.X, rect.Max.Y, rawH-rect.Min.X)
+	case OrientationAntiTranspose:
+		return image.Rect(rawW-rect.Max.Y, rawH-rect.Max.X, rawW-rect.Min.Y, rawH-rect.Min.X)
+	case OrientationRotate90CCW:
+		return image.Rect(rawW-rect.Max.Y, rect.Min.X, rawW-rect.Min.Y, rect.Max.X)
+	default:
+		return rect
+	}
 }
 
 // applyOrientationPlane 按EXIF方向对通道平面执行翻转或旋转变换

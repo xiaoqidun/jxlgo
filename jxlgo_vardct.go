@@ -1229,7 +1229,7 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 // applyAdaptiveLFSmoothing 对VarDCT解码后的低频平面执行自适应平滑滤波以抑制块间条带
 // 入参: vd VarDCT帧数据结构, fh 当前帧头
 func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
-	if fh.flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) != 0 {
+	if fh.flags&(FlagSkipAdaptiveLFSmoothing|FlagUseLFFrame) != 0 || vd.anySub {
 		return
 	}
 	invScale := 65536.0 / (float64(vd.quantizer.globalScale) * float64(vd.quantizer.quantLF))
@@ -1536,6 +1536,9 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 				gby := by0 + by
 				gi := gby*vd.blocksW + gbx
 				meta := vd.blockMeta[gi]
+				if meta.hfMul <= 0 {
+					meta.hfMul = 1
+				}
 				if rf.EPFIters > 0 {
 					sh := vd.sharpness[gi]
 					if sh < 0 {

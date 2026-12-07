@@ -171,6 +171,26 @@ const (
 	FlagSkipAdaptiveLFSmoothing FrameFlags = 1 << 7
 )
 
+const (
+	// UpsamplingDefault 表示标准非分离默认上采样核
+	UpsamplingDefault UpsamplingMode = 0
+	// UpsamplingNearest 表示最近邻像素画上采样核
+	UpsamplingNearest UpsamplingMode = 1
+)
+
+const (
+	// ChromaSubsamplingNone 表示关闭YCbCr色度子采样
+	ChromaSubsamplingNone ChromaSubsampling = 0
+	// ChromaSubsampling444 表示YCbCr 4:4:4全色度采样
+	ChromaSubsampling444 ChromaSubsampling = 1
+	// ChromaSubsampling422 表示YCbCr 4:2:2水平半采样
+	ChromaSubsampling422 ChromaSubsampling = 2
+	// ChromaSubsampling440 表示YCbCr 4:4:0垂直半采样
+	ChromaSubsampling440 ChromaSubsampling = 3
+	// ChromaSubsampling420 表示YCbCr 4:2:0双向半采样
+	ChromaSubsampling420 ChromaSubsampling = 4
+)
+
 // Format 表示JXL封装格式
 type Format uint8
 
@@ -206,6 +226,12 @@ type BlendMode uint8
 
 // FrameFlags 表示帧特征标志位集合
 type FrameFlags uint64
+
+// UpsamplingMode 表示编码端写入的上采样核预设模式
+type UpsamplingMode uint8
+
+// ChromaSubsampling 表示非JPEG光栅编码时的YCbCr色度子采样模式
+type ChromaSubsampling uint8
 
 // XYChromaticity 表示CIE xy色度坐标
 type XYChromaticity struct {
@@ -428,15 +454,22 @@ type Diagnostic struct {
 
 // DecodeOptions 指定解码并发、方向、色彩与资源上限配置
 // Workers限制并发Goroutine数量（零值自动按GOMAXPROCS选择），Limits指定输入、像素与内存上限，KeepOrientation为真时保留原始编码方向不旋转翻转
-// SkipPreview为真时跳过内嵌预览帧解码，RenderSpotColor为真时将专色通道叠加合成至主画面，MaxPasses限制渐进帧最多解码Pass数，Warning接收非致命诊断回调
+// SkipPreview为真时跳过内嵌预览帧解码，RenderSpotColor为真时将专色通道叠加合成至主画面，Uncoalesced为真时输出未合成的原始图层或帧
+// AllowPartialFiles为真时允许容错解码截断或不完整码流，MaxPasses限制渐进帧最多解码Pass数，Downsampling按目标下采样倍率（2、4或8）提前停止解码
+// OutputColorEncoding与DisplayNits控制目标色彩空间转换与HDR色调映射，Warning接收非致命诊断回调
 type DecodeOptions struct {
-	Workers         int
-	Limits          Limits
-	KeepOrientation bool
-	SkipPreview     bool
-	RenderSpotColor bool
-	MaxPasses       int
-	Warning         func(Diagnostic)
+	Workers             int
+	Limits              Limits
+	KeepOrientation     bool
+	SkipPreview         bool
+	RenderSpotColor     bool
+	Uncoalesced         bool
+	AllowPartialFiles   bool
+	MaxPasses           int
+	Downsampling        uint32
+	OutputColorEncoding *ColorEncoding
+	DisplayNits         float32
+	Warning             func(Diagnostic)
 }
 
 // Spline 描述编码用矢量样条曲线（ISO/IEC 18181-1 Annex K.3）
@@ -464,23 +497,31 @@ type PatchSpec struct {
 }
 
 // EncodeOptions 指定图像编码模式、质量、封装格式与元数据配置
-// Format选择裸码流或容器封装（携带元数据或特定选项时自动封装为容器），Lossless与Modular控制无损及Modular编码，Distance、AlphaDistance、Quality与Effort调节压缩质量与算力
-// Progressive与CenterFirst控制渐进Pass与中心优先分组顺序，GroupSize、GroupSizeShift、Upsampling、ECUpsampling与UpsamplingWeights设置分组与上采样，ColorEncoding、ICCProfile、ToneMapping、Preview、Splines、Patches与UseLFFrame配置色彩与编码特性
-// Level指定jxll档次，Exif、Exifs、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，Workers与Limits限制并发和资源上限
+// Format选择裸码流或容器封装（携带元数据或特定选项时自动封装为容器），Lossless、Modular、ModularXYB与ChromaSubsampling控制无损、Modular及色彩编码模式
+// Distance、AlphaDistance、Quality与Effort调节压缩质量与算力，Progressive、ProgressiveDC、UseLFFrame、CenterFirst与CenterPoint控制渐进解码与中心优先顺序
+// GroupSize、GroupSizeShift、Upsampling、ECUpsampling、AlreadyDownsampled、UpsamplingMode与UpsamplingWeights设置分组与上采样，DiscardInvisible与PremultiplyAlpha控制透明通道预处理
+// ColorEncoding、ICCProfile、ToneMapping、Preview、Splines与Patches配置色彩与编码特性，Level、Exif、Exifs、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，Workers与Limits限制并发和资源上限
 type EncodeOptions struct {
 	Format                Format
 	Lossless              bool
 	Modular               bool
+	ModularXYB            bool
+	ChromaSubsampling     ChromaSubsampling
 	Distance              float32
 	AlphaDistance         float32
 	Quality               float32
 	Effort                int
 	Progressive           bool
+	ProgressiveDC         uint8
 	GroupSize             int
 	GroupSizeShift        int
 	Upsampling            uint32
 	ECUpsampling          []uint32
+	AlreadyDownsampled    bool
+	UpsamplingMode        UpsamplingMode
 	UpsamplingWeights     *UpsamplingWeights
+	DiscardInvisible      bool
+	PremultiplyAlpha      bool
 	BitDepth              BitDepth
 	Orientation           Orientation
 	IntrinsicWidth        int
@@ -492,6 +533,7 @@ type EncodeOptions struct {
 	RestorationFilter     *RestorationFilter
 	Preview               *Raster
 	CenterFirst           bool
+	CenterPoint           *image.Point
 	PhotonNoiseISO        float32
 	NoiseLUT              *[8]float32
 	Splines               []Spline
@@ -513,9 +555,12 @@ type EncodeOptions struct {
 }
 
 // JPEGTranscodeOptions 指定JPEG比特级无损转码为JXL容器的选项
+// UseCfL对4:4:4 JPEG启用色度亮度相关性预测压缩，SkipReconstruction省略jbrd重建盒仅输出无损像素转码流
 // CompressMeta控制是否使用Brotli压缩提取出的EXIF与XMP等元数据盒，ExtraBoxes附加自定义顶层容器盒，PartialCodestreamSize大于0时按分片写入jxlp盒
 // Workers限制VarDCT重建编码并发Goroutine数量（零值自动选择），Limits限制输入字节、像素数与工作内存上限
 type JPEGTranscodeOptions struct {
+	UseCfL                bool
+	SkipReconstruction    bool
 	CompressMeta          bool
 	ExtraBoxes            []Box
 	PartialCodestreamSize int

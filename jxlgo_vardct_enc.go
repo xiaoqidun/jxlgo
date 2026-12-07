@@ -1189,7 +1189,7 @@ func encodeVarDCTCore(
 // 返回: [][]byte 编码生成的帧分段字节列表, *vardctFrameData 编码过程中的VarDCT帧数据, error 编码错误
 func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamHeader, fh *frameHeader, opts EncodeOptions, feat *frameFeaturesEncode) ([][]byte, *vardctFrameData, error) {
 	colorRaster := raster
-	if fh.upsampling > 1 {
+	if fh.upsampling > 1 && !opts.AlreadyDownsampled {
 		colorRaster = downsampleRasterColor(raster, int(fh.upsampling))
 	}
 	w, h := colorRaster.Width, colorRaster.Height
@@ -1201,30 +1201,21 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 	if effort <= 0 {
 		effort = 7
 	}
-	xP, yP, bP := rasterToXYBPlanes(colorRaster, hdr.colorEncoding, hdr.iccProfile, hdr.opsinMatrix, hdr.toneMapping.IntensityTarget)
+	var srcP [3][]float32
+	if fh.doYCbCr {
+		rP := colorRaster.Planes[0]
+		gP, bP := rP, rP
+		if colorRaster.ColorChannels >= 3 {
+			gP, bP = colorRaster.Planes[1], colorRaster.Planes[2]
+		}
+		srcP[0], srcP[1], srcP[2] = rgbToYCbCr(rP, gP, bP)
+	} else {
+		srcP[0], srcP[1], srcP[2] = rasterToXYBPlanes(colorRaster, hdr.colorEncoding, hdr.iccProfile, hdr.opsinMatrix, hdr.toneMapping.IntensityTarget)
+	}
 	bw := (w + 7) / 8
 	bh := (h + 7) / 8
 	padW := bw * 8
 	padH := bh * 8
-	var padded [3][]float32
-	srcP := [3][]float32{xP, yP, bP}
-	for c := range 3 {
-		dst := make([]float32, padW*padH)
-		for y := range padH {
-			sy := min(y, h-1)
-			sRow := srcP[c][sy*w : (sy+1)*w]
-			dRow := dst[y*padW : (y+1)*padW]
-			copy(dRow[:w], sRow)
-			last := sRow[w-1]
-			for x := w; x < padW; x++ {
-				dRow[x] = last
-			}
-		}
-		padded[c] = dst
-	}
-	if fh.restoration.Gaborish {
-		applyInverseGaborish(padded, padW, padH, fh.restoration)
-	}
 	targetQ := 0.85 / dist
 	baseHFMul := int32(16)
 	if dist < 0.25 {
@@ -1249,9 +1240,15 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 	}
 	qlf := uint32(qlfFloat)
 	lfDequant := [3]float32{1.0 / 4096.0, 1.0 / 512.0, 1.0 / 256.0}
+	corr := lfChannelCorr{colourFactor: 84, baseCorrX: 0.0, baseCorrB: 1.0, xFactorLF: 128, bFactorLF: 128}
+	lfDef, corrDef := true, true
+	if fh.doYCbCr {
+		lfDequant = [3]float32{1.0 / 512.0, 1.0 / 512.0, 1.0 / 512.0}
+		corr.baseCorrB = 0.0
+		lfDef, corrDef = false, false
+	}
 	q := vardctQuantizer{globalScale: gs, quantLF: qlf}
 	bctx := blockCtxMap{ctxMap: defaultBlockCtxMapValues, numBlockCtx: 15}
-	corr := lfChannelCorr{colourFactor: 84, baseCorrX: 0.0, baseCorrB: 1.0, xFactorLF: 128, bFactorLF: 128}
 	vd := initVarDCTFrameData(fh, lfDequant, q, bctx, corr)
 	dm := &dequantMatrices{}
 	for idx := range 17 {
@@ -1262,107 +1259,6 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 		}
 	}
 	vd.dequant = dm
-	gd := fh.groupDim()
-	gBlocks := gd / 8
-	covered := make([]bool, bw*bh)
-	isFreeRect := func(bx, by, rx, ry int) bool {
-		gxRem := gBlocks - (bx % gBlocks)
-		gyRem := gBlocks - (by % gBlocks)
-		if bx+rx > bw || by+ry > bh || gxRem < rx || gyRem < ry {
-			return false
-		}
-		for dy := range ry {
-			for dx := range rx {
-				if covered[(by+dy)*bw+(bx+dx)] {
-					return false
-				}
-			}
-		}
-		return true
-	}
-	for by := range bh {
-		for bx := range bw {
-			if covered[by*bw+bx] {
-				continue
-			}
-			dt := uint8(dct8x8)
-			cx, cy := 1, 1
-			if effort >= 5 {
-				switch {
-				case effort >= 8 && isFreeRect(bx, by, 8, 8) && blockRectVariance(padded[1], padW, bx*8, by*8, 64, 64) < 0.00004*dist:
-					dt, cx, cy = dct64x64, 8, 8
-				case isFreeRect(bx, by, 4, 4) && blockRectVariance(padded[1], padW, bx*8, by*8, 32, 32) < 0.00015*dist:
-					dt, cx, cy = dct32x32, 4, 4
-				case effort >= 7 && isFreeRect(bx, by, 4, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 32, 16) < 0.00025*dist:
-					dt, cx, cy = dct16x32, 4, 2
-				case effort >= 7 && isFreeRect(bx, by, 2, 4) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 32) < 0.00025*dist:
-					dt, cx, cy = dct32x16, 2, 4
-				case isFreeRect(bx, by, 2, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 16) < 0.0006*dist:
-					dt, cx, cy = dct16x16, 2, 2
-				case effort >= 7 && isFreeRect(bx, by, 2, 1) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 8) < 0.0008*dist:
-					dt, cx, cy = dct8x16, 2, 1
-				case effort >= 7 && isFreeRect(bx, by, 1, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 8, 16) < 0.0008*dist:
-					dt, cx, cy = dct16x8, 1, 2
-				}
-			}
-			v8 := blockRectVariance(padded[1], padW, bx*8, by*8, cx*8, cy*8)
-			if dt == dct8x8 && effort >= 8 && v8 > 0.04 {
-				vt := blockRectVariance(padded[1], padW, bx*8, by*8, 8, 4)
-				vb := blockRectVariance(padded[1], padW, bx*8, by*8+4, 8, 4)
-				vl := blockRectVariance(padded[1], padW, bx*8, by*8, 4, 8)
-				vr := blockRectVariance(padded[1], padW, bx*8+4, by*8, 4, 8)
-				if vt+vb < v8*0.8 && vt+vb <= vl+vr {
-					dt = dct4x8
-				} else if vl+vr < v8*0.8 {
-					dt = dct8x4
-				} else if effort >= 9 {
-					q0 := blockRectVariance(padded[1], padW, bx*8, by*8, 4, 4)
-					q1 := blockRectVariance(padded[1], padW, bx*8+4, by*8, 4, 4)
-					q2 := blockRectVariance(padded[1], padW, bx*8, by*8+4, 4, 4)
-					q3 := blockRectVariance(padded[1], padW, bx*8+4, by*8+4, 4, 4)
-					qs := [4]float64{q0, q1, q2, q3}
-					maxQ := 0
-					sumQ := q0 + q1 + q2 + q3
-					for qi := 1; qi < 4; qi++ {
-						if qs[qi] > qs[maxQ] {
-							maxQ = qi
-						}
-					}
-					if qs[maxQ] > 0.02 && qs[maxQ] > sumQ*0.65 {
-						dt = uint8(dctAFV0 + maxQ)
-					} else if v8 > 0.09 {
-						dt = dct4x4
-					}
-				} else if v8 > 0.09 {
-					dt = dct4x4
-				}
-			}
-			mul := baseHFMul
-			if v8 > 0.015 {
-				mul = max(int32(1), int32(math.Round(float64(baseHFMul)*0.75)))
-			} else if v8 < 0.0004 {
-				mul = min(int32(256), int32(math.Round(float64(baseHFMul)*1.2)))
-			}
-			sh := int32(4)
-			if v8 > 0.008 {
-				sh = 2
-			} else if v8 < 0.0005 {
-				sh = 6
-			}
-			for dy := range cy {
-				for dx := range cx {
-					idx := (by+dy)*bw + (bx + dx)
-					covered[idx] = true
-					vd.blockMeta[idx] = vardctBlockMeta{
-						dctType: dt,
-						hfMul:   mul,
-						isStart: dx == 0 && dy == 0,
-					}
-					vd.sharpness[idx] = sh
-				}
-			}
-		}
-	}
 	invScale := 65536.0 / (float64(q.globalScale) * float64(q.quantLF))
 	mDC := [3]float64{
 		float64(lfDequant[0]) * invScale,
@@ -1370,217 +1266,412 @@ func encodeVarDCTFrameData(ctx context.Context, raster *Raster, hdr *codestreamH
 		float64(lfDequant[2]) * invScale,
 	}
 	invGS := 65536.0 / float64(q.globalScale)
-	qmScale := [3]float64{
-		math.Pow(0.8, float64(int(fh.xQMScale)-2)),
-		1.0,
-		math.Pow(0.8, float64(int(fh.bQMScale)-2)),
+	qmScale := [3]float64{1.0, 1.0, 1.0}
+	if hdr.xybEncoded {
+		qmScale[0] = math.Pow(0.8, float64(int(fh.xQMScale)-2))
+		qmScale[2] = math.Pow(0.8, float64(int(fh.bQMScale)-2))
 	}
 	oim := hdr.opsinMatrix
 	qbn := float64(oim.QuantBiasNumerator)
-	kXLF := float64(corr.baseCorrX)
-	kBLF := float64(corr.baseCorrB)
-	numBlocksTotal := bw * bh
-	rawCoeffs := [3][][]float64{
-		make([][]float64, numBlocksTotal),
-		make([][]float64, numBlocksTotal),
-		make([][]float64, numBlocksTotal),
-	}
-	lfRaw := [3][]float64{
-		make([]float64, numBlocksTotal),
-		make([]float64, numBlocksTotal),
-		make([]float64, numBlocksTotal),
-	}
-	if err := runWorkers(ctx, opts.Workers, bh, func(_ context.Context, by int) error {
-		for bx := range bw {
-			bi := by*bw + bx
-			meta := vd.blockMeta[bi]
-			if !meta.isStart {
-				continue
-			}
-			info := dctTypes[meta.dctType]
-			cols, rows := info.cols, info.rows
-			cx, cy := info.coveredX, info.coveredY
-			samp := make([]float64, cols*rows)
-			for c := range 3 {
-				src := padded[c]
-				for dy := range rows {
-					sOff := (by*8+dy)*padW + bx*8
-					dOff := dy * cols
-					for dx := range cols {
-						samp[dOff+dx] = float64(src[sOff+dx])
+	if vd.anySub {
+		for i := range vd.blockMeta {
+			vd.blockMeta[i] = vardctBlockMeta{dctType: dct8x8, hfMul: baseHFMul, isStart: true}
+			vd.sharpness[i] = 4
+		}
+		for c := range 3 {
+			sh := 1 << vd.chanHShift[c]
+			sv := 1 << vd.chanVShift[c]
+			cw := (w + sh - 1) / sh
+			ch := (h + sv - 1) / sv
+			sub := srcP[c]
+			if sh > 1 || sv > 1 {
+				sub = make([]float32, cw*ch)
+				for y := range ch {
+					sy0 := y * sv
+					sy1 := min(sy0+sv, h)
+					for x := range cw {
+						sx0 := x * sh
+						sx1 := min(sx0+sh, w)
+						var sum float64
+						for sy := sy0; sy < sy1; sy++ {
+							for sx := sx0; sx < sx1; sx++ {
+								sum += float64(srcP[c][sy*w+sx])
+							}
+						}
+						sub[y*cw+x] = float32(sum / float64((sy1-sy0)*(sx1-sx0)))
 					}
 				}
-				coeffs := samplesToTransformCoeffs(samp, int(meta.dctType))
-				rawCoeffs[c][bi] = coeffs
-				lfBlk := extractLF(coeffs, int(meta.dctType))
-				for dy := range cy {
-					for dx := range cx {
-						lfRaw[c][(by+dy)*bw+(bx+dx)] = lfBlk[dy*cx+dx]
+			}
+			cbw, cbh := vd.lfBlocksW[c], vd.lfBlocksH[c]
+			cpw, cph := cbw*8, cbh*8
+			cpad := make([]float32, cpw*cph)
+			for y := range cph {
+				sy := min(y, ch-1)
+				sRow := sub[sy*cw : (sy+1)*cw]
+				dRow := cpad[y*cpw : (y+1)*cpw]
+				copy(dRow[:cw], sRow)
+				last := sRow[cw-1]
+				for x := cw; x < cpw; x++ {
+					dRow[x] = last
+				}
+			}
+			dqC := dm.mats[dctTypes[dct8x8].quantIdx][c]
+			mulC := (invGS / float64(baseHFMul)) * qmScale[c]
+			qbC := float64(oim.QuantBias[c])
+			samp := make([]float64, 64)
+			for by := range cbh {
+				for bx := range cbw {
+					bi := by*cbw + bx
+					for dy := range 8 {
+						sOff := (by*8+dy)*cpw + bx*8
+						for dx := range 8 {
+							samp[dy*8+dx] = float64(cpad[sOff+dx])
+						}
+					}
+					coeffs := samplesToTransformCoeffs(samp, dct8x8)
+					qdc := int32(math.Round(coeffs[0] / mDC[c]))
+					vd.lfQuant[c][bi] = qdc
+					vd.lfPlanes[c][bi] = float64(qdc) * mDC[c]
+					qArr := make([]int32, 64)
+					anyAC := false
+					for pos := 1; pos < 64; pos++ {
+						qv := quantizeACCoeff(coeffs[pos], mulC*dqC[pos], qbC, qbn)
+						if qv != 0 {
+							qArr[pos] = qv
+							anyAC = true
+						}
+					}
+					if anyAC {
+						vd.blockCoeffs[c][bi] = qArr
 					}
 				}
 			}
 		}
-		return nil
-	}); err != nil {
-		return nil, nil, err
-	}
-	for i := range numBlocksTotal {
-		qy := int32(math.Round(lfRaw[1][i] / mDC[1]))
-		vd.lfQuant[1][i] = qy
-		recY := float64(qy) * mDC[1]
-		vd.lfPlanes[1][i] = recY
-		qx := int32(math.Round((lfRaw[0][i] - kXLF*recY) / mDC[0]))
-		vd.lfQuant[0][i] = qx
-		vd.lfPlanes[0][i] = float64(qx)*mDC[0] + kXLF*recY
-		qb := int32(math.Round((lfRaw[2][i] - kBLF*recY) / mDC[2]))
-		vd.lfQuant[2][i] = qb
-		vd.lfPlanes[2][i] = float64(qb)*mDC[2] + kBLF*recY
-	}
-	if effort >= 5 {
-		for cy64 := range vd.corrH {
-			for cx64 := range vd.corrW {
-				var sumYY, sumXY, sumBY float64
-				byStart, byEnd := cy64*8, min(bh, (cy64+1)*8)
-				bxStart, bxEnd := cx64*8, min(bw, (cx64+1)*8)
-				for by := byStart; by < byEnd; by++ {
-					for bx := bxStart; bx < bxEnd; bx++ {
-						bi := by*bw + bx
-						meta := vd.blockMeta[bi]
-						if !meta.isStart {
-							continue
+	} else {
+		var padded [3][]float32
+		for c := range 3 {
+			dst := make([]float32, padW*padH)
+			for y := range padH {
+				sy := min(y, h-1)
+				sRow := srcP[c][sy*w : (sy+1)*w]
+				dRow := dst[y*padW : (y+1)*padW]
+				copy(dRow[:w], sRow)
+				last := sRow[w-1]
+				for x := w; x < padW; x++ {
+					dRow[x] = last
+				}
+			}
+			padded[c] = dst
+		}
+		if fh.restoration.Gaborish {
+			applyInverseGaborish(padded, padW, padH, fh.restoration)
+		}
+		gd := fh.groupDim()
+		gBlocks := gd / 8
+		covered := make([]bool, bw*bh)
+		isFreeRect := func(bx, by, rx, ry int) bool {
+			gxRem := gBlocks - (bx % gBlocks)
+			gyRem := gBlocks - (by % gBlocks)
+			if bx+rx > bw || by+ry > bh || gxRem < rx || gyRem < ry {
+				return false
+			}
+			for dy := range ry {
+				for dx := range rx {
+					if covered[(by+dy)*bw+(bx+dx)] {
+						return false
+					}
+				}
+			}
+			return true
+		}
+		for by := range bh {
+			for bx := range bw {
+				if covered[by*bw+bx] {
+					continue
+				}
+				dt := uint8(dct8x8)
+				cx, cy := 1, 1
+				if effort >= 5 {
+					switch {
+					case effort >= 8 && isFreeRect(bx, by, 8, 8) && blockRectVariance(padded[1], padW, bx*8, by*8, 64, 64) < 0.00004*dist:
+						dt, cx, cy = dct64x64, 8, 8
+					case isFreeRect(bx, by, 4, 4) && blockRectVariance(padded[1], padW, bx*8, by*8, 32, 32) < 0.00015*dist:
+						dt, cx, cy = dct32x32, 4, 4
+					case effort >= 7 && isFreeRect(bx, by, 4, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 32, 16) < 0.00025*dist:
+						dt, cx, cy = dct16x32, 4, 2
+					case effort >= 7 && isFreeRect(bx, by, 2, 4) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 32) < 0.00025*dist:
+						dt, cx, cy = dct32x16, 2, 4
+					case isFreeRect(bx, by, 2, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 16) < 0.0006*dist:
+						dt, cx, cy = dct16x16, 2, 2
+					case effort >= 7 && isFreeRect(bx, by, 2, 1) && blockRectVariance(padded[1], padW, bx*8, by*8, 16, 8) < 0.0008*dist:
+						dt, cx, cy = dct8x16, 2, 1
+					case effort >= 7 && isFreeRect(bx, by, 1, 2) && blockRectVariance(padded[1], padW, bx*8, by*8, 8, 16) < 0.0008*dist:
+						dt, cx, cy = dct16x8, 1, 2
+					}
+				}
+				v8 := blockRectVariance(padded[1], padW, bx*8, by*8, cx*8, cy*8)
+				if dt == dct8x8 && effort >= 8 && v8 > 0.04 {
+					vt := blockRectVariance(padded[1], padW, bx*8, by*8, 8, 4)
+					vb := blockRectVariance(padded[1], padW, bx*8, by*8+4, 8, 4)
+					vl := blockRectVariance(padded[1], padW, bx*8, by*8, 4, 8)
+					vr := blockRectVariance(padded[1], padW, bx*8+4, by*8, 4, 8)
+					if vt+vb < v8*0.8 && vt+vb <= vl+vr {
+						dt = dct4x8
+					} else if vl+vr < v8*0.8 {
+						dt = dct8x4
+					} else if effort >= 9 {
+						q0 := blockRectVariance(padded[1], padW, bx*8, by*8, 4, 4)
+						q1 := blockRectVariance(padded[1], padW, bx*8+4, by*8, 4, 4)
+						q2 := blockRectVariance(padded[1], padW, bx*8, by*8+4, 4, 4)
+						q3 := blockRectVariance(padded[1], padW, bx*8+4, by*8+4, 4, 4)
+						qs := [4]float64{q0, q1, q2, q3}
+						maxQ := 0
+						sumQ := q0 + q1 + q2 + q3
+						for qi := 1; qi < 4; qi++ {
+							if qs[qi] > qs[maxQ] {
+								maxQ = qi
+							}
 						}
-						info := dctTypes[meta.dctType]
-						cRows, cCols := info.coeffRows, info.coeffCols
-						lfx, lfy := cCols/8, cRows/8
-						cyArr := rawCoeffs[1][bi]
-						cxArr := rawCoeffs[0][bi]
-						cbArr := rawCoeffs[2][bi]
-						for y := range cRows {
-							rOff := y * cCols
-							for x := range cCols {
-								if x < lfx && y < lfy {
-									continue
+						if qs[maxQ] > 0.02 && qs[maxQ] > sumQ*0.65 {
+							dt = uint8(dctAFV0 + maxQ)
+						} else if v8 > 0.09 {
+							dt = dct4x4
+						}
+					} else if v8 > 0.09 {
+						dt = dct4x4
+					}
+				}
+				mul := baseHFMul
+				if v8 > 0.015 {
+					mul = max(int32(1), int32(math.Round(float64(baseHFMul)*0.75)))
+				} else if v8 < 0.0004 {
+					mul = min(int32(256), int32(math.Round(float64(baseHFMul)*1.2)))
+				}
+				sh := int32(4)
+				if v8 > 0.008 {
+					sh = 2
+				} else if v8 < 0.0005 {
+					sh = 6
+				}
+				for dy := range cy {
+					for dx := range cx {
+						idx := (by+dy)*bw + (bx + dx)
+						covered[idx] = true
+						vd.blockMeta[idx] = vardctBlockMeta{
+							dctType: dt,
+							hfMul:   mul,
+							isStart: dx == 0 && dy == 0,
+						}
+						vd.sharpness[idx] = sh
+					}
+				}
+			}
+		}
+		kXLF := float64(corr.baseCorrX)
+		kBLF := float64(corr.baseCorrB)
+		numBlocksTotal := bw * bh
+		rawCoeffs := [3][][]float64{
+			make([][]float64, numBlocksTotal),
+			make([][]float64, numBlocksTotal),
+			make([][]float64, numBlocksTotal),
+		}
+		lfRaw := [3][]float64{
+			make([]float64, numBlocksTotal),
+			make([]float64, numBlocksTotal),
+			make([]float64, numBlocksTotal),
+		}
+		if err := runWorkers(ctx, opts.Workers, bh, func(_ context.Context, by int) error {
+			for bx := range bw {
+				bi := by*bw + bx
+				meta := vd.blockMeta[bi]
+				if !meta.isStart {
+					continue
+				}
+				info := dctTypes[meta.dctType]
+				cols, rows := info.cols, info.rows
+				cx, cy := info.coveredX, info.coveredY
+				samp := make([]float64, cols*rows)
+				for c := range 3 {
+					src := padded[c]
+					for dy := range rows {
+						sOff := (by*8+dy)*padW + bx*8
+						dOff := dy * cols
+						for dx := range cols {
+							samp[dOff+dx] = float64(src[sOff+dx])
+						}
+					}
+					coeffs := samplesToTransformCoeffs(samp, int(meta.dctType))
+					rawCoeffs[c][bi] = coeffs
+					lfBlk := extractLF(coeffs, int(meta.dctType))
+					for dy := range cy {
+						for dx := range cx {
+							lfRaw[c][(by+dy)*bw+(bx+dx)] = lfBlk[dy*cx+dx]
+						}
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, nil, err
+		}
+		for i := range numBlocksTotal {
+			qy := int32(math.Round(lfRaw[1][i] / mDC[1]))
+			vd.lfQuant[1][i] = qy
+			recY := float64(qy) * mDC[1]
+			vd.lfPlanes[1][i] = recY
+			qx := int32(math.Round((lfRaw[0][i] - kXLF*recY) / mDC[0]))
+			vd.lfQuant[0][i] = qx
+			vd.lfPlanes[0][i] = float64(qx)*mDC[0] + kXLF*recY
+			qb := int32(math.Round((lfRaw[2][i] - kBLF*recY) / mDC[2]))
+			vd.lfQuant[2][i] = qb
+			vd.lfPlanes[2][i] = float64(qb)*mDC[2] + kBLF*recY
+		}
+		if effort >= 5 && !fh.doYCbCr {
+			for cy64 := range vd.corrH {
+				for cx64 := range vd.corrW {
+					var sumYY, sumXY, sumBY float64
+					byStart, byEnd := cy64*8, min(bh, (cy64+1)*8)
+					bxStart, bxEnd := cx64*8, min(bw, (cx64+1)*8)
+					for by := byStart; by < byEnd; by++ {
+						for bx := bxStart; bx < bxEnd; bx++ {
+							bi := by*bw + bx
+							meta := vd.blockMeta[bi]
+							if !meta.isStart {
+								continue
+							}
+							info := dctTypes[meta.dctType]
+							cRows, cCols := info.coeffRows, info.coeffCols
+							lfx, lfy := cCols/8, cRows/8
+							cyArr := rawCoeffs[1][bi]
+							cxArr := rawCoeffs[0][bi]
+							cbArr := rawCoeffs[2][bi]
+							for y := range cRows {
+								rOff := y * cCols
+								for x := range cCols {
+									if x < lfx && y < lfy {
+										continue
+									}
+									yv := cyArr[rOff+x]
+									sumYY += yv * yv
+									sumXY += cxArr[rOff+x] * yv
+									sumBY += (cbArr[rOff+x] - yv) * yv
 								}
-								yv := cyArr[rOff+x]
-								sumYY += yv * yv
-								sumXY += cxArr[rOff+x] * yv
-								sumBY += (cbArr[rOff+x] - yv) * yv
 							}
 						}
 					}
-				}
-				if sumYY > 1e-6 {
-					dx := int32(math.Round((sumXY / sumYY) * float64(corr.colourFactor)))
-					db := int32(math.Round((sumBY / sumYY) * float64(corr.colourFactor)))
-					if dx < -128 {
-						dx = -128
-					} else if dx > 127 {
-						dx = 127
+					if sumYY > 1e-6 {
+						dx := int32(math.Round((sumXY / sumYY) * float64(corr.colourFactor)))
+						db := int32(math.Round((sumBY / sumYY) * float64(corr.colourFactor)))
+						if dx < -128 {
+							dx = -128
+						} else if dx > 127 {
+							dx = 127
+						}
+						if db < -128 {
+							db = -128
+						} else if db > 127 {
+							db = 127
+						}
+						vd.xFromY[cy64*vd.corrW+cx64] = dx
+						vd.bFromY[cy64*vd.corrW+cx64] = db
 					}
-					if db < -128 {
-						db = -128
-					} else if db > 127 {
-						db = 127
-					}
-					vd.xFromY[cy64*vd.corrW+cx64] = dx
-					vd.bFromY[cy64*vd.corrW+cx64] = db
 				}
 			}
 		}
-	}
-	if err := runWorkers(ctx, opts.Workers, bh, func(_ context.Context, by int) error {
-		for bx := range bw {
-			bi := by*bw + bx
-			meta := vd.blockMeta[bi]
-			if !meta.isStart {
-				continue
-			}
-			info := dctTypes[meta.dctType]
-			cCols, cRows := info.coeffCols, info.coeffRows
-			lfx, lfy := cCols/8, cRows/8
-			size := cCols * cRows
-			mulBase := invGS / float64(meta.hfMul)
-			cIdx := (by/8)*vd.corrW + (bx / 8)
-			kX := float64(corr.baseCorrX) + float64(vd.xFromY[cIdx])/float64(corr.colourFactor)
-			kB := float64(corr.baseCorrB) + float64(vd.bFromY[cIdx])/float64(corr.colourFactor)
-			dqY := dm.mats[info.quantIdx][1]
-			dqX := dm.mats[info.quantIdx][0]
-			dqB := dm.mats[info.quantIdx][2]
-			mulY := mulBase * qmScale[1]
-			mulX := mulBase * qmScale[0]
-			mulB := mulBase * qmScale[2]
-			qbY := float64(oim.QuantBias[1])
-			qbX := float64(oim.QuantBias[0])
-			qbB := float64(oim.QuantBias[2])
-			qY := make([]int32, size)
-			qX := make([]int32, size)
-			qB := make([]int32, size)
-			recY := make([]float64, size)
-			anyY, anyX, anyB := false, false, false
-			for y := range cRows {
-				rOff := y * cCols
-				for x := range cCols {
-					if x < lfx && y < lfy {
-						continue
-					}
-					pos := rOff + x
-					stepY := mulY * dqY[pos]
-					vy := quantizeACCoeff(rawCoeffs[1][bi][pos], stepY, qbY, qbn)
-					if vy != 0 {
-						qY[pos] = vy
-						recY[pos] = dequantizeACCoeff(vy, stepY, qbY, qbn)
-						anyY = true
-					}
-					stepX := mulX * dqX[pos]
-					vx := quantizeACCoeff(rawCoeffs[0][bi][pos]-kX*recY[pos], stepX, qbX, qbn)
-					if vx != 0 {
-						qX[pos] = vx
-						anyX = true
-					}
-					stepB := mulB * dqB[pos]
-					vb := quantizeACCoeff(rawCoeffs[2][bi][pos]-kB*recY[pos], stepB, qbB, qbn)
-					if vb != 0 {
-						qB[pos] = vb
-						anyB = true
+		if err := runWorkers(ctx, opts.Workers, bh, func(_ context.Context, by int) error {
+			for bx := range bw {
+				bi := by*bw + bx
+				meta := vd.blockMeta[bi]
+				if !meta.isStart {
+					continue
+				}
+				info := dctTypes[meta.dctType]
+				cCols, cRows := info.coeffCols, info.coeffRows
+				lfx, lfy := cCols/8, cRows/8
+				size := cCols * cRows
+				mulBase := invGS / float64(meta.hfMul)
+				cIdx := (by/8)*vd.corrW + (bx / 8)
+				kX := float64(corr.baseCorrX) + float64(vd.xFromY[cIdx])/float64(corr.colourFactor)
+				kB := float64(corr.baseCorrB) + float64(vd.bFromY[cIdx])/float64(corr.colourFactor)
+				dqY := dm.mats[info.quantIdx][1]
+				dqX := dm.mats[info.quantIdx][0]
+				dqB := dm.mats[info.quantIdx][2]
+				mulY := mulBase * qmScale[1]
+				mulX := mulBase * qmScale[0]
+				mulB := mulBase * qmScale[2]
+				qbY := float64(oim.QuantBias[1])
+				qbX := float64(oim.QuantBias[0])
+				qbB := float64(oim.QuantBias[2])
+				qY := make([]int32, size)
+				qX := make([]int32, size)
+				qB := make([]int32, size)
+				recY := make([]float64, size)
+				anyY, anyX, anyB := false, false, false
+				for y := range cRows {
+					rOff := y * cCols
+					for x := range cCols {
+						if x < lfx && y < lfy {
+							continue
+						}
+						pos := rOff + x
+						stepY := mulY * dqY[pos]
+						vy := quantizeACCoeff(rawCoeffs[1][bi][pos], stepY, qbY, qbn)
+						if vy != 0 {
+							qY[pos] = vy
+							recY[pos] = dequantizeACCoeff(vy, stepY, qbY, qbn)
+							anyY = true
+						}
+						stepX := mulX * dqX[pos]
+						vx := quantizeACCoeff(rawCoeffs[0][bi][pos]-kX*recY[pos], stepX, qbX, qbn)
+						if vx != 0 {
+							qX[pos] = vx
+							anyX = true
+						}
+						stepB := mulB * dqB[pos]
+						vb := quantizeACCoeff(rawCoeffs[2][bi][pos]-kB*recY[pos], stepB, qbB, qbn)
+						if vb != 0 {
+							qB[pos] = vb
+							anyB = true
+						}
 					}
 				}
+				if anyY {
+					vd.blockCoeffs[1][bi] = qY
+				}
+				if anyX {
+					vd.blockCoeffs[0][bi] = qX
+				}
+				if anyB {
+					vd.blockCoeffs[2][bi] = qB
+				}
 			}
-			if anyY {
-				vd.blockCoeffs[1][bi] = qY
-			}
-			if anyX {
-				vd.blockCoeffs[0][bi] = qX
-			}
-			if anyB {
-				vd.blockCoeffs[2][bi] = qB
-			}
+			return nil
+		}); err != nil {
+			return nil, nil, err
 		}
-		return nil
-	}); err != nil {
-		return nil, nil, err
 	}
 	var extraChans []modularChannel
 	var extraQuant []int32
 	if len(raster.ExtraChannels) > 0 {
-		allChans := rasterToModularChannels(raster, hdr.bitDepth, fh.upsampling, fh.ecUpsampling)
+		allChans := rasterToModularChannels(raster, hdr.bitDepth, fh.upsampling, fh.ecUpsampling, opts.AlreadyDownsampled)
 		extraChans = allChans[raster.ColorChannels:]
 		extraQuant = computeExtraQuantSteps(raster.ExtraChannels, opts)
 	}
-	sections, err := encodeVarDCTCore(ctx, fh, hdr, vd, true, true, nil, extraChans, extraQuant, feat, opts.Workers)
+	sections, err := encodeVarDCTCore(ctx, fh, hdr, vd, lfDef, corrDef, nil, extraChans, extraQuant, feat, opts.Workers)
 	if err != nil {
 		return nil, nil, err
 	}
 	return sections, vd, nil
 }
 
-// encodeLFFrameFromVarDCT 从VarDCT低频平面构造并编码独立Modular低频参考帧比特流
-// 入参: ctx 控制取消的Context, vd 主帧VarDCT数据结构, hdr 码流头, workers 并发工作Goroutine数量
-// 返回: []byte 完整独立LF帧字节切片, error 编码错误
-func encodeLFFrameFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *codestreamHeader, workers int) ([]byte, error) {
+// encodeModularLFFrame 从VarDCT低频平面构造并编码指定级别的独立Modular低频参考帧比特流
+// 入参: ctx 控制取消的Context, vd 来源VarDCT数据结构, hdr 码流头, lfLevel 目标LF帧级别（1或2）, workers 并发工作Goroutine数量
+// 返回: []byte 完整独立Modular LF帧字节切片, error 编码错误
+func encodeModularLFFrame(ctx context.Context, vd *vardctFrameData, hdr *codestreamHeader, lfLevel uint8, workers int) ([]byte, error) {
 	lfFH := &frameHeader{
 		frameType:      FrameLF,
 		encoding:       EncodingModular,
-		lfLevel:        1,
+		lfLevel:        lfLevel,
 		upsampling:     1,
 		ecUpsampling:   make([]uint32, len(hdr.extraChannels)),
 		groupSizeShift: 1,
@@ -1654,4 +1745,90 @@ func encodeLFFrameFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *code
 		bw.writeBytesAligned(s)
 	}
 	return bw.bytes(), nil
+}
+
+// encodeLFFramesFromVarDCT 按指定级数（1或2）生成独立低频参考帧序列，2级时依次输出lfLevel=2与lfLevel=1递归LF帧
+// 入参: ctx 控制取消的Context, vd 主帧VarDCT数据结构, hdr 码流头, opts 主帧编码选项, dcLevel 渐进低频参考帧级数（1或2）
+// 返回: [][]byte 按码流写入顺序排列的LF帧字节切片列表, error 编码错误
+func encodeLFFramesFromVarDCT(ctx context.Context, vd *vardctFrameData, hdr *codestreamHeader, opts EncodeOptions, dcLevel int) ([][]byte, error) {
+	if dcLevel <= 1 || ((hdr.width+7)/8 <= 8 && (hdr.height+7)/8 <= 8) {
+		b, err := encodeModularLFFrame(ctx, vd, hdr, 1, opts.Workers)
+		if err != nil {
+			return nil, err
+		}
+		return [][]byte{b}, nil
+	}
+	lf1FH := &frameHeader{
+		frameType:      FrameLF,
+		encoding:       EncodingVarDCT,
+		flags:          FlagUseLFFrame | FlagSkipAdaptiveLFSmoothing,
+		lfLevel:        1,
+		upsampling:     1,
+		ecUpsampling:   make([]uint32, len(hdr.extraChannels)),
+		groupSizeShift: 1,
+		xQMScale:       3,
+		bQMScale:       2,
+		passes:         PassesInfo{NumPasses: 1},
+		width:          hdr.width,
+		height:         hdr.height,
+		isLast:         false,
+		restoration:    RestorationFilter{Gaborish: false, EPFIters: 0, EPFSigmaModular: 1.0},
+	}
+	for i := range lf1FH.ecUpsampling {
+		lf1FH.ecUpsampling[i] = 1
+	}
+	lf1W, lf1H := lf1FH.codedSize()
+	planes := make([][]float32, 3+len(hdr.extraChannels))
+	for c := range 3 {
+		p := make([]float32, lf1W*lf1H)
+		for y := range lf1H {
+			sy := min(y, vd.lfBlocksH[c]-1)
+			for x := range lf1W {
+				sx := min(x, vd.lfBlocksW[c]-1)
+				p[y*lf1W+x] = float32(vd.lfPlanes[c][sy*vd.lfBlocksW[c]+sx])
+			}
+		}
+		planes[c] = p
+	}
+	for e := range hdr.extraChannels {
+		planes[3+e] = make([]float32, lf1W*lf1H)
+	}
+	lf1Raster := &Raster{
+		Width:         lf1W,
+		Height:        lf1H,
+		ColorChannels: 3,
+		BitDepth:      hdr.bitDepth,
+		ColorEncoding: ColorEncoding{ColorSpace: ColorSpaceXYB},
+		ExtraChannels: hdr.extraChannels,
+		Planes:        planes,
+	}
+	lf1Hdr := *hdr
+	lf1Hdr.colorEncoding = ColorEncoding{ColorSpace: ColorSpaceXYB}
+	lf1Hdr.iccProfile = nil
+	lf1Opts := opts
+	lf1Opts.Distance = float32(max(0.05, distanceFromOptions(opts)*0.15))
+	lf1Opts.Quality = 0
+	lf1Opts.Upsampling = 1
+	lf1Opts.ECUpsampling = nil
+	lf1Opts.AlreadyDownsampled = false
+	lf1Opts.ChromaSubsampling = ChromaSubsamplingNone
+	lf1Opts.Progressive = false
+	lf1Opts.CenterFirst = false
+	lf1Opts.Patches = nil
+	lf1Opts.Splines = nil
+	lf1Opts.PhotonNoiseISO = 0
+	lf1Opts.NoiseLUT = nil
+	lf1Sections, vd1, err := encodeVarDCTFrameData(ctx, lf1Raster, &lf1Hdr, lf1FH, lf1Opts, nil)
+	if err != nil {
+		return nil, err
+	}
+	lf2Bytes, err := encodeModularLFFrame(ctx, vd1, hdr, 2, opts.Workers)
+	if err != nil {
+		return nil, err
+	}
+	lf1BW := newBitWriter(lf1W*lf1H*2 + 256)
+	if err := writeFrameWithSections(lf1BW, lf1FH, hdr, lf1Sections, false, nil); err != nil {
+		return nil, err
+	}
+	return [][]byte{lf2Bytes, lf1BW.bytes()}, nil
 }

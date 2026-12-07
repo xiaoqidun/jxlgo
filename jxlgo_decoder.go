@@ -111,7 +111,7 @@ func newDecoderFromBytes(ctx context.Context, data []byte, opts DecodeOptions) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	pc, err := parseContainerOrCodestream(data, opts.Limits)
+	pc, err := parseContainerOrCodestream(data, opts.Limits, opts.AllowPartialFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -223,53 +223,14 @@ func (d *Decoder) Info() Info {
 // Config 返回标准库image.Config摘要
 // 返回: image.Config 包含颜色模型与显示尺寸的图像配置
 func (d *Decoder) Config() image.Config {
-	info := d.Info()
-	var cm color.Model
-	alphaIdx := -1
-	blackIdx := -1
-	var premul bool
-	for i, ec := range info.ExtraChannels {
-		if ec.Type == ExtraChannelAlpha && alphaIdx < 0 {
-			alphaIdx = i
-			premul = ec.AlphaAssociated
-		} else if ec.Type == ExtraChannelBlack && blackIdx < 0 {
-			blackIdx = i
-		}
+	d.mu.Lock()
+	hdr := d.header
+	keepOri := d.opts.KeepOrientation
+	d.mu.Unlock()
+	if hdr == nil {
+		return image.Config{}
 	}
-	highDepth := info.BitDepth.FloatSample || info.BitDepth.BitsPerSample > 8
-	switch {
-	case info.ColorEncoding.ColorSpace == ColorSpaceGray && alphaIdx < 0:
-		if highDepth {
-			cm = color.Gray16Model
-		} else {
-			cm = color.GrayModel
-		}
-	case info.ColorEncoding.ColorSpace != ColorSpaceGray && blackIdx >= 0:
-		if alphaIdx < 0 && !highDepth {
-			cm = color.CMYKModel
-		} else if highDepth {
-			cm = color.NRGBA64Model
-		} else {
-			cm = color.NRGBAModel
-		}
-	case highDepth:
-		if premul {
-			cm = color.RGBA64Model
-		} else {
-			cm = color.NRGBA64Model
-		}
-	default:
-		if premul {
-			cm = color.RGBAModel
-		} else {
-			cm = color.NRGBAModel
-		}
-	}
-	return image.Config{
-		ColorModel: cm,
-		Width:      info.Width,
-		Height:     info.Height,
-	}
+	return configFromHeader(hdr, keepOri)
 }
 
 // Frames 仅扫描所有帧头并返回帧元信息列表，不解码像素数据
@@ -313,9 +274,17 @@ func (d *Decoder) Frames() ([]FrameInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		toc, err := readFrameTOC(br, numSections)
+		toc, err := readFrameTOCEx(br, numSections, opts.AllowPartialFiles)
 		if err != nil {
+			if opts.AllowPartialFiles && len(out) > 0 {
+				break
+			}
 			return nil, err
+		}
+		avail := len(br.data) - br.byteOffset()
+		if opts.AllowPartialFiles && uint64(avail) < toc.totalLen {
+			out = append(out, fh.toInfo())
+			break
 		}
 		if _, err := br.readBytesAligned(int(toc.totalLen)); err != nil {
 			return nil, err
@@ -346,7 +315,7 @@ func (d *Decoder) DecodeFrames(ctx context.Context, fn func(Frame) error) error 
 	opts := d.opts
 	start := d.framesStart
 	d.mu.Unlock()
-	return decodeCodestreamFramesStream(ctx, pc.codestream[start:], hdr, opts, true, fn)
+	return decodeCodestreamFramesStream(ctx, pc.codestream[start:], hdr, opts, true, false, nil, fn)
 }
 
 // DecodeAll 解码所有可见帧并返回完整动画序列
@@ -366,7 +335,7 @@ func (d *Decoder) DecodeAll(ctx context.Context) (*Animation, error) {
 	start := d.framesStart
 	d.mu.Unlock()
 	var frames []Frame
-	err := decodeCodestreamFramesStream(ctx, pc.codestream[start:], hdr, opts, true, func(f Frame) error {
+	err := decodeCodestreamFramesStream(ctx, pc.codestream[start:], hdr, opts, true, false, nil, func(f Frame) error {
 		frames = append(frames, f)
 		return nil
 	})
@@ -392,7 +361,7 @@ func (d *Decoder) DecodeRaster(ctx context.Context) (*Raster, error) {
 	start := d.framesStart
 	d.mu.Unlock()
 	var first *Raster
-	err := decodeCodestreamFramesStream(ctx, pc.codestream[start:], hdr, opts, false, func(f Frame) error {
+	err := decodeCodestreamFramesStream(ctx, pc.codestream[start:], hdr, opts, false, false, nil, func(f Frame) error {
 		first = f.Raster
 		return errStopFrames
 	})
@@ -414,6 +383,109 @@ func (d *Decoder) DecodeImage(ctx context.Context) (image.Image, error) {
 		return nil, err
 	}
 	return r.Image(), nil
+}
+
+// DecodeFrame 按可见帧序号解码指定单帧，若容器含jxli帧索引盒则从最近关键帧偏移快速跳转
+// 入参: ctx 用于取消控制的Context, frameIdx 0起始的目标可见帧索引
+// 返回: *Frame 解码得到的目标帧, error 索引越界、解码器已关闭或解码错误
+func (d *Decoder) DecodeFrame(ctx context.Context, frameIdx int) (*Frame, error) {
+	ctx = normalizeContext(ctx)
+	if frameIdx < 0 {
+		return nil, formatErr("decoder", "negative frame index")
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, ErrClosed
+	}
+	pc := d.container
+	hdr := d.header
+	opts := d.opts
+	start := d.framesStart
+	d.mu.Unlock()
+	streamStart := start
+	skipPreview := false
+	curIdx := 0
+	if !opts.Uncoalesced && pc.frameIndex != nil && len(pc.frameIndex.Entries) > 0 {
+		var absOff uint64
+		var absFrame uint64
+		var bestOff uint64
+		var bestFrame uint64
+		for _, e := range pc.frameIndex.Entries {
+			absOff += e.OffsetDelta
+			absFrame += e.FrameCount
+			if absFrame > uint64(frameIdx) {
+				break
+			}
+			if absOff >= uint64(start) && absOff < uint64(len(pc.codestream)) {
+				bestOff = absOff
+				bestFrame = absFrame
+			}
+		}
+		if bestFrame > 0 && bestOff > uint64(start) {
+			streamStart = int(bestOff)
+			skipPreview = true
+			curIdx = int(bestFrame)
+		}
+	}
+	var target *Frame
+	err := decodeCodestreamFramesStream(ctx, pc.codestream[streamStart:], hdr, opts, true, skipPreview, nil, func(f Frame) error {
+		if curIdx == frameIdx {
+			cp := f
+			target = &cp
+			return errStopFrames
+		}
+		curIdx++
+		return nil
+	})
+	if err != nil && err != errStopFrames {
+		return nil, err
+	}
+	if target == nil {
+		return nil, formatErrf("decoder", "frame index %d out of range", frameIdx)
+	}
+	return target, nil
+}
+
+// DecodeRegion 解码主图像中指定矩形区域（ROI）并返回裁剪后的高精度Raster，多组单帧图像仅解码覆盖目标区域的分组
+// 入参: ctx 用于取消控制的Context, rect 目标输出坐标系中的裁剪矩形
+// 返回: *Raster 裁剪后的区域光栅数据, error 区域无效、解码器已关闭或解码错误
+func (d *Decoder) DecodeRegion(ctx context.Context, rect image.Rectangle) (*Raster, error) {
+	ctx = normalizeContext(ctx)
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, ErrClosed
+	}
+	pc := d.container
+	hdr := d.header
+	opts := d.opts
+	start := d.framesStart
+	d.mu.Unlock()
+	outW, outH := int(hdr.width), int(hdr.height)
+	if !opts.KeepOrientation {
+		outW, outH = hdr.orientedSize()
+	}
+	outROI := rect.Intersect(image.Rect(0, 0, outW, outH))
+	if outROI.Empty() {
+		return nil, formatErr("decoder", "region outside image bounds")
+	}
+	rawROI := outROI
+	if !opts.KeepOrientation && hdr.orientation > OrientationIdentity {
+		rawROI = invertOrientationRect(outROI, int(hdr.width), int(hdr.height), hdr.orientation)
+	}
+	var first *Raster
+	err := decodeCodestreamFramesStream(ctx, pc.codestream[start:], hdr, opts, false, false, &rawROI, func(f Frame) error {
+		first = f.Raster
+		return errStopFrames
+	})
+	if err != nil && err != errStopFrames {
+		return nil, err
+	}
+	if first == nil {
+		return nil, formatErr("decoder", "codestream produced no visible frames")
+	}
+	return cropRaster(first, outROI), nil
 }
 
 // DecodePreview 解码内嵌预览帧，无预览帧或设置了SkipPreview时返回nil
@@ -463,7 +535,7 @@ func (d *Decoder) DecodePreview(ctx context.Context) (*Raster, error) {
 	pfh.isLast = true
 	pfh.normalFrame = true
 	var st decodeSessionState
-	return decodeSingleFrame(ctx, payload, pfh, ptoc, numGroups, numLFGroups, numSections, &prevHdr, &st, opts)
+	return decodeSingleFrame(ctx, payload, pfh, ptoc, numGroups, numLFGroups, numSections, &prevHdr, &st, opts, nil)
 }
 
 // DecodeGainMap 解码ISO/IEC 18181-2 jhgm盒中内嵌的HDR增益图图像，无增益图时返回nil
@@ -602,12 +674,110 @@ func readLFChannelDequant(br *bitReader) ([3]float32, error) {
 	return weights, nil
 }
 
+// configFromHeader 根据码流头与方向选项构建标准库image.Config摘要
+// 入参: hdr 已解析的码流头, keepOri 是否保留原始编码方向不旋转翻转
+// 返回: image.Config 图像配置
+func configFromHeader(hdr *codestreamHeader, keepOri bool) image.Config {
+	w, h := int(hdr.width), int(hdr.height)
+	if !keepOri {
+		w, h = hdr.orientedSize()
+	}
+	var cm color.Model
+	alphaIdx := -1
+	blackIdx := -1
+	var premul bool
+	for i, ec := range hdr.extraChannels {
+		if ec.Type == ExtraChannelAlpha && alphaIdx < 0 {
+			alphaIdx = i
+			premul = ec.AlphaAssociated
+		} else if ec.Type == ExtraChannelBlack && blackIdx < 0 {
+			blackIdx = i
+		}
+	}
+	highDepth := hdr.bitDepth.FloatSample || hdr.bitDepth.BitsPerSample > 8
+	switch {
+	case hdr.colorEncoding.ColorSpace == ColorSpaceGray && alphaIdx < 0:
+		if highDepth {
+			cm = color.Gray16Model
+		} else {
+			cm = color.GrayModel
+		}
+	case hdr.colorEncoding.ColorSpace != ColorSpaceGray && blackIdx >= 0:
+		if alphaIdx < 0 && !highDepth {
+			cm = color.CMYKModel
+		} else if highDepth {
+			cm = color.NRGBA64Model
+		} else {
+			cm = color.NRGBAModel
+		}
+	case highDepth:
+		if premul {
+			cm = color.RGBA64Model
+		} else {
+			cm = color.NRGBA64Model
+		}
+	default:
+		if premul {
+			cm = color.RGBAModel
+		} else {
+			cm = color.NRGBAModel
+		}
+	}
+	return image.Config{
+		ColorModel: cm,
+		Width:      w,
+		Height:     h,
+	}
+}
+
+// cropRaster 从完整光栅图像中裁剪指定矩形区域并返回新Raster
+// 入参: src 源光栅图像, rect 输出坐标系中的裁剪矩形
+// 返回: *Raster 裁剪后的光栅图像
+func cropRaster(src *Raster, rect image.Rectangle) *Raster {
+	if rect.Min.X == 0 && rect.Min.Y == 0 && rect.Dx() == src.Width && rect.Dy() == src.Height {
+		return src
+	}
+	rw, rh := rect.Dx(), rect.Dy()
+	planes := make([][]float32, len(src.Planes))
+	for c, p := range src.Planes {
+		dst := make([]float32, rw*rh)
+		for y := range rh {
+			sOff := (rect.Min.Y+y)*src.Width + rect.Min.X
+			copy(dst[y*rw:(y+1)*rw], p[sOff:sOff+rw])
+		}
+		planes[c] = dst
+	}
+	var intPlanes [][]int32
+	if len(src.IntPlanes) == len(src.Planes) {
+		intPlanes = make([][]int32, len(src.IntPlanes))
+		for c, p := range src.IntPlanes {
+			dst := make([]int32, rw*rh)
+			for y := range rh {
+				sOff := (rect.Min.Y+y)*src.Width + rect.Min.X
+				copy(dst[y*rw:(y+1)*rw], p[sOff:sOff+rw])
+			}
+			intPlanes[c] = dst
+		}
+	}
+	return &Raster{
+		Width:         rw,
+		Height:        rh,
+		ColorChannels: src.ColorChannels,
+		BitDepth:      src.BitDepth,
+		ColorEncoding: src.ColorEncoding,
+		ICCProfile:    append([]byte(nil), src.ICCProfile...),
+		ExtraChannels: append([]ExtraChannelInfo(nil), src.ExtraChannels...),
+		Planes:        planes,
+		IntPlanes:     intPlanes,
+	}
+}
+
 // decodeCodestreamFramesStream 按序遍历码流中的所有帧、解码可见帧并通过回调流式输出
-// 入参: ctx 用于取消控制的Context, data 帧区原始字节数据, hdr 码流头配置, opts 解码选项, needImage 是否同步生成image.Image, fn 可见帧输出回调函数
+// 入参: ctx 用于取消控制的Context, data 帧区原始字节数据, hdr 码流头配置, opts 解码选项, needImage 是否同步生成image.Image, alreadyPastPreview data是否已跳过内嵌预览帧, roi 可选原始编码坐标系裁剪区域, fn 可见帧输出回调函数
 // 返回: error 解码错误或回调函数返回的错误
-func decodeCodestreamFramesStream(ctx context.Context, data []byte, hdr *codestreamHeader, opts DecodeOptions, needImage bool, fn func(Frame) error) error {
+func decodeCodestreamFramesStream(ctx context.Context, data []byte, hdr *codestreamHeader, opts DecodeOptions, needImage, alreadyPastPreview bool, roi *image.Rectangle, fn func(Frame) error) error {
 	br := newBitReader(data)
-	if hdr.havePreview {
+	if hdr.havePreview && !alreadyPastPreview {
 		pfh, err := readFrameHeader(br, hdr, true)
 		if err != nil {
 			return err
@@ -625,35 +795,61 @@ func decodeCodestreamFramesStream(ctx context.Context, data []byte, hdr *codestr
 		}
 	}
 	var st decodeSessionState
+	emitted := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		fh, err := readFrameHeader(br, hdr, false)
 		if err != nil {
+			if opts.AllowPartialFiles && emitted > 0 {
+				return nil
+			}
 			return err
 		}
 		numGroups, numLFGroups, numSections, err := checkFrameLimits(opts.Limits, hdr, fh)
 		if err != nil {
 			return err
 		}
-		toc, err := readFrameTOC(br, numSections)
+		toc, err := readFrameTOCEx(br, numSections, opts.AllowPartialFiles)
+		if err != nil {
+			if opts.AllowPartialFiles && emitted > 0 {
+				return nil
+			}
+			return err
+		}
+		var payload []byte
+		if err := br.zeroPadToByte(); err != nil {
+			return err
+		}
+		avail := len(br.data) - br.byteOffset()
+		if opts.AllowPartialFiles && uint64(avail) < toc.totalLen {
+			if opts.Warning != nil {
+				opts.Warning(Diagnostic{Offset: int64(br.byteOffset()), Message: "truncated frame payload, decoding available partial sections"})
+			}
+			payload, err = br.readBytesAligned(max(0, avail))
+		} else {
+			payload, err = br.readBytesAligned(int(toc.totalLen))
+		}
 		if err != nil {
 			return err
 		}
-		payload, err := br.readBytesAligned(int(toc.totalLen))
-		if err != nil {
-			return err
-		}
-		isVisible := fh.normalFrame && (fh.duration > 0 || fh.isLast)
+		isVisible := fh.normalFrame && (opts.Uncoalesced || fh.duration > 0 || fh.isLast)
 		if isVisible {
 			st.visFrameIdx++
 			st.invisFrameIdx = 0
 		} else {
 			st.invisFrameIdx++
 		}
-		raster, err := decodeSingleFrame(ctx, payload, fh, toc, numGroups, numLFGroups, numSections, hdr, &st, opts)
+		frameROI := roi
+		if !fh.isLast {
+			frameROI = nil
+		}
+		raster, err := decodeSingleFrame(ctx, payload, fh, toc, numGroups, numLFGroups, numSections, hdr, &st, opts, frameROI)
 		if err != nil {
+			if opts.AllowPartialFiles && emitted > 0 {
+				return nil
+			}
 			return err
 		}
 		if isVisible && raster != nil {
@@ -675,16 +871,71 @@ func decodeCodestreamFramesStream(ctx context.Context, data []byte, hdr *codestr
 			}); err != nil {
 				return err
 			}
+			emitted++
 		}
-		if fh.isLast {
+		if fh.isLast || (opts.AllowPartialFiles && br.remainingBits() <= 0) {
 			break
 		}
 	}
 	return nil
 }
 
+// resolveMaxPasses 根据MaxPasses与Downsampling选项计算当前帧应解码的最大Pass数量
+// 入参: fh 帧头配置, opts 解码选项, isVarDCT 当前帧是否为VarDCT模式
+// 返回: int 应解码的Pass数量（0表示仅保留LF/DC数据）
+func resolveMaxPasses(fh *frameHeader, opts DecodeOptions, isVarDCT bool) int {
+	maxPasses := int(fh.passes.NumPasses)
+	if opts.MaxPasses > 0 && opts.MaxPasses < maxPasses {
+		maxPasses = opts.MaxPasses
+	}
+	if opts.Downsampling > 1 && maxPasses > 0 {
+		matched := false
+		for i := range int(fh.passes.NumDS) {
+			if fh.passes.Downsample[i] >= opts.Downsampling {
+				tp := int(fh.passes.LastPass[i]) + 1
+				if tp < maxPasses {
+					maxPasses = tp
+				}
+				matched = true
+			}
+		}
+		if !matched && isVarDCT && opts.Downsampling >= 8 {
+			maxPasses = 0
+		}
+	}
+	return maxPasses
+}
+
+// readVarDCTHFGlobal 解析VarDCT帧HFGlobal段中的反量化矩阵、高频预设数量与各Pass高频参数
+// 入参: br HFGlobal位读取器, vd VarDCT帧数据结构, globalTree 全局元自适应树, fh 帧头配置, numGroups 分组总数, numLFGroups LF分组总数
+// 返回: error 解析或格式错误
+func readVarDCTHFGlobal(br *bitReader, vd *vardctFrameData, globalTree *maTree, fh *frameHeader, numGroups, numLFGroups int) error {
+	dm, err := readDequantMatrices(br, globalTree, numLFGroups)
+	if err != nil {
+		return err
+	}
+	vd.dequant = dm
+	npBits := int(ceilLog2(uint32(numGroups)))
+	npVal, err := br.readBits(npBits)
+	if err != nil {
+		return err
+	}
+	vd.numPresets = int(npVal) + 1
+	if vd.numPresets > numGroups {
+		return formatErr("vardct", "invalid HF preset count")
+	}
+	vd.hfPasses = make([]hfPassData, fh.passes.NumPasses)
+	for p := range int(fh.passes.NumPasses) {
+		vd.hfPasses[p], err = readHFPass(br, vd.numPresets, vd.bctx.numBlockCtx)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // decodeSingleFrame 解码单个JXL帧的VarDCT或Modular载荷，执行恢复滤波、上采样、特效渲染、色彩转换与画布混合
-// 入参: ctx 用于取消控制的Context, payload 当前帧TOC之后的分段载荷字节, fh 帧头配置, toc 帧TOC目录, numGroups 分组总数, numLFGroups LF分组总数, numSections TOC分段总数, hdr 码流头配置, st 多帧解码会话状态, opts 解码选项
+// 入参: ctx 用于取消控制的Context, payload 当前帧TOC之后的分段载荷字节, fh 帧头配置, toc 帧TOC目录, numGroups 分组总数, numLFGroups LF分组总数, numSections TOC分段总数, hdr 码流头配置, st 多帧解码会话状态, opts 解码选项, roi 可选原始编码坐标系裁剪区域
 // 返回: *Raster 可见帧解码生成的光栅图像（不可见帧或参考帧返回nil）, error 解码或格式错误
 func decodeSingleFrame(
 	ctx context.Context,
@@ -695,12 +946,22 @@ func decodeSingleFrame(
 	hdr *codestreamHeader,
 	st *decodeSessionState,
 	opts DecodeOptions,
+	roi *image.Rectangle,
 ) (*Raster, error) {
 	codedW, codedH := fh.codedSize()
+	sectionAvailable := func(secIdx int) bool {
+		off := toc.offsets[secIdx]
+		sz := uint64(toc.sizes[secIdx])
+		return off <= uint64(len(payload)) && sz <= uint64(len(payload))-off
+	}
 	sectionReader := func(secIdx int) *bitReader {
 		off := toc.offsets[secIdx]
 		sz := uint64(toc.sizes[secIdx])
-		return newBitReader(payload[off : off+sz])
+		end := min(uint64(len(payload)), off+sz)
+		if off > uint64(len(payload)) {
+			return newBitReader(nil)
+		}
+		return newBitReader(payload[off:end])
 	}
 	singleSection := numSections == 1
 	var sharedBR *bitReader
@@ -712,6 +973,9 @@ func decodeSingleFrame(
 			return sharedBR
 		}
 		return sectionReader(secIdx)
+	}
+	if !singleSection && !sectionAvailable(0) {
+		return nil, formatErr("frame", "truncated LFGlobal section")
 	}
 	lfGlobalBR := getBR(0)
 	var patches []patchEntry
@@ -809,42 +1073,38 @@ func decodeSingleFrame(
 			}
 		}
 	}
+	maxPasses := resolveMaxPasses(fh, opts, vd != nil)
 	if singleSection {
 		if vd != nil {
 			if err := decodeVarDCTLFGroup(sharedBR, vd, gmod, globalTree, fh, hdr, 0, numLFGroups); err != nil {
 				return nil, err
 			}
 			applyAdaptiveLFSmoothing(vd, fh)
-			dm, err := readDequantMatrices(sharedBR, globalTree, numLFGroups)
-			if err != nil {
-				return nil, err
-			}
-			vd.dequant = dm
-			npBits := int(ceilLog2(uint32(numGroups)))
-			npVal, err := sharedBR.readBits(npBits)
-			if err != nil {
-				return nil, err
-			}
-			vd.numPresets = int(npVal) + 1
-			vd.hfPasses = make([]hfPassData, fh.passes.NumPasses)
-			for p := range int(fh.passes.NumPasses) {
-				vd.hfPasses[p], err = readHFPass(sharedBR, vd.numPresets, vd.bctx.numBlockCtx)
-				if err != nil {
-					return nil, err
+			if maxPasses > 0 || len(gmod.channels) > 0 {
+				if err := readVarDCTHFGlobal(sharedBR, vd, globalTree, fh, numGroups, numLFGroups); err != nil {
+					if !opts.AllowPartialFiles {
+						return nil, err
+					}
+				} else {
+					if maxPasses > 0 {
+						if err := decodeVarDCTPassGroup(sharedBR, vd, fh, 0, 0); err != nil && !opts.AllowPartialFiles {
+							return nil, err
+						}
+					}
+					if err := decodeModularGroup(sharedBR, gmod, globalTree, fh, 0, 0, numGroups, numLFGroups); err != nil && !opts.AllowPartialFiles {
+						return nil, err
+					}
 				}
-			}
-			if err := decodeVarDCTPassGroup(sharedBR, vd, fh, 0, 0); err != nil {
-				return nil, err
-			}
-			if err := decodeModularGroup(sharedBR, gmod, globalTree, fh, 0, 0, numGroups, numLFGroups); err != nil {
-				return nil, err
 			}
 		} else {
 			if err := decodeModularLFGroup(sharedBR, gmod, globalTree, fh, 0, numLFGroups); err != nil {
-				return nil, err
-			}
-			if err := decodeModularGroup(sharedBR, gmod, globalTree, fh, 0, 0, numGroups, numLFGroups); err != nil {
-				return nil, err
+				if !opts.AllowPartialFiles {
+					return nil, err
+				}
+			} else if maxPasses > 0 {
+				if err := decodeModularGroup(sharedBR, gmod, globalTree, fh, 0, 0, numGroups, numLFGroups); err != nil && !opts.AllowPartialFiles {
+					return nil, err
+				}
 			}
 		}
 	} else {
@@ -852,72 +1112,133 @@ func decodeSingleFrame(
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+			if !sectionAvailable(1 + lfg) {
+				if opts.AllowPartialFiles {
+					continue
+				}
+				return nil, formatErr("frame", "truncated LF group section")
+			}
 			lbr := getBR(1 + lfg)
 			if vd != nil {
 				if err := decodeVarDCTLFGroup(lbr, vd, gmod, globalTree, fh, hdr, lfg, numLFGroups); err != nil {
+					if opts.AllowPartialFiles {
+						continue
+					}
 					return nil, err
 				}
 			} else {
 				if err := decodeModularLFGroup(lbr, gmod, globalTree, fh, lfg, numLFGroups); err != nil {
+					if opts.AllowPartialFiles {
+						continue
+					}
 					return nil, err
 				}
 			}
 		}
 		for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
 			if gmod.channels[i].hshift >= 3 && gmod.channels[i].vshift >= 3 {
+				if gmod.channels[i].data == nil {
+					gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
+				}
 				gmod.channels[i].decoded = true
 			}
 		}
+		hfReady := true
 		if vd != nil {
 			applyAdaptiveLFSmoothing(vd, fh)
-			hfGlobalBR := getBR(1 + numLFGroups)
-			dm, err := readDequantMatrices(hfGlobalBR, globalTree, numLFGroups)
-			if err != nil {
-				return nil, err
-			}
-			vd.dequant = dm
-			npBits := int(ceilLog2(uint32(numGroups)))
-			npVal, err := hfGlobalBR.readBits(npBits)
-			if err != nil {
-				return nil, err
-			}
-			vd.numPresets = int(npVal) + 1
-			if vd.numPresets > numGroups {
-				return nil, formatErr("vardct", "invalid HF preset count")
-			}
-			vd.hfPasses = make([]hfPassData, fh.passes.NumPasses)
-			for p := range int(fh.passes.NumPasses) {
-				vd.hfPasses[p], err = readHFPass(hfGlobalBR, vd.numPresets, vd.bctx.numBlockCtx)
-				if err != nil {
-					return nil, err
+			if maxPasses > 0 {
+				if !sectionAvailable(1 + numLFGroups) {
+					if !opts.AllowPartialFiles {
+						return nil, formatErr("frame", "truncated HFGlobal section")
+					}
+					hfReady = false
+				} else if err := readVarDCTHFGlobal(getBR(1+numLFGroups), vd, globalTree, fh, numGroups, numLFGroups); err != nil {
+					if !opts.AllowPartialFiles {
+						return nil, err
+					}
+					hfReady = false
 				}
 			}
 		}
-		maxPasses := int(fh.passes.NumPasses)
-		if opts.MaxPasses > 0 && opts.MaxPasses < maxPasses {
-			maxPasses = opts.MaxPasses
+		gd := fh.groupDim()
+		gxCount := (codedW + gd - 1) / gd
+		gyCount := (codedH + gd - 1) / gd
+		useROIFilter := false
+		var gx0, gx1, gy0, gy1 int
+		if roi != nil && numGroups > 1 && fh.frameType == FrameRegular && fh.x0 == 0 && fh.y0 == 0 && fh.width == hdr.width && fh.height == hdr.height && fh.blendingInfo.Mode == BlendReplace {
+			hasGlobalSqueeze := false
+			for _, tr := range gmod.transforms {
+				if tr.id == modTransformSqueeze {
+					hasGlobalSqueeze = true
+					break
+				}
+			}
+			if !hasGlobalSqueeze {
+				maxUp := int(fh.upsampling)
+				for e, ec := range hdr.extraChannels {
+					f := int(fh.ecUpsampling[e]) << ec.DimShift
+					if f > maxUp {
+						maxUp = f
+					}
+				}
+				pad := 16 * maxUp
+				up := int(fh.upsampling)
+				rx0 := max(0, (roi.Min.X-pad)/up)
+				ry0 := max(0, (roi.Min.Y-pad)/up)
+				rx1 := min(codedW, (roi.Max.X+pad+up-1)/up)
+				ry1 := min(codedH, (roi.Max.Y+pad+up-1)/up)
+				gx0 = rx0 / gd
+				gx1 = min(gxCount-1, max(gx0, (rx1-1)/gd))
+				gy0 = ry0 / gd
+				gy1 = min(gyCount-1, max(gy0, (ry1-1)/gd))
+				useROIFilter = true
+			}
+		}
+		for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
+			if !gmod.channels[i].decoded && gmod.channels[i].data == nil {
+				gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
+			}
 		}
 		for p := range maxPasses {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			passBase := 2 + numLFGroups + p*numGroups
-			for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
-				if !gmod.channels[i].decoded && gmod.channels[i].data == nil {
-					gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
-				}
-			}
 			if err := runWorkers(ctx, opts.Workers, numGroups, func(_ context.Context, g int) error {
+				if useROIFilter {
+					gx := g % gxCount
+					gy := g / gxCount
+					if gx < gx0 || gx > gx1 || gy < gy0 || gy > gy1 {
+						return nil
+					}
+				}
+				if !sectionAvailable(passBase + g) {
+					if opts.AllowPartialFiles {
+						return nil
+					}
+					return formatErr("frame", "truncated pass group section")
+				}
 				pbr := getBR(passBase + g)
-				if vd != nil {
+				if vd != nil && hfReady {
 					if err := decodeVarDCTPassGroup(pbr, vd, fh, p, g); err != nil {
+						if opts.AllowPartialFiles {
+							return nil
+						}
 						return err
 					}
 				}
-				return decodeModularGroup(pbr, gmod, globalTree, fh, p, g, numGroups, numLFGroups)
+				if err := decodeModularGroup(pbr, gmod, globalTree, fh, p, g, numGroups, numLFGroups); err != nil && !opts.AllowPartialFiles {
+					return err
+				}
+				return nil
 			}); err != nil {
 				return nil, err
 			}
+		}
+	}
+	for i := range gmod.channels {
+		if gmod.channels[i].data == nil && gmod.channels[i].w > 0 && gmod.channels[i].h > 0 {
+			gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
 		}
 	}
 	if err := applyInverseTransforms(gmod); err != nil {
@@ -1147,18 +1468,26 @@ func decodeSingleFrame(
 		st.refs[fh.saveAsReference] = &refFrameBuffer{width: frameW, height: frameH, savedBeforeCT: false, planes: cp}
 		return nil, nil
 	}
-	canvas, err := blendFrameToCanvas(planes, fh, hdr, st.refs)
-	if err != nil {
-		return nil, err
-	}
-	if fh.canReference && !fh.saveBeforeCT {
-		cp := make([][]float32, len(canvas))
-		for i, p := range canvas {
-			cp[i] = append([]float32(nil), p...)
+	var canvas [][]float32
+	var outW, outH int
+	if opts.Uncoalesced {
+		canvas = planes
+		outW, outH = frameW, frameH
+	} else {
+		canvas, err = blendFrameToCanvas(planes, fh, hdr, st.refs)
+		if err != nil {
+			return nil, err
 		}
-		st.refs[fh.saveAsReference] = &refFrameBuffer{width: int(hdr.width), height: int(hdr.height), savedBeforeCT: false, planes: cp}
+		outW, outH = int(hdr.width), int(hdr.height)
+		if fh.canReference && !fh.saveBeforeCT {
+			cp := make([][]float32, len(canvas))
+			for i, p := range canvas {
+				cp[i] = append([]float32(nil), p...)
+			}
+			st.refs[fh.saveAsReference] = &refFrameBuffer{width: int(hdr.width), height: int(hdr.height), savedBeforeCT: false, planes: cp}
+		}
 	}
-	isVisible := fh.normalFrame && (fh.duration > 0 || fh.isLast)
+	isVisible := fh.normalFrame && (opts.Uncoalesced || fh.duration > 0 || fh.isLast)
 	if !isVisible {
 		return nil, nil
 	}
@@ -1175,27 +1504,36 @@ func decodeSingleFrame(
 			rawIntPlanes = nil
 		}
 	}
-	if hdr.xybEncoded {
+	outCE := hdr.colorEncoding
+	outICC := append([]byte(nil), hdr.iccProfile...)
+	outColorCh := hdr.colorChannels()
+	if opts.OutputColorEncoding != nil || opts.DisplayNits > 0 {
+		canvas, outCE, outColorCh = convertOutputColorSpace(canvas, hdr.xybEncoded, hdr.colorEncoding, hdr.iccProfile, hdr.toneMapping.IntensityTarget, opts.OutputColorEncoding, opts.DisplayNits, outColorCh)
+		if opts.OutputColorEncoding != nil {
+			outICC = nil
+		}
+		rawIntPlanes = nil
+	} else if hdr.xybEncoded {
 		applyTargetTransferOETF(canvas, hdr)
 	}
-	outW, outH := int(hdr.width), int(hdr.height)
-	if !opts.KeepOrientation && hdr.orientation > OrientationIdentity {
+	if !opts.KeepOrientation && !opts.Uncoalesced && hdr.orientation > OrientationIdentity {
+		srcW, srcH := outW, outH
 		for i := range canvas {
-			canvas[i], outW, outH = applyOrientationPlane(canvas[i], int(hdr.width), int(hdr.height), hdr.orientation)
+			canvas[i], outW, outH = applyOrientationPlane(canvas[i], srcW, srcH, hdr.orientation)
 		}
 		if rawIntPlanes != nil {
 			for i := range rawIntPlanes {
-				rawIntPlanes[i], _, _ = applyOrientationPlane(rawIntPlanes[i], int(hdr.width), int(hdr.height), hdr.orientation)
+				rawIntPlanes[i], _, _ = applyOrientationPlane(rawIntPlanes[i], srcW, srcH, hdr.orientation)
 			}
 		}
 	}
 	return &Raster{
 		Width:         outW,
 		Height:        outH,
-		ColorChannels: hdr.colorChannels(),
+		ColorChannels: outColorCh,
 		BitDepth:      hdr.bitDepth,
-		ColorEncoding: hdr.colorEncoding,
-		ICCProfile:    append([]byte(nil), hdr.iccProfile...),
+		ColorEncoding: outCE,
+		ICCProfile:    outICC,
 		ExtraChannels: append([]ExtraChannelInfo(nil), hdr.extraChannels...),
 		Planes:        canvas,
 		IntPlanes:     rawIntPlanes,

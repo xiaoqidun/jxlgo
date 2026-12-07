@@ -467,6 +467,9 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 			}
 		}
 	}
+	if o.UseCfL && pj.jd.numComp == 3 && !vd.anySub {
+		applyJPEGForwardCfL(vd, raw8)
+	}
 	sections, err := encodeVarDCTCore(ctx, fh, hdr, vd, false, false, raw8, nil, nil, nil, o.Workers)
 	if err != nil {
 		return err
@@ -490,20 +493,126 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 	for _, s := range sections {
 		csBW.writeBytesAligned(s)
 	}
-	jbrdBytes, err := serializeJBRD(pj.jd)
-	if err != nil {
-		return err
-	}
+	csBytes := csBW.bytes()
 	level := uint8(5)
 	if uint64(pj.width)*uint64(pj.height) > 1<<28 {
 		level = 10
 	}
-	container, err := buildContainer(csBW.bytes(), level, nil, 0, outExifs, outXMLs, nil, nil, nil, jbrdBytes, o.ExtraBoxes, o.CompressMeta, o.PartialCodestreamSize, headerLen)
+	var jbrdBytes []byte
+	if o.SkipReconstruction {
+		if len(outExifs) == 0 && len(outXMLs) == 0 && len(o.ExtraBoxes) == 0 && o.PartialCodestreamSize <= 0 && level == 5 {
+			_, err = w.Write(csBytes)
+			return err
+		}
+	} else {
+		jbrdBytes, err = serializeJBRD(pj.jd)
+		if err != nil {
+			return err
+		}
+	}
+	container, err := buildContainer(csBytes, level, nil, 0, outExifs, outXMLs, nil, nil, nil, jbrdBytes, o.ExtraBoxes, o.CompressMeta, o.PartialCodestreamSize, headerLen)
 	if err != nil {
 		return err
 	}
 	_, err = w.Write(container)
 	return err
+}
+
+// applyJPEGForwardCfL 对3分量4:4:4 JPEG量化交流系数估计并就地减去精确可逆的11位定点CfL预测值
+// 入参: vd 待优化的VarDCT帧数据, raw8 原始8x8 JPEG反量化矩阵
+func applyJPEGForwardCfL(vd *vardctFrameData, raw8 *rawDequant8x8) {
+	const cflFP = 11
+	const cflRound = int64(1 << (cflFP - 1))
+	cfDiv := int64(vd.corr.colourFactor)
+	bw, bh := vd.lfBlocksW[1], vd.lfBlocksH[1]
+	qRawY := raw8.mats[1]
+	for _, jxlCh := range [2]int{0, 2} {
+		qRawC := raw8.mats[jxlCh]
+		var scaledQT [64]int64
+		for i := range 64 {
+			if qRawC[i] > 0 {
+				scaledQT[i] = (int64(1) << cflFP) * int64(qRawY[i]) / int64(qRawC[i])
+			}
+		}
+		for cy64 := range vd.corrH {
+			byStart, byEnd := cy64*8, min(bh, (cy64+1)*8)
+			for cx64 := range vd.corrW {
+				bxStart, bxEnd := cx64*8, min(bw, (cx64+1)*8)
+				var sumYY, sumCY float64
+				for by := byStart; by < byEnd; by++ {
+					for bx := bxStart; bx < bxEnd; bx++ {
+						bi := by*bw + bx
+						acY := vd.blockCoeffs[1][bi]
+						acC := vd.blockCoeffs[jxlCh][bi]
+						if acY == nil || acC == nil {
+							continue
+						}
+						for pos := 1; pos < 64; pos++ {
+							yv := acY[pos]
+							if yv == 0 || qRawC[pos] <= 0 {
+								continue
+							}
+							ys := float64(yv) * float64(qRawY[pos]) / float64(qRawC[pos])
+							sumYY += ys * ys
+							sumCY += float64(acC[pos]) * ys
+						}
+					}
+				}
+				if sumYY <= 1e-6 {
+					continue
+				}
+				factor := int32(math.Round((sumCY / sumYY) * float64(cfDiv)))
+				if factor < -128 {
+					factor = -128
+				} else if factor > 127 {
+					factor = 127
+				}
+				if factor == 0 {
+					continue
+				}
+				cIdx := cy64*vd.corrW + cx64
+				if jxlCh == 0 {
+					vd.xFromY[cIdx] = factor
+				} else {
+					vd.bFromY[cIdx] = factor
+				}
+				scale := (int64(factor) << cflFP) / cfDiv
+				for by := byStart; by < byEnd; by++ {
+					for bx := bxStart; bx < bxEnd; bx++ {
+						bi := by*bw + bx
+						acY := vd.blockCoeffs[1][bi]
+						if acY == nil {
+							continue
+						}
+						acC := vd.blockCoeffs[jxlCh][bi]
+						var buf [64]int32
+						if acC != nil {
+							copy(buf[:], acC)
+						}
+						anyNZ := false
+						for pos := 1; pos < 64; pos++ {
+							if acY[pos] != 0 {
+								coeffScale := (scaledQT[pos]*scale + cflRound) >> cflFP
+								buf[pos] -= int32((int64(acY[pos])*coeffScale + cflRound) >> cflFP)
+							}
+							if buf[pos] != 0 {
+								anyNZ = true
+							}
+						}
+						if anyNZ {
+							if acC == nil {
+								acC = make([]int32, 64)
+								vd.blockCoeffs[jxlCh][bi] = acC
+							}
+							copy(acC, buf[:])
+						} else {
+							vd.blockCoeffs[jxlCh][bi] = nil
+						}
+					}
+				}
+			}
+		}
+	}
 }
 
 // parseJBRD 解析jbrd盒原始字节流并解压其携带的JPEG元数据载荷

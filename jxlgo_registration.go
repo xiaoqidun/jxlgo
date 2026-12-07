@@ -52,14 +52,21 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 	return dec.DecodeImage(ctx)
 }
 
-// DecodeConfigContext 使用Context和选项解析JXL图像配置
+// DecodeConfigContext 使用Context和选项流式仅读头解析JXL图像配置
 // 入参: ctx 取消控制Context, r JXL输入流, opts 解码选项（nil采用默认配置）
 // 返回: image.Config 图像配置, error 解析错误
 func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Config, error) {
-	dec, err := NewDecoder(ctx, r, opts)
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return image.Config{}, err
+	}
+	var o DecodeOptions
+	if opts != nil {
+		o = *opts
+	}
+	hdr, err := readCodestreamHeaderStreaming(r, o.Limits)
 	if err != nil {
 		return image.Config{}, err
 	}
-	defer dec.Close()
-	return dec.Config(), nil
+	return configFromHeader(hdr, o.KeepOrientation), nil
 }

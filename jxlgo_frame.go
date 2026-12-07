@@ -646,6 +646,13 @@ func readPermutation(br *bitReader, ed *entropyDecoder, size, skip int) ([]int, 
 // 入参: br 位流读取器, numSections 期望的分段总数
 // 返回: *frameTOC 解析得到的帧TOC指针, error 格式或越界错误
 func readFrameTOC(br *bitReader, numSections int) (*frameTOC, error) {
+	return readFrameTOCEx(br, numSections, false)
+}
+
+// readFrameTOCEx 从位流解析帧TOC目录，并按allowPartial决定是否允许截断载荷继续解析
+// 入参: br 位流读取器, numSections 期望的分段总数, allowPartial 是否允许帧载荷长度小于TOC声明总长
+// 返回: *frameTOC 解析得到的帧TOC指针, error 格式或越界错误
+func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTOC, error) {
 	if numSections <= 0 {
 		return nil, formatErr("toc", "invalid section count")
 	}
@@ -701,7 +708,7 @@ func readFrameTOC(br *bitReader, numSections int) (*frameTOC, error) {
 		return nil, err
 	}
 	rem := uint64(len(br.data) - br.byteOffset())
-	if toc.totalLen > rem {
+	if !allowPartial && toc.totalLen > rem {
 		return nil, formatErr("toc", "frame TOC total length exceeds remaining data")
 	}
 	return toc, nil
@@ -742,10 +749,10 @@ func writePermutation(bw *bitWriter, perm []int) {
 	encodeEntropyStreamPrefix(bw, 8, tokens, []uint8{0, 1, 2, 3, 4, 5, 6, 7}, nil)
 }
 
-// buildCenterFirstOrder 按距图像中心由近及远的顺序构造TOC分段置换表与码流写入顺序
-// 入参: numGroups 分组总数, numLFGroups LF分组总数, numPasses Pass总数, gxCount 水平分组列数, gyCount 垂直分组行数
+// buildCenterFirstOrder 按距指定焦点或图像中心由近及远的顺序构造TOC分段置换表与码流写入顺序
+// 入参: numGroups 分组总数, numLFGroups LF分组总数, numPasses Pass总数, gxCount 水平分组列数, gyCount 垂直分组行数, centerGX 目标水平分组索引（负数取几何中心）, centerGY 目标垂直分组索引（负数取几何中心）
 // 返回: []int 逻辑索引到码流位置的置换表, []int 按码流顺序排列的逻辑分段索引
-func buildCenterFirstOrder(numGroups, numLFGroups, numPasses, gxCount, gyCount int) ([]int, []int) {
+func buildCenterFirstOrder(numGroups, numLFGroups, numPasses, gxCount, gyCount, centerGX, centerGY int) ([]int, []int) {
 	numSections := 2 + numLFGroups + numGroups*numPasses
 	if numGroups <= 1 {
 		return nil, nil
@@ -755,7 +762,13 @@ func buildCenterFirstOrder(numGroups, numLFGroups, numPasses, gxCount, gyCount i
 		d int
 	}
 	cx := gxCount - 1
+	if centerGX >= 0 {
+		cx = 2 * min(centerGX, gxCount-1)
+	}
 	cy := gyCount - 1
+	if centerGY >= 0 {
+		cy = 2 * min(centerGY, gyCount-1)
+	}
 	order := make([]gDist, numGroups)
 	for g := range numGroups {
 		gx := g % gxCount
