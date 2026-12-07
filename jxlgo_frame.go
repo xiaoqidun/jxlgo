@@ -376,12 +376,19 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 		}
 	}
 	if fh.doYCbCr && (fh.flags&FlagUseLFFrame) == 0 {
+		anySub := false
 		for i := range 3 {
 			ju, err := br.readBits(2)
 			if err != nil {
 				return nil, err
 			}
 			fh.jpegUpsampling[i] = uint8(ju)
+			if ju != 0 {
+				anySub = true
+			}
+		}
+		if fh.encoding == EncodingVarDCT && anySub && (fh.flags&FlagSkipAdaptiveLFSmoothing) == 0 {
+			return nil, formatErr("frame", "subsampled VarDCT frame must skip adaptive LF smoothing")
 		}
 	}
 	if (fh.flags & FlagUseLFFrame) == 0 {
@@ -476,6 +483,9 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 		}
 		if fh.width == 0 || fh.height == 0 {
 			return nil, formatErr("frame", "zero cropped frame dimension")
+		}
+		if (fh.flags&FlagUseLFFrame) != 0 && (fh.x0 != 0 || fh.y0 != 0 || fh.width != imgW || fh.height != imgH) {
+			return nil, formatErr("frame", "use_lf_frame forbids custom crop")
 		}
 	} else {
 		fh.width = imgW
@@ -806,39 +816,51 @@ func writePermutation(bw *bitWriter, perm []int) {
 	encodeEntropyStreamPrefix(bw, 8, tokens, []uint8{0, 1, 2, 3, 4, 5, 6, 7}, nil)
 }
 
-// buildCenterFirstOrder 按距指定焦点或图像中心由近及远的顺序构造TOC分段置换表与码流写入顺序
+// buildCenterFirstOrder 按距指定焦点或图像中心切比雪夫同心方环顺时针螺旋顺序构造TOC分段置换表与码流写入顺序
 // 入参: numGroups 分组总数, numLFGroups LF分组总数, numPasses Pass总数, gxCount 水平分组列数, gyCount 垂直分组行数, centerGX 目标水平分组索引（负数取几何中心）, centerGY 目标垂直分组索引（负数取几何中心）
 // 返回: []int 逻辑索引到码流位置的置换表, []int 按码流顺序排列的逻辑分段索引
 func buildCenterFirstOrder(numGroups, numLFGroups, numPasses, gxCount, gyCount, centerGX, centerGY int) ([]int, []int) {
 	numSections := 2 + numLFGroups + numGroups*numPasses
-	type gDist struct {
-		g int
-		d int
-	}
-	cx := gxCount - 1
+	cx := gxCount / 2
 	if centerGX >= 0 {
-		cx = 2 * min(centerGX, gxCount-1)
+		cx = min(centerGX, gxCount-1)
 	}
-	cy := gyCount - 1
+	cy := gyCount / 2
 	if centerGY >= 0 {
-		cy = 2 * min(centerGY, gyCount-1)
+		cy = min(centerGY, gyCount-1)
 	}
-	order := make([]gDist, numGroups)
-	for g := range numGroups {
-		gx := g % gxCount
-		gy := g / gxCount
-		dx := 2*gx - cx
-		dy := 2*gy - cy
-		order[g] = gDist{g: g, d: dx*dx + dy*dy}
-	}
-	for i := 1; i < len(order); i++ {
-		cur := order[i]
-		j := i - 1
-		for j >= 0 && (order[j].d > cur.d || (order[j].d == cur.d && order[j].g > cur.g)) {
-			order[j+1] = order[j]
-			j--
+	order := make([]int, 0, numGroups)
+	maxR := max(max(cx, gxCount-1-cx), max(cy, gyCount-1-cy))
+	order = append(order, cy*gxCount+cx)
+	for r := 1; r <= maxR; r++ {
+		if ty := cy - r; ty >= 0 && ty < gyCount {
+			xLo := max(0, cx-r)
+			xHi := min(gxCount-1, cx+r-1)
+			for gx := xLo; gx <= xHi; gx++ {
+				order = append(order, ty*gxCount+gx)
+			}
 		}
-		order[j+1] = cur
+		if rx := cx + r; rx >= 0 && rx < gxCount {
+			yLo := max(0, cy-r)
+			yHi := min(gyCount-1, cy+r-1)
+			for gy := yLo; gy <= yHi; gy++ {
+				order = append(order, gy*gxCount+rx)
+			}
+		}
+		if by := cy + r; by >= 0 && by < gyCount {
+			xHi := min(gxCount-1, cx+r)
+			xLo := max(0, cx-r+1)
+			for gx := xHi; gx >= xLo; gx-- {
+				order = append(order, by*gxCount+gx)
+			}
+		}
+		if lx := cx - r; lx >= 0 && lx < gxCount {
+			yHi := min(gyCount-1, cy+r)
+			yLo := max(0, cy-r+1)
+			for gy := yHi; gy >= yLo; gy-- {
+				order = append(order, gy*gxCount+lx)
+			}
+		}
 	}
 	secByStream := make([]int, 0, numSections)
 	secByStream = append(secByStream, 0)
@@ -848,8 +870,8 @@ func buildCenterFirstOrder(numGroups, numLFGroups, numPasses, gxCount, gyCount, 
 	secByStream = append(secByStream, 1+numLFGroups)
 	for p := range numPasses {
 		base := 2 + numLFGroups + p*numGroups
-		for _, gd := range order {
-			secByStream = append(secByStream, base+gd.g)
+		for _, g := range order {
+			secByStream = append(secByStream, base+g)
 		}
 	}
 	perm := make([]int, numSections)

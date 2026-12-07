@@ -1111,6 +1111,11 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 		}
 	}
 	wr, wg, wb := hlgLumaWeights(r.ColorEncoding)
+	hasDstAlpha := dst.Format.Layout == PixelGrayAlpha || dst.Format.Layout == PixelRGBA ||
+		dst.Format.Layout == PixelBGRA || dst.Format.Layout == PixelARGB || dst.Format.Layout == PixelABGR
+	wantPremul := hasDstAlpha && dst.Format.Premultiplied
+	isGrayDst := dst.Format.Layout == PixelGray || dst.Format.Layout == PixelGrayAlpha
+	unpremulForGray := isGrayDst && r.ColorChannels >= 3
 	for y := range r.Height {
 		rowIn := y * r.Width
 		rowOut := y * stride
@@ -1187,10 +1192,19 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 				gv *= kv
 				bv *= kv
 			}
-			hasDstAlpha := dst.Format.Layout == PixelGrayAlpha || dst.Format.Layout == PixelRGBA ||
-				dst.Format.Layout == PixelBGRA || dst.Format.Layout == PixelARGB || dst.Format.Layout == PixelABGR
-			wantPremul := hasDstAlpha && dst.Format.Premultiplied
-			if aP != nil && hasDstAlpha && wantPremul != srcPremul {
+			if aP != nil && (unpremulForGray || !hasDstAlpha) {
+				if srcPremul {
+					af := float32(clamp01(float64(av)))
+					if af > 1e-6 {
+						inv := 1.0 / af
+						rv *= inv
+						gv *= inv
+						bv *= inv
+					} else {
+						rv, gv, bv = 0, 0, 0
+					}
+				}
+			} else if aP != nil && hasDstAlpha && wantPremul != srcPremul {
 				af := float32(clamp01(float64(av)))
 				if wantPremul {
 					rv *= af
@@ -1209,13 +1223,16 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 			case PixelGray:
 				lv := rv
 				if r.ColorChannels >= 3 {
-					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, wr, wg, wb)
+					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, r.ToneMapping.IntensityTarget, wr, wg, wb)
 				}
 				writeSample(dst.Data[off:], lv)
 			case PixelGrayAlpha:
 				lv := rv
 				if r.ColorChannels >= 3 {
-					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, wr, wg, wb)
+					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, r.ToneMapping.IntensityTarget, wr, wg, wb)
+					if wantPremul {
+						lv *= float32(clamp01(float64(av)))
+					}
 				}
 				off += writeSample(dst.Data[off:], lv)
 				writeSample(dst.Data[off:], av)
@@ -1333,6 +1350,9 @@ func RasterFromBuffer(src *PixelBuffer) (*Raster, error) {
 	if src.ColorEncoding != nil {
 		if colorCh == 3 && src.ColorEncoding.ColorSpace == ColorSpaceGray {
 			return nil, formatErr("raster", "3-channel pixel layout conflicts with grayscale color encoding")
+		}
+		if colorCh == 1 && !src.ColorEncoding.WantICC && src.ColorEncoding.ColorSpace != ColorSpaceGray && src.ColorEncoding.ColorSpace != ColorSpaceRGB {
+			return nil, formatErr("raster", "1-channel pixel layout conflicts with non-grayscale color encoding")
 		}
 		r.ColorEncoding = *src.ColorEncoding
 	}
@@ -1498,6 +1518,237 @@ func RasterFromBuffer(src *PixelBuffer) (*Raster, error) {
 	return r, nil
 }
 
+// PackExtraChannelTo 将光栅中指定索引的扩展通道（如深度、专色、选区掩码、热成像或黑色通道）按目标单通道格式打包写入缓冲
+// 当dst.Data为nil时自动分配目标字节切片，当dst.Stride为0时按紧凑行步长自动计算，成功时同步覆写dst.Width、dst.Height与dst.Stride
+// 入参: extraIdx 扩展通道在ExtraChannels中的索引, dst 目标单通道PixelBuffer（必须为PixelGray布局）
+// 返回: error 索引越界、格式不匹配或缓冲区不足时返回错误
+func (r *Raster) PackExtraChannelTo(extraIdx int, dst *PixelBuffer) error {
+	if r == nil || dst == nil || r.Width <= 0 || r.Height <= 0 || (r.ColorChannels != 1 && r.ColorChannels != 3) {
+		return formatErr("raster", "invalid raster or destination buffer")
+	}
+	if extraIdx < 0 || extraIdx >= len(r.ExtraChannels) {
+		return formatErr("raster", "extra channel index out of range")
+	}
+	if dst.Format.Layout != PixelGray {
+		return formatErr("raster", "PackExtraChannelTo requires PixelGray single-channel layout")
+	}
+	bpp := dst.Format.BytesPerPixel()
+	if bpp == 0 {
+		return formatErr("raster", "unsupported pixel format")
+	}
+	maxIntU := uint(int(^uint(0) >> 1))
+	hiP, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
+	hiR, minStrideU := bits.Mul(uint(r.Width), uint(bpp))
+	if hiP != 0 || nPixU > maxIntU || hiR != 0 || minStrideU > maxIntU {
+		return formatErr("raster", "destination buffer dimensions overflow")
+	}
+	nPix := int(nPixU)
+	minStride := int(minStrideU)
+	planes := r.floatPlanes(nPix)
+	chIdx := r.ColorChannels + extraIdx
+	if chIdx >= len(planes) || len(planes[chIdx]) < nPix {
+		return formatErr("raster", "missing extra channel plane")
+	}
+	stride := dst.Stride
+	if stride == 0 {
+		stride = minStride
+	}
+	if stride < minStride {
+		return formatErr("raster", "destination stride smaller than row size")
+	}
+	hiS, prefixBytes := bits.Mul(uint(stride), uint(r.Height-1))
+	minBytes, carry := bits.Add(prefixBytes, minStrideU, 0)
+	if hiS != 0 || carry != 0 || minBytes > maxIntU {
+		return formatErr("raster", "destination buffer size overflow")
+	}
+	if dst.Data == nil {
+		hiA, allocBytes := bits.Mul(uint(stride), uint(r.Height))
+		if hiA != 0 || allocBytes > maxIntU {
+			return formatErr("raster", "destination buffer size overflow")
+		}
+		dst.Data = make([]byte, int(allocBytes))
+	} else if uint(len(dst.Data)) < minBytes {
+		return formatErr("raster", "destination buffer too small")
+	}
+	dst.Width = r.Width
+	dst.Height = r.Height
+	dst.Stride = stride
+	bo := dst.Format.ByteOrder
+	if bo == nil {
+		bo = binary.LittleEndian
+	}
+	plane := planes[chIdx]
+	for y := range r.Height {
+		rowBase := y * stride
+		rowPix := y * r.Width
+		for x := range r.Width {
+			v := plane[rowPix+x]
+			off := rowBase + x*bpp
+			switch dst.Format.SampleType {
+			case SampleUint8:
+				dst.Data[off] = floatToUint8(v)
+			case SampleUint16:
+				bo.PutUint16(dst.Data[off:off+2], floatToUint16(v))
+			case SampleFloat16:
+				bo.PutUint16(dst.Data[off:off+2], f32ToF16IEEE(v))
+			default:
+				bo.PutUint32(dst.Data[off:off+4], math.Float32bits(v))
+			}
+		}
+	}
+	return nil
+}
+
+// SetExtraChannelFromBuffer 从单通道PixelBuffer解包像素并追加为光栅的扩展通道（支持U8/U16/F16/F32与自定义字节序）
+// 入参: info 扩展通道元信息, src 源单通道PixelBuffer（必须为PixelGray布局且尺寸与光栅一致）
+// 返回: int 追加后的扩展通道索引, error 参数非法、尺寸不匹配或缓冲区不足时返回错误
+func (r *Raster) SetExtraChannelFromBuffer(info ExtraChannelInfo, src *PixelBuffer) (int, error) {
+	if r == nil || src == nil || r.Width <= 0 || r.Height <= 0 || (r.ColorChannels != 1 && r.ColorChannels != 3) {
+		return -1, formatErr("raster", "invalid raster or source buffer")
+	}
+	if src.Format.Layout != PixelGray {
+		return -1, formatErr("raster", "SetExtraChannelFromBuffer requires PixelGray single-channel layout")
+	}
+	if src.Width != r.Width || src.Height != r.Height {
+		return -1, formatErr("raster", "extra channel buffer dimensions mismatch raster")
+	}
+	bpp := src.Format.BytesPerPixel()
+	if bpp == 0 {
+		return -1, formatErr("raster", "unsupported pixel format")
+	}
+	maxIntU := uint(int(^uint(0) >> 1))
+	hiP, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
+	hiR, minStrideU := bits.Mul(uint(src.Width), uint(bpp))
+	if hiP != 0 || nPixU > maxIntU || hiR != 0 || minStrideU > maxIntU {
+		return -1, formatErr("raster", "extra channel buffer dimensions overflow")
+	}
+	nPix := int(nPixU)
+	minStride := int(minStrideU)
+	stride := src.Stride
+	if stride == 0 {
+		stride = minStride
+	}
+	if stride < minStride {
+		return -1, formatErr("raster", "source extra channel buffer too small")
+	}
+	hiS, prefixBytes := bits.Mul(uint(stride), uint(src.Height-1))
+	minBytes, carry := bits.Add(prefixBytes, minStrideU, 0)
+	if hiS != 0 || carry != 0 || minBytes > uint(len(src.Data)) {
+		return -1, formatErr("raster", "source extra channel buffer too small")
+	}
+	bo := src.Format.ByteOrder
+	if bo == nil {
+		bo = binary.LittleEndian
+	}
+	if info.BitDepth.BitsPerSample == 0 {
+		switch src.Format.SampleType {
+		case SampleUint8:
+			info.BitDepth = BitDepth{BitsPerSample: 8}
+		case SampleUint16:
+			info.BitDepth = BitDepth{BitsPerSample: 16}
+		case SampleFloat16:
+			info.BitDepth = BitDepth{FloatSample: true, BitsPerSample: 16, ExpBits: 5}
+		default:
+			info.BitDepth = BitDepth{FloatSample: true, BitsPerSample: 32, ExpBits: 8}
+		}
+	}
+	existingCh := r.ColorChannels + len(r.ExtraChannels)
+	if len(r.Planes) < existingCh {
+		r.Planes = append([][]float32(nil), r.floatPlanes(nPix)...)
+		if len(r.Planes) < existingCh {
+			return -1, formatErr("raster", "missing existing raster planes")
+		}
+		r.Planes = r.Planes[:existingCh]
+	}
+	fp := make([]float32, nPix)
+	var ip []int32
+	if len(r.IntPlanes) >= existingCh && !info.BitDepth.FloatSample {
+		ip = make([]int32, nPix)
+	}
+	directU8 := !info.BitDepth.FloatSample && info.BitDepth.BitsPerSample == 8 && src.Format.SampleType == SampleUint8
+	directU16 := !info.BitDepth.FloatSample && info.BitDepth.BitsPerSample == 16 && src.Format.SampleType == SampleUint16
+	for y := range r.Height {
+		rowBase := y * stride
+		rowPix := y * r.Width
+		for x := range r.Width {
+			off := rowBase + x*bpp
+			var fv float32
+			var iv int32
+			switch src.Format.SampleType {
+			case SampleUint8:
+				v := src.Data[off]
+				fv = float32(v) / 255.0
+				iv = int32(v)
+			case SampleUint16:
+				v := bo.Uint16(src.Data[off : off+2])
+				fv = float32(v) / 65535.0
+				iv = int32(v)
+			case SampleFloat16:
+				fv = f16ToF32(bo.Uint16(src.Data[off : off+2]))
+			default:
+				fv = math.Float32frombits(bo.Uint32(src.Data[off : off+4]))
+			}
+			fp[rowPix+x] = fv
+			if ip != nil {
+				if directU8 || directU16 {
+					ip[rowPix+x] = iv
+				} else {
+					ip[rowPix+x] = floatToModularInt(fv, info.BitDepth)
+				}
+			}
+		}
+	}
+	idx := len(r.ExtraChannels)
+	r.ExtraChannels = append(r.ExtraChannels, info)
+	r.Planes = append(r.Planes, fp)
+	if len(r.IntPlanes) > 0 {
+		if ip == nil {
+			r.IntPlanes = nil
+		} else {
+			r.IntPlanes = append(r.IntPlanes[:existingCh], ip)
+		}
+	}
+	return idx, nil
+}
+
+// ApplyOrientation 按指定EXIF方向就地对光栅全部色彩通道与扩展通道平面执行翻转或旋转变换
+// 入参: ori 目标EXIF方向枚举（1至8）
+// 返回: error 光栅无效或方向枚举非法时返回错误
+func (r *Raster) ApplyOrientation(ori Orientation) error {
+	if r == nil || r.Width <= 0 || r.Height <= 0 {
+		return formatErr("raster", "invalid raster")
+	}
+	if ori < OrientationIdentity || ori > OrientationRotate90CCW {
+		return formatErr("raster", "invalid EXIF orientation")
+	}
+	if ori == OrientationIdentity {
+		return nil
+	}
+	hi, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
+	if hi != 0 || nPixU > uint(int(^uint(0)>>1)) {
+		return formatErr("raster", "raster pixel count overflow")
+	}
+	nPix := int(nPixU)
+	srcW, srcH := r.Width, r.Height
+	dstW, dstH := srcW, srcH
+	if ori >= OrientationTranspose {
+		dstW, dstH = srcH, srcW
+	}
+	for i := range r.Planes {
+		if len(r.Planes[i]) >= nPix {
+			r.Planes[i], _, _ = applyOrientationPlane(r.Planes[i], srcW, srcH, ori)
+		}
+	}
+	for i := range r.IntPlanes {
+		if len(r.IntPlanes[i]) >= nPix {
+			r.IntPlanes[i], _, _ = applyOrientationPlane(r.IntPlanes[i], srcW, srcH, ori)
+		}
+	}
+	r.Width = dstW
+	r.Height = dstH
+	return nil
+}
+
 // rasterFromRGBA8 从8位交织RGBA或NRGBA字节缓冲构建高精度Raster
 // 入参: w 裁剪宽度, h 裁剪高度, bounds 目标边界, rect 源缓冲矩形, stride 源行步长, pix 源字节缓冲, hasAlpha 是否保留Alpha通道, premul 是否为预乘Alpha
 // 返回: *Raster 构建完成的光栅对象
@@ -1636,7 +1887,7 @@ func floatToUint16(v float32) uint16 {
 	return uint16(fv*65535.0 + 0.5)
 }
 
-// floatPlanes 返回光栅的浮点像素平面切片，若仅存在IntPlanes则按各通道位深惰性转换为浮点切片
+// floatPlanes 按通道融合Planes与IntPlanes返回光栅的浮点像素平面切片
 // 入参: nPix 单平面像素总数
 // 返回: [][]float32 浮点像素平面切片
 func (r *Raster) floatPlanes(nPix int) [][]float32 {
@@ -1656,15 +1907,21 @@ func (r *Raster) floatPlanes(nPix int) [][]float32 {
 	if len(r.IntPlanes) == 0 {
 		return r.Planes
 	}
-	planes := make([][]float32, len(r.IntPlanes))
+	nCh := max(len(r.Planes), len(r.IntPlanes))
+	planes := make([][]float32, nCh)
 	baseBD := r.BitDepth
 	if baseBD.BitsPerSample == 0 {
 		baseBD.BitsPerSample = 8
 	}
-	for c, ip := range r.IntPlanes {
-		if len(ip) < nPix {
+	for c := range nCh {
+		if c < len(r.Planes) && len(r.Planes[c]) >= nPix {
+			planes[c] = r.Planes[c]
 			continue
 		}
+		if c >= len(r.IntPlanes) || len(r.IntPlanes[c]) < nPix {
+			continue
+		}
+		ip := r.IntPlanes[c]
 		chBD := baseBD
 		if c >= r.ColorChannels && c-r.ColorChannels < len(r.ExtraChannels) && r.ExtraChannels[c-r.ColorChannels].BitDepth.BitsPerSample > 0 {
 			chBD = r.ExtraChannels[c-r.ColorChannels].BitDepth
@@ -1730,19 +1987,43 @@ func checkYCbCrBounds(img *image.YCbCr, bounds image.Rectangle) error {
 }
 
 // packRGBToGray 在考虑源色彩传递函数线性化与原色亮度权重下将单像素RGB转换为灰度样本
-// 入参: rv 红色样本值, gv 绿色样本值, bv 蓝色样本值, ce 源色彩编码配置, wr 红色亮度权重, wg 绿色亮度权重, wb 蓝色亮度权重
+// 入参: rv 红色样本值, gv 绿色样本值, bv 蓝色样本值, ce 源色彩编码配置, intensityTarget 峰值亮度（尼特）, wr 红色亮度权重, wg 绿色亮度权重, wb 蓝色亮度权重
 // 返回: float32 转换后的灰度样本值
-func packRGBToGray(rv, gv, bv float32, ce ColorEncoding, wr, wg, wb float64) float32 {
+func packRGBToGray(rv, gv, bv float32, ce ColorEncoding, intensityTarget float32, wr, wg, wb float64) float32 {
 	if ce.WantICC || ce.ColorSpace == ColorSpaceXYB || ce.ColorSpace == ColorSpaceUnknown {
 		return float32(wr*float64(rv) + wg*float64(gv) + wb*float64(bv))
 	}
-	if !ce.HaveGamma && ce.TransferFunction == TransferSRGB {
-		y := wr*srgbToLinear(float64(rv)) + wg*srgbToLinear(float64(gv)) + wb*srgbToLinear(float64(bv))
-		return float32(linearToSRGB(y))
-	}
-	if !ce.HaveGamma && ce.TransferFunction == Transfer709 {
-		y := wr*bt709ToLinear(float64(rv)) + wg*bt709ToLinear(float64(gv)) + wb*bt709ToLinear(float64(bv))
-		return float32(linearTo709(y))
+	if !ce.HaveGamma {
+		switch ce.TransferFunction {
+		case TransferSRGB:
+			y := wr*srgbToLinear(float64(rv)) + wg*srgbToLinear(float64(gv)) + wb*srgbToLinear(float64(bv))
+			return float32(linearToSRGB(y))
+		case Transfer709:
+			y := wr*bt709ToLinear(float64(rv)) + wg*bt709ToLinear(float64(gv)) + wb*bt709ToLinear(float64(bv))
+			return float32(linearTo709(y))
+		case TransferDCI:
+			toLin := func(v float64) float64 {
+				if v < 0 {
+					return -math.Pow(-v, 2.6)
+				}
+				return math.Pow(v, 2.6)
+			}
+			y := wr*toLin(float64(rv)) + wg*toLin(float64(gv)) + wb*toLin(float64(bv))
+			if y < 0 {
+				return float32(-math.Pow(-y, 1.0/2.6))
+			}
+			return float32(math.Pow(y, 1.0/2.6))
+		case TransferPQ:
+			it := float64(intensityTarget)
+			if it <= 0 {
+				it = 10000.0
+			}
+			y := wr*pqToLinear(float64(rv), it) + wg*pqToLinear(float64(gv), it) + wb*pqToLinear(float64(bv), it)
+			return float32(linearToPQ(y, it))
+		case TransferHLG:
+			y := wr*hlgChannelToScene(float64(rv)) + wg*hlgChannelToScene(float64(gv)) + wb*hlgChannelToScene(float64(bv))
+			return float32(linearToHLGChannel(y))
+		}
 	}
 	if ce.HaveGamma && ce.Gamma > 0 {
 		invG := 1.0 / ce.Gamma

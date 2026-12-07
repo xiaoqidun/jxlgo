@@ -78,10 +78,11 @@ type maNode struct {
 
 // maTree 表示Modular元自适应决策树及其关联熵解码器与属性元数据
 type maTree struct {
-	nodes       []maNode
-	ed          *entropyDecoder
-	usesWP      bool
-	maxProperty int32
+	nodes             []maNode
+	ed                *entropyDecoder
+	usesWP            bool
+	hasChOrStreamProp bool
+	maxProperty       int32
 }
 
 // squeezeParam 表示单步Squeeze小波变换的方向、原地标志及通道范围参数
@@ -149,6 +150,7 @@ type modularEncodeConfig struct {
 	predictor      uint8
 	quantSteps     []int32
 	useANS         bool
+	lfDequant      *[3]float32
 }
 
 // maTreeBuildNode 表示数据驱动元自适应决策树构建过程中的临时二叉树节点
@@ -235,6 +237,7 @@ func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 	ctxID := uint32(0)
 	nodesLeft := 1
 	usesWP := false
+	hasChOrStreamProp := false
 	maxProp := int32(-1)
 	for nodesLeft > 0 {
 		if len(nodes)+nodesLeft > maxNodes {
@@ -257,6 +260,9 @@ func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 			}
 			if prop > maxProp {
 				maxProp = prop
+			}
+			if prop == 0 || prop == 1 {
+				hasChOrStreamProp = true
 			}
 			if prop == 15 {
 				usesWP = true
@@ -370,10 +376,11 @@ func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 		return nil, err
 	}
 	return &maTree{
-		nodes:       nodes,
-		ed:          edData,
-		usesWP:      usesWP,
-		maxProperty: maxProp,
+		nodes:             nodes,
+		ed:                edData,
+		usesWP:            usesWP,
+		hasChOrStreamProp: hasChOrStreamProp,
+		maxProperty:       maxProp,
 	}, nil
 }
 
@@ -913,6 +920,64 @@ func modPredict(pred uint8, wv, nv, nwv, nev, nnv, neev, wwv, wpPred int64) int6
 	}
 }
 
+// filterMATree 依据单通道恒定的通道索引与子流索引静态裁剪MA决策树以消除无关分支与WP状态开销
+// 入参: nodes 原始MA决策树节点切片, chIdx 当前通道索引, streamIdx 当前子流索引
+// 返回: []maNode 裁剪后的局部子树节点切片, bool 局部子树是否使用加权预测器, int32 局部子树最大属性编号
+func filterMATree(nodes []maNode, chIdx, streamIdx int32) ([]maNode, bool, int32) {
+	if len(nodes) == 0 {
+		return nil, false, -1
+	}
+	var out []maNode
+	var usesWP bool
+	maxProp := int32(-1)
+	var build func(idx uint32) uint32
+	build = func(idx uint32) uint32 {
+		for int(idx) < len(nodes) {
+			n := nodes[idx]
+			if n.property < 0 {
+				if n.predictor == 6 {
+					usesWP = true
+				}
+				id := uint32(len(out))
+				out = append(out, n)
+				return id
+			}
+			if n.property == 0 {
+				if chIdx > n.value {
+					idx = n.left
+				} else {
+					idx = n.right
+				}
+				continue
+			}
+			if n.property == 1 {
+				if streamIdx > n.value {
+					idx = n.left
+				} else {
+					idx = n.right
+				}
+				continue
+			}
+			if n.property == 15 {
+				usesWP = true
+			}
+			if n.property > maxProp {
+				maxProp = n.property
+			}
+			id := uint32(len(out))
+			out = append(out, n)
+			leftID := build(n.left)
+			rightID := build(n.right)
+			out[id].left = leftID
+			out[id].right = rightID
+			return id
+		}
+		return 0
+	}
+	build(0)
+	return out, usesWP, maxProp
+}
+
 // decodeModularChannel 使用元自适应决策树与熵解码器逐像素解码单个Modular通道
 // 入参: br 源位读取器, mi 所属Modular图像, chIdx 目标通道索引, tree 元自适应决策树, streamIdx 当前子流索引, wp 加权预测器参数
 // 返回: error 解码错误
@@ -922,7 +987,16 @@ func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTr
 	if ch.data == nil {
 		ch.data = make([]int32, w*h)
 	}
-	nodes := tree.nodes
+	var nodes []maNode
+	var localUsesWP bool
+	var localMaxProp int32
+	if !tree.hasChOrStreamProp || len(tree.nodes) <= 1 {
+		nodes = tree.nodes
+		localUsesWP = tree.usesWP
+		localMaxProp = tree.maxProperty
+	} else {
+		nodes, localUsesWP, localMaxProp = filterMATree(tree.nodes, int32(chIdx), int32(streamIdx))
+	}
 	ed := tree.ed
 	if len(nodes) == 1 && nodes[0].property < 0 && nodes[0].predictor != 6 {
 		ln := nodes[0]
@@ -951,7 +1025,7 @@ func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTr
 		return nil
 	}
 	var prevRefs []int
-	if tree.maxProperty >= 16 {
+	if localMaxProp >= 16 {
 		minRef := mi.nbMetaChannels
 		if chIdx < mi.nbMetaChannels {
 			minRef = 0
@@ -963,12 +1037,10 @@ func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTr
 			}
 		}
 	}
-	propLen := max(16+len(prevRefs)*4, int(tree.maxProperty)+1)
+	propLen := max(16+len(prevRefs)*4, int(localMaxProp)+1)
 	props := make([]int32, propLen)
-	props[0] = int32(chIdx)
-	props[1] = int32(streamIdx)
 	var wst *wpState
-	if tree.usesWP {
+	if localUsesWP {
 		wst = newWPState(wp, w)
 	}
 	data := ch.data
@@ -1117,14 +1189,14 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 		seenLarge := false
 		for i := mi.nbMetaChannels; i < len(mi.channels); i++ {
 			ch := &mi.channels[i]
-			if ch.w == 0 || ch.h == 0 || ch.hshift < 0 || ch.vshift < 0 {
-				continue
-			}
 			if !seenLarge {
 				if ch.w <= maxDim && ch.h <= maxDim {
 					continue
 				}
 				seenLarge = true
+			}
+			if ch.w == 0 || ch.h == 0 || ch.hshift < 0 || ch.vshift < 0 {
+				continue
 			}
 			maxShift := max(ch.hshift, ch.vshift)
 			if maxShift > 30 {
@@ -1173,10 +1245,11 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 		}
 		ed := tree.ed.cloneForStream(maxW)
 		localTree := &maTree{
-			nodes:       tree.nodes,
-			ed:          ed,
-			usesWP:      tree.usesWP,
-			maxProperty: tree.maxProperty,
+			nodes:             tree.nodes,
+			ed:                ed,
+			usesWP:            tree.usesWP,
+			hasChOrStreamProp: tree.hasChOrStreamProp,
+			maxProperty:       tree.maxProperty,
 		}
 		for _, i := range toDecode {
 			if err := decodeModularChannel(br, mi, i, localTree, streamIdx, wp); err != nil {
@@ -1740,26 +1813,35 @@ func decodeModularGroup(br *bitReader, gmod *modularImage, globalTree *maTree, f
 // 返回: float32 转换后的单精度浮点样本
 func modularIntToFloat(val int32, bd BitDepth) float32 {
 	if !bd.FloatSample {
-		if bd.BitsPerSample == 0 {
+		if bd.BitsPerSample == 0 || bd.BitsPerSample > 32 {
 			return 0
 		}
-		denom := float64((uint64(1) << bd.BitsPerSample) - 1)
 		if bd.BitsPerSample == 32 {
-			return float32(float64(uint32(val)) / denom)
+			return float32(float64(uint32(val)) / 4294967295.0)
 		}
+		denom := float64((uint64(1) << bd.BitsPerSample) - 1)
 		return float32(float64(val) / denom)
 	}
 	bps := bd.BitsPerSample
 	expBits := bd.ExpBits
+	if expBits < 2 || expBits > 8 || bps <= expBits+1 || bps > 32 || bps-expBits-1 > 23 {
+		return 0
+	}
 	mantBits := bps - expBits - 1
 	u := uint32(val)
 	if bps == 32 && expBits == 8 {
 		return math.Float32frombits(u)
 	}
 	if bps == 16 && expBits == 5 {
-		return f16ToF32(uint16(u))
+		if (u >> 16) == 0 {
+			return f16ToF32(uint16(u))
+		}
+		return math.Float32frombits(math.Float32bits(f16ToF32(uint16(u))) | (1 << 31))
 	}
-	sign := (u >> (bps - 1)) & 1
+	sign := uint32(0)
+	if (u >> (bps - 1)) != 0 {
+		sign = 1
+	}
 	expMask := (uint32(1) << expBits) - 1
 	mantMask := (uint32(1) << mantBits) - 1
 	exp := (u >> mantBits) & expMask
@@ -1795,7 +1877,7 @@ func modularIntToFloat(val int32, bd BitDepth) float32 {
 // 返回: int32 转换后的Modular整数样本
 func floatToModularInt(v float32, bd BitDepth) int32 {
 	if !bd.FloatSample {
-		if bd.BitsPerSample == 0 {
+		if bd.BitsPerSample == 0 || bd.BitsPerSample > 32 {
 			return 0
 		}
 		maxV := float64((uint64(1) << bd.BitsPerSample) - 1)
@@ -1810,6 +1892,9 @@ func floatToModularInt(v float32, bd BitDepth) int32 {
 	}
 	bps := bd.BitsPerSample
 	expBits := bd.ExpBits
+	if expBits < 2 || expBits > 8 || bps <= expBits+1 || bps > 32 || bps-expBits-1 > 23 {
+		return 0
+	}
 	if bps == 32 && expBits == 8 {
 		return int32(math.Float32bits(v))
 	}
@@ -1885,26 +1970,28 @@ func floatToModularInt(v float32, bd BitDepth) int32 {
 // 入参: r 首个通道值, g 第二通道值, b 第三通道值, typ RCT子类型（0至6）, i0 首置换索引, i1 次置换索引, i2 末置换索引
 // 返回: int64 变换后的第0分量, int64 变换后的第1分量, int64 变换后的第2分量
 func rctForwardPixel(r, g, b int64, typ, i0, i1, i2 int) (int64, int64, int64) {
-	v := [3]int64{r, g, b}
+	v := [3]int32{int32(r), int32(g), int32(b)}
 	d, e, f := v[i0], v[i1], v[i2]
 	if typ == 6 {
-		bv := d - f
-		tmp := f + (bv >> 1)
-		c := e - tmp
-		return tmp + (c >> 1), bv, c
+		bv := int32(uint32(d) - uint32(f))
+		tmp := int32(uint32(f) + uint32(bv>>1))
+		c := int32(uint32(e) - uint32(tmp))
+		a := int32(uint32(tmp) + uint32(c>>1))
+		return int64(a), int64(bv), int64(c)
 	}
 	c := f
 	if typ&1 != 0 {
-		c = f - d
+		c = int32(uint32(f) - uint32(d))
 	}
 	bv := e
 	switch typ >> 1 {
 	case 1:
-		bv = e - d
+		bv = int32(uint32(e) - uint32(d))
 	case 2:
-		bv = e - ((d + f) >> 1)
+		avg := int32(uint32(d)+uint32(f)) >> 1
+		bv = int32(uint32(e) - uint32(avg))
 	}
-	return d, bv, c
+	return int64(d), int64(bv), int64(c)
 }
 
 // forwardRCT 对三通道执行指定编号的JXL可逆颜色正变换（0至41）
@@ -2141,7 +2228,7 @@ func applySqueezeBandQuant(mi *modularImage, rootCount int) {
 		}
 		base := ch.quantStep
 		if i < meta+rootCount {
-			ch.quantStep = max(int32(1), base/2)
+			ch.quantStep = 1
 			continue
 		}
 		lvl := ch.hshift + ch.vshift
@@ -2150,8 +2237,10 @@ func applySqueezeBandQuant(mi *modularImage, rootCount int) {
 			ch.quantStep = base
 		case lvl <= 4:
 			ch.quantStep = max(int32(1), (base*3+2)/4)
-		default:
+		case lvl <= 6:
 			ch.quantStep = max(int32(1), (base+1)/2)
+		default:
+			ch.quantStep = max(int32(1), (base+2)/4)
 		}
 	}
 }

@@ -75,6 +75,23 @@ type refFrameBuffer struct {
 	planes        [][]float32
 }
 
+// upsampleExtraChannelWithHeader 显式分阶段按帧级ecUpsampling与通道级dimShift依次对扩展通道执行非分离卷积上采样
+// 入参: src 源扩展通道平面, w 源宽度, h 源高度, ecUp 帧级扩展通道上采样倍率（1、2、4或8）, dimShift 通道级下采样移位（0至3）, dstW 目标宽度, dstH 目标高度, hdr 码流头配置
+// 返回: []float32 上采样后的目标尺寸浮点平面
+func upsampleExtraChannelWithHeader(src []float32, w, h, ecUp, dimShift, dstW, dstH int, hdr *codestreamHeader) []float32 {
+	if ecUp <= 1 && dimShift <= 0 {
+		return src
+	}
+	dsUp := 1 << dimShift
+	if ecUp > 1 && dsUp > 1 {
+		midW := min(w*ecUp, (dstW+dsUp-1)/dsUp)
+		midH := min(h*ecUp, (dstH+dsUp-1)/dsUp)
+		mid := upsamplePlaneWithHeader(src, w, h, ecUp, midW, midH, hdr)
+		return upsamplePlaneWithHeader(mid, midW, midH, dsUp, dstW, dstH, hdr)
+	}
+	return upsamplePlaneWithHeader(src, w, h, max(ecUp, dsUp), dstW, dstH, hdr)
+}
+
 // upsamplePlaneWithHeader 使用码流头中的自定义2倍、4倍、8倍核对通道平面执行单级或级联上采样
 // 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率（1、2、4、8、16、32或64）, dstW 目标宽度, dstH 目标高度, hdr 码流头配置
 // 返回: []float32 上采样后的浮点平面
@@ -184,10 +201,10 @@ func upsampleNonSeparable(src []float32, w, h, factor, dstW, dstH int, weights [
 	return dst
 }
 
-// decodePatches 从位流中熵解码帧级补丁表并校验参考帧索引与内存上限
-// 入参: br 位流读取器, hdr 码流头配置, limits 解码资源限制
+// decodePatches 从位流中熵解码帧级补丁表并按帧编码填充尺寸校验补丁总数、混合信息总量与坐标合法性
+// 入参: br 位流读取器, hdr 码流头配置, frameW 当前帧编码填充宽度, frameH 当前帧编码填充高度, limits 解码资源限制
 // 返回: []patchEntry 解码得到的补丁条目列表, error 格式或解码错误
-func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patchEntry, error) {
+func decodePatches(br *bitReader, hdr *codestreamHeader, frameW, frameH int, limits Limits) ([]patchEntry, error) {
 	ed, err := newEntropyDecoder(br, 10)
 	if err != nil {
 		return nil, err
@@ -196,12 +213,13 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 	if err != nil {
 		return nil, err
 	}
-	pixels := uint64(hdr.width) * uint64(hdr.height)
+	pixels := uint64(max(1, frameW)) * uint64(max(1, frameH))
 	maxRefPatches := uint64(1024) + pixels/4
 	if maxRefPatches > 1<<24 {
 		maxRefPatches = 1 << 24
 	}
 	maxTotalPositions := maxRefPatches * 4
+	maxBlendingInfos := maxRefPatches * 4
 	if uint64(numPatches) > maxRefPatches {
 		return nil, formatErr("patches", "patch reference count exceeds limit")
 	}
@@ -221,6 +239,7 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 	}
 	patches := make([]patchEntry, 0, min(numPatches, 1024))
 	var totalPositions uint64
+	var totalBlendingInfos uint64
 	for range numPatches {
 		ref, err := ed.readUint(br, 1)
 		if err != nil {
@@ -298,11 +317,15 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 				}
 				nx := int64(unpackSigned(dx)) + int64(p.positions[j-1].x)
 				ny := int64(unpackSigned(dy)) + int64(p.positions[j-1].y)
-				if nx < math.MinInt32 || nx > math.MaxInt32 || ny < math.MinInt32 || ny > math.MaxInt32 {
-					return nil, formatErr("patches", "patch delta coordinate overflow")
+				if nx < 0 || nx > math.MaxInt32 || ny < 0 || ny > math.MaxInt32 {
+					return nil, formatErr("patches", "patch delta coordinate out of range")
 				}
 				px = int32(nx)
 				py = int32(ny)
+			}
+			totalBlendingInfos += uint64(numExtra + 1)
+			if totalBlendingInfos > maxBlendingInfos {
+				return nil, formatErr("patches", "patch blending info count exceeds limit")
 			}
 			blends := make([]patchBlend, numExtra+1)
 			for k := range numExtra + 1 {
@@ -350,10 +373,10 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, limits Limits) ([]patch
 // 入参: v 待钳位数值
 // 返回: float64 钳位后的数值
 func clamp01(v float64) float64 {
-	if v < 0 {
+	if math.IsNaN(v) || v <= 0 {
 		return 0
 	}
-	if v > 1 {
+	if v >= 1 {
 		return 1
 	}
 	return v
@@ -589,7 +612,10 @@ func decodeSplines(br *bitReader, frameW, frameH int, limits Limits) (*splinesDa
 	}
 	var totalPoints uint64
 	var manhattanDist uint64
-	maxManhattan := min(uint64(1<<22), max(uint64(1024), pixels))
+	maxManhattan := uint64(1 << 30)
+	if pixels < maxManhattan/64 {
+		maxManhattan = max(uint64(1<<16), pixels*64)
+	}
 	const maxSplineDD = int64(1 << 30)
 	for i := uint64(0); i < numSplines; i++ {
 		ncpVal, err := ed.readUint(br, 3)
@@ -698,14 +724,15 @@ func continuousIDCT32(dct [32]float64, t float64) float64 {
 
 // renderSplines 通过向心Catmull-Rom细分、弧长重采样与高斯误差函数核将样条叠加渲染到XYB平面
 // 入参: planes 目标XYB通道平面切片, w 平面宽度, h 平面高度, sd 反量化后的样条数据
-func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
+// 返回: error 渲染面积超出安全上限时返回错误
+func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 	type arcSample struct {
 		x   float64
 		y   float64
 		len float64
 	}
 	sqrtOneEighth := math.Sqrt(0.125)
-	areaBudget := max(int64(w)*int64(h)*64, int64(1<<22))
+	areaBudget := max(int64(w)*int64(h)*1024, int64(1<<26))
 	var areaUsed int64
 	for _, sp := range sd.splines {
 		pts := sp.points
@@ -832,7 +859,7 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
 			maxY := int(math.Max(0, math.Min(float64(h-1), math.Ceil(smp.y+radius))))
 			areaUsed += int64(maxX-minX+1) * int64(maxY-minY+1)
 			if areaUsed > areaBudget {
-				return
+				return formatErr("splines", "spline rendered area exceeds limit")
 			}
 			invSigma := 1.0 / sigma
 			scale := smp.len * sigma * 0.25
@@ -851,6 +878,7 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
 			}
 		}
 	}
+	return nil
 }
 
 // decodeNoiseParams 从位流读取8个10位定点数并解码为噪声强度查找表
@@ -882,19 +910,33 @@ func encodeNoiseParams(bw *bitWriter, np noiseParams) {
 	}
 }
 
-// noiseLUTFromISO 根据等效ISO感光度与Opsin立方根感知导数模型生成8点光子噪声强度查找表
-// 入参: iso 等效ISO感光度值
+// noiseLUTFromISO 按libjxl全画幅35mm物理光子散粒噪声模型与i/6归一化控制点生成8点噪声强度查找表
+// 入参: iso 等效ISO感光度值, w 图像宽度, h 图像高度
 // 返回: [8]float32 噪声强度查找表
-func noiseLUTFromISO(iso float32) [8]float32 {
+func noiseLUTFromISO(iso float32, w, h int) [8]float32 {
 	var lut [8]float32
 	if iso <= 0 || math.IsNaN(float64(iso)) || math.IsInf(float64(iso), 0) {
 		return lut
 	}
-	const bias = 0.0037930732552754493
-	scale := math.Sqrt(float64(iso)/3200.0) * 0.0085
+	if w <= 0 || h <= 0 {
+		w, h = 1920, 1080
+	}
+	const (
+		sensorAreaUm2 = 36000.0 * 24000.0
+		quantumEff    = 0.5
+		readNoise     = 1.0
+		opsBias       = 0.0037930732552754493
+		lapGain       = 0.22 * math.Sqrt2 * 1.13
+	)
+	pixelArea := sensorAreaUm2 / float64(uint64(w)*uint64(h))
+	photonsPerFullWell := max(1.0, pixelArea*quantumEff*10000.0/float64(iso))
 	for i := range 8 {
-		yLinear := math.Pow(float64(i)/7.0+0.02, 3.0)
-		sigma := scale * math.Sqrt(yLinear) * math.Pow(yLinear+bias, -2.0/3.0)
+		yNorm := float64(i) / 6.0
+		yLin := yNorm * yNorm * yNorm
+		varPhotons := yLin*photonsPerFullWell + readNoise*readNoise
+		sigmaLin := math.Sqrt(varPhotons) / photonsPerFullWell
+		dXYB := (1.0 / 3.0) * math.Pow(yLin+opsBias, -2.0/3.0)
+		sigma := sigmaLin * dXYB * lapGain
 		if sigma > 0.999 {
 			sigma = 0.999
 		}
@@ -914,6 +956,28 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 	if qa < -10000 || qa > 10000 {
 		return formatErr("splines", "quantization adjustment out of range")
 	}
+	for i := 1; i < len(splines); i++ {
+		if splines[i].QuantDelta != qa {
+			return formatErr("splines", "inconsistent QuantDelta across splines")
+		}
+	}
+	ordered := splines
+	if len(splines[0].Points) > 0 && (math.Round(splines[0].Points[0][0]) < 0 || math.Round(splines[0].Points[0][1]) < 0) {
+		nonNegIdx := -1
+		for i := 1; i < len(splines); i++ {
+			if len(splines[i].Points) > 0 && math.Round(splines[i].Points[0][0]) >= 0 && math.Round(splines[i].Points[0][1]) >= 0 {
+				nonNegIdx = i
+				break
+			}
+		}
+		if nonNegIdx < 0 {
+			return formatErr("splines", "at least one spline must have a non-negative start point")
+		}
+		ordered = make([]Spline, len(splines))
+		copy(ordered, splines)
+		ordered[0], ordered[nonNegIdx] = ordered[nonNegIdx], ordered[0]
+	}
+	splines = ordered
 	var qaScale float64
 	if qa >= 0 {
 		qaScale = 1.0 + float64(qa)/8.0
@@ -949,12 +1013,6 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 			return err
 		}
 		if i == 0 {
-			if sx < 0 {
-				sx = 0
-			}
-			if sy < 0 {
-				sy = 0
-			}
 			tokens = append(tokens, entropyToken{ctx: 1, val: uint32(sx)}, entropyToken{ctx: 1, val: uint32(sy)})
 		} else {
 			tokens = append(tokens, entropyToken{ctx: 1, val: packSigned(int32(sx - lastX))}, entropyToken{ctx: 1, val: packSigned(int32(sy - lastY))})
@@ -1041,6 +1099,9 @@ func encodePatches(bw *bitWriter, patches []patchEntry, hdr *codestreamHeader) e
 			entropyToken{ctx: 7, val: uint32(len(p.positions) - 1)},
 		)
 		for j, pos := range p.positions {
+			if pos.x < 0 || pos.y < 0 {
+				return formatErr("patches", "negative patch target coordinate")
+			}
 			if j == 0 {
 				tokens = append(tokens, entropyToken{ctx: 4, val: uint32(pos.x)}, entropyToken{ctx: 4, val: uint32(pos.y)})
 			} else {
@@ -1084,6 +1145,16 @@ func splitMix64(z uint64) uint64 {
 // 入参: planes 目标通道平面切片（长度1或至少3）, w 平面宽度, h 平面高度, groupDim 帧分组边长像素数, np 噪声参数, visFrameIdx 可见帧序号, invisFrameIdx 不可见帧序号, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
 func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFrameIdx, invisFrameIdx uint64, baseCorrX, baseCorrB float64) {
 	if w <= 0 || h <= 0 || len(planes) == 0 {
+		return
+	}
+	hasNoise := false
+	for _, v := range np.lut {
+		if v != 0 {
+			hasNoise = true
+			break
+		}
+	}
+	if !hasNoise {
 		return
 	}
 	if groupDim <= 0 {

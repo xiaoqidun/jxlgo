@@ -20,6 +20,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"sort"
 )
 
 // Encode 将标准库image.Image编码为JXL并写入w
@@ -251,6 +252,9 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 		return 1
 	}
 	resolveBlend := func(i int, bi BlendingInfo) (BlendingInfo, error) {
+		if bi.Source > 3 {
+			return bi, formatErrf("encoder", "frame %d blend source out of range", i)
+		}
 		if (bi.Mode == BlendBlend || bi.Mode == BlendMulAdd) && numExtra > 0 {
 			if int(bi.AlphaChannel) >= numExtra {
 				return bi, formatErrf("encoder", "frame %d blend alpha channel out of range", i)
@@ -408,18 +412,19 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 				return err
 			}
 		}
-		var sections [][]byte
 		if frameUseModular {
 			chans, mcfg := buildModularChannelsAndConfig(r, hdr, fh, fo)
-			sections, err = encodeModularFrameSections(ctx, chans, mcfg, fh, hdr, feat, fo.Workers)
+			sections, err := encodeModularFrameSections(ctx, chans, mcfg, fh, hdr, feat, fo.Workers)
+			if err != nil {
+				return err
+			}
+			if err := writeFrameWithSections(bw, fh, hdr, sections, fo.CenterFirst, fo.CenterPoint); err != nil {
+				return err
+			}
 		} else {
-			sections, _, err = encodeVarDCTFrameData(ctx, r, hdr, fh, fo, feat)
-		}
-		if err != nil {
-			return err
-		}
-		if err := writeFrameWithSections(bw, fh, hdr, sections, fo.CenterFirst, fo.CenterPoint); err != nil {
-			return err
+			if err := encodeVarDCTFrameWithOptionalLF(ctx, bw, r, hdr, fh, fo, feat); err != nil {
+				return err
+			}
 		}
 		if o.IncludeIndex && hdr.haveAnimation {
 			isVisible := f.Duration > 0 || isLast
@@ -452,11 +457,35 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 		}
 	}
 	anyExceedsL5 := false
+	var invisPixels uint64
 	for i := range nFrames {
 		fo := frameOpts[i]
 		frameUseModular := resolveFrameUseModular(rasters[i], fo, hdr, useModular)
+		up := resolveUpsampling(fo.Upsampling)
+		effW, effH := uint64(rasters[i].Width), uint64(rasters[i].Height)
+		if fo.AlreadyDownsampled && up > 1 {
+			effW *= uint64(up)
+			effH *= uint64(up)
+		}
+		hiPix, framePix := bits.Mul64(effW, effH)
+		if hiPix != 0 || effW > 1<<18 || effH > 1<<18 || framePix > 1<<28 || len(anim.Frames[i].Name) > 1071 {
+			anyExceedsL5 = true
+		}
 		if (frameUseModular && resolveGroupSizeShift(fo) > 1) || fo.ProgressiveDC > 2 {
 			anyExceedsL5 = true
+		}
+		if hdr.haveAnimation && anim.Frames[i].Duration > 0 && frameDurationExceedsLevel5(anim.Frames[i].Duration, hdr.animation) {
+			anyExceedsL5 = true
+		}
+		if anim.Frames[i].Duration == 0 && i < nFrames-1 {
+			nextInvis, carry := bits.Add64(invisPixels, framePix, 0)
+			if carry != 0 || nextInvis > 1<<28 {
+				anyExceedsL5 = true
+			} else {
+				invisPixels = nextInvis
+			}
+		} else {
+			invisPixels = 0
 		}
 	}
 	return writeEncodedOutput(w, bw.bytes(), hdr, fi, o, anyExceedsL5)
@@ -516,11 +545,23 @@ func mergeFrameEncodeOptions(base EncodeOptions, override *EncodeOptions) Encode
 	if override.AlphaDistance > 0 {
 		res.AlphaDistance = override.AlphaDistance
 	}
+	if len(override.ECDistance) > 0 {
+		res.ECDistance = override.ECDistance
+	}
 	if override.Effort > 0 {
 		res.Effort = override.Effort
 	}
+	if override.DecodingSpeed > 0 {
+		res.DecodingSpeed = override.DecodingSpeed
+	}
 	if override.Progressive {
 		res.Progressive = true
+	}
+	if override.ProgressiveAC {
+		res.ProgressiveAC = true
+	}
+	if override.QProgressiveAC {
+		res.QProgressiveAC = true
 	}
 	if override.ProgressiveDC > 0 {
 		res.ProgressiveDC = override.ProgressiveDC
@@ -723,6 +764,24 @@ func level5BitDepthOK(bd BitDepth) bool {
 	return bd.BitsPerSample <= 16
 }
 
+// frameDurationExceedsLevel5 判断单个非零时长动画帧的实际帧率是否超过Level 5规定的120fps上限
+// 入参: duration 帧时长（时钟滴答数）, anim 动画时间基头配置
+// 返回: bool 帧率超过120fps时返回true
+func frameDurationExceedsLevel5(duration uint32, anim AnimationHeader) bool {
+	if duration == 0 || anim.TPSDenominator == 0 || anim.TPSNumerator == 0 {
+		return false
+	}
+	hi, prod := bits.Mul64(uint64(duration), uint64(anim.TPSDenominator))
+	if hi != 0 {
+		return false
+	}
+	hi2, limit := bits.Mul64(prod, 120)
+	if hi2 != 0 {
+		return false
+	}
+	return limit < uint64(anim.TPSNumerator)
+}
+
 // resolveCodestreamLevel 根据ISO/IEC 18181-1 Annex M校验Level 5与Level 10规范限制并推导目标档次
 // 入参: hdr 码流头配置, requested 用户请求的档次（0表示自动，5或10表示显式指定）
 // 返回: uint8 目标档次（5或10）, error 超出Level 10硬上限或请求档次非法/不满足约束时返回错误
@@ -738,9 +797,6 @@ func resolveCodestreamLevel(hdr *codestreamHeader, requested uint8) (uint8, erro
 		hdr.modular16Bit && level5BitDepthOK(hdr.bitDepth) &&
 		len(hdr.extraChannels) <= 4 && len(hdr.iccProfile) <= 1<<22
 	if fitsLevel5 && hdr.havePreview && (hdr.preview.Width > 1024 || hdr.preview.Height > 1024) {
-		fitsLevel5 = false
-	}
-	if fitsLevel5 && hdr.haveAnimation && hdr.animation.TPSDenominator > 0 && uint64(hdr.animation.TPSNumerator) > 120*uint64(hdr.animation.TPSDenominator) {
 		fitsLevel5 = false
 	}
 	if fitsLevel5 {
@@ -1095,13 +1151,27 @@ func buildFrameHeaderForRaster(
 	if doYCbCr {
 		fh.flags |= FlagSkipAdaptiveLFSmoothing
 	}
+	dist := distanceFromOptions(opts)
+	if hdr.xybEncoded {
+		switch {
+		case dist < 0.3:
+			fh.xQMScale = 4
+			fh.bQMScale = 3
+		case dist < 1.5:
+			fh.xQMScale = 3
+			fh.bQMScale = 2
+		default:
+			fh.xQMScale = 2
+			fh.bQMScale = 2
+		}
+	}
+	ds := max(0, min(4, opts.DecodingSpeed))
 	if opts.RestorationFilter != nil {
 		fh.restoration = *opts.RestorationFilter
 	} else if doYCbCr {
 		fh.restoration.Gaborish = false
 		fh.restoration.EPFIters = 1
 	} else {
-		dist := distanceFromOptions(opts)
 		if dist < 0.5 {
 			fh.flags |= FlagSkipAdaptiveLFSmoothing
 			fh.restoration.Gaborish = false
@@ -1116,8 +1186,24 @@ func buildFrameHeaderForRaster(
 			fh.restoration.Gaborish = true
 			fh.restoration.EPFIters = 3
 		}
+		if ds >= 2 && fh.restoration.EPFIters > 1 {
+			fh.restoration.EPFIters = 1
+		}
+		if ds >= 3 {
+			fh.restoration.Gaborish = false
+		}
+		if ds >= 4 {
+			fh.restoration.EPFIters = 0
+			fh.flags |= FlagSkipAdaptiveLFSmoothing
+		}
 	}
-	if opts.Progressive {
+	if opts.QProgressiveAC {
+		fh.passes = PassesInfo{
+			NumPasses: 3,
+			NumDS:     0,
+			Shift:     []uint8{2, 1, 0},
+		}
+	} else if opts.Progressive || opts.ProgressiveAC {
 		fh.passes = PassesInfo{
 			NumPasses:  3,
 			NumDS:      1,
@@ -1298,8 +1384,17 @@ func computeExtraQuantSteps(extra []ExtraChannelInfo, opts EncodeOptions) []int3
 	steps := make([]int32, len(extra))
 	for i, ec := range extra {
 		steps[i] = 1
-		if ec.Type == ExtraChannelAlpha && opts.AlphaDistance > 0 && !ec.BitDepth.FloatSample {
-			steps[i] = quantStepFromDistance(float64(opts.AlphaDistance), ec.BitDepth)
+		if ec.BitDepth.FloatSample {
+			continue
+		}
+		var ecDist float32
+		if i < len(opts.ECDistance) && opts.ECDistance[i] > 0 {
+			ecDist = opts.ECDistance[i]
+		} else if ec.Type == ExtraChannelAlpha && opts.AlphaDistance > 0 {
+			ecDist = opts.AlphaDistance
+		}
+		if ecDist > 0 {
+			steps[i] = quantStepFromDistance(float64(ecDist), ec.BitDepth)
 		}
 	}
 	return steps
@@ -1331,15 +1426,16 @@ func buildModularEncodeConfig(raster *Raster, hdr *codestreamHeader, opts Encode
 	for i, q := range extraQ {
 		qSteps[raster.ColorChannels+i] = q
 	}
-	useSqueeze := (opts.Progressive || (lossy && effort >= 5 && (raster.Width > 8 || raster.Height > 8))) && !hasWideOrFloat
+	ds := max(0, min(4, opts.DecodingSpeed))
+	useSqueeze := (opts.Progressive || (ds < 4 && lossy && effort >= 5 && (raster.Width > 8 || raster.Height > 8))) && !hasWideOrFloat
 	cfg := modularEncodeConfig{
 		useRCT:         raster.ColorChannels == 3 && !hasWideOrFloat,
-		autoRCT:        !hasWideOrFloat && effort >= 7,
+		autoRCT:        !hasWideOrFloat && effort >= 7 && ds < 3,
 		usePalette:     !lossy && !hasWideOrFloat && !opts.Progressive && effort >= 5,
 		useSqueeze:     useSqueeze,
-		useWP:          !hasWideOrFloat && !useSqueeze && effort >= 6,
-		useMultiLeafMA: !hasWideOrFloat && effort >= 5,
-		useLZ77:        effort >= 6,
+		useWP:          !hasWideOrFloat && !useSqueeze && effort >= 6 && ds < 2,
+		useMultiLeafMA: !hasWideOrFloat && effort >= 5 && ds < 2,
+		useLZ77:        effort >= 6 && ds < 3,
 		predictor:      5,
 		quantSteps:     qSteps,
 		useANS:         true,
@@ -1372,12 +1468,23 @@ func encodeModularFrameSections(
 	lfy := (h + lfgd - 1) / lfgd
 	numLFGroups := lfx * lfy
 	np := max(1, int(fh.passes.NumPasses))
+	writeModLFDequant := func(targetBW *bitWriter) {
+		if cfg.lfDequant != nil {
+			writeLFChannelDequant(targetBW, *cfg.lfDequant, false)
+			return
+		}
+		if hdr.xybEncoded && fh.encoding == EncodingModular && fh.frameType != FrameLF {
+			writeLFChannelDequant(targetBW, [3]float32{1.0 / 4096.0, 1.0 / 512.0, 1.0 / 512.0}, false)
+			return
+		}
+		targetBW.writeBool(true)
+	}
 	if numGroups == 1 && np == 1 {
 		bw := newBitWriter(w * h)
 		if err := writeFrameGlobalFeatures(bw, fh, hdr, feat, 0.0, 1.0); err != nil {
 			return nil, err
 		}
-		bw.writeBool(true)
+		writeModLFDequant(bw)
 		bw.writeBool(false)
 		if err := encodeModularSubstreamEx(bw, channels, cfg); err != nil {
 			return nil, err
@@ -1647,7 +1754,7 @@ func encodeModularFrameSections(
 		if err := writeFrameGlobalFeatures(lfgBW, fh, hdr, feat, 0.0, 1.0); err != nil {
 			return nil, err
 		}
-		lfgBW.writeBool(true)
+		writeModLFDequant(lfgBW)
 		lfgBW.writeBool(true)
 		writeMATree(lfgBW, globalNodes)
 		globalEE, err := buildAndWriteEntropyEncoder(lfgBW, numLeaves, clusters, allStreams, configs, cfg.useANS)
@@ -1687,7 +1794,7 @@ func encodeModularFrameSections(
 	if err := writeFrameGlobalFeatures(lfgBW, fh, hdr, feat, 0.0, 1.0); err != nil {
 		return nil, err
 	}
-	lfgBW.writeBool(true)
+	writeModLFDequant(lfgBW)
 	lfgBW.writeBool(false)
 	if err := encodeModularChannelsBody(lfgBW, gmi, globalTransforms, globalCount, rootCount, usedPalette, globalSqueeze, cfg); err != nil {
 		return nil, err
@@ -1738,7 +1845,7 @@ func buildModularChannelsAndConfig(raster *Raster, hdr *codestreamHeader, fh *fr
 		for i := range n {
 			yv := roundClampInt32(float64(yP[i]) * 512.0)
 			xv := roundClampInt32(float64(xP[i]) * 4096.0)
-			bvRaw := int64(roundClampInt32(float64(bP[i])*256.0)) - int64(yv)
+			bvRaw := int64(roundClampInt32(float64(bP[i])*512.0)) - int64(yv)
 			yData[i] = yv
 			xData[i] = xv
 			bData[i] = int32(clamp64(bvRaw, math.MinInt32, math.MaxInt32))
@@ -1838,8 +1945,8 @@ func writeFrameWithSections(bw *bitWriter, fh *frameHeader, hdr *codestreamHeade
 		centerGX, centerGY := -1, -1
 		if centerPoint != nil {
 			up := max(1, int(fh.upsampling))
-			centerGX = max(0, centerPoint.X/(gd*up))
-			centerGY = max(0, centerPoint.Y/(gd*up))
+			centerGX = min(gxCount-1, max(0, centerPoint.X/(gd*up)))
+			centerGY = min(gyCount-1, max(0, centerPoint.Y/(gd*up)))
 		}
 		perm, secByStream := buildCenterFirstOrder(numGroups, numLFGroups, np, gxCount, gyCount, centerGX, centerGY)
 		if len(perm) == len(sections) {
@@ -1876,6 +1983,9 @@ func writePreviewFrame(ctx context.Context, bw *bitWriter, preview *Raster, hdr 
 	if err := validateRasterForEncode(preview); err != nil {
 		return err
 	}
+	if err := checkLimitsPixels(opts.Limits, uint64(preview.Width), uint64(preview.Height)); err != nil {
+		return err
+	}
 	preview = ensureFloatPlanes(preview)
 	if preview.ColorChannels != hdr.colorChannels() {
 		return formatErr("encoder", "preview channel layout mismatch")
@@ -1883,8 +1993,63 @@ func writePreviewFrame(ctx context.Context, bw *bitWriter, preview *Raster, hdr 
 	if !hdr.xybEncoded && !useModular {
 		useModular = true
 	}
-	if len(preview.ExtraChannels) == 0 && len(hdr.extraChannels) == 1 && hdr.extraChannels[0].Type == ExtraChannelAlpha {
-		preview = insertOpaqueAlpha(preview, 0, hdr.extraChannels[0], hdr.bitDepth)
+	if len(preview.ExtraChannels) < len(hdr.extraChannels) {
+		cp := preview.Clone()
+		nPix := cp.Width * cp.Height
+		newExtra := make([]ExtraChannelInfo, len(hdr.extraChannels))
+		newPlanes := make([][]float32, cp.ColorChannels+len(hdr.extraChannels))
+		copy(newPlanes[:cp.ColorChannels], cp.Planes[:cp.ColorChannels])
+		var newInt [][]int32
+		if len(cp.IntPlanes) >= cp.ColorChannels {
+			newInt = make([][]int32, cp.ColorChannels+len(hdr.extraChannels))
+			copy(newInt[:cp.ColorChannels], cp.IntPlanes[:cp.ColorChannels])
+		}
+		used := make([]bool, len(cp.ExtraChannels))
+		for e, ec := range hdr.extraChannels {
+			newExtra[e] = ec
+			matched := -1
+			for pe, pec := range cp.ExtraChannels {
+				if !used[pe] && pec.Type == ec.Type {
+					matched = pe
+					used[pe] = true
+					break
+				}
+			}
+			if matched >= 0 {
+				newPlanes[cp.ColorChannels+e] = cp.Planes[cp.ColorChannels+matched]
+				if newInt != nil && cp.ColorChannels+matched < len(cp.IntPlanes) {
+					newInt[cp.ColorChannels+e] = cp.IntPlanes[cp.ColorChannels+matched]
+				}
+				continue
+			}
+			fp := make([]float32, nPix)
+			var defVal float32
+			if ec.Type == ExtraChannelAlpha {
+				defVal = 1.0
+				for i := range nPix {
+					fp[i] = 1.0
+				}
+			}
+			newPlanes[cp.ColorChannels+e] = fp
+			if newInt != nil {
+				ip := make([]int32, nPix)
+				if defVal != 0 {
+					ecBD := ec.BitDepth
+					if ecBD.BitsPerSample == 0 {
+						ecBD = hdr.bitDepth
+					}
+					iv := floatToModularInt(defVal, ecBD)
+					for i := range nPix {
+						ip[i] = iv
+					}
+				}
+				newInt[cp.ColorChannels+e] = ip
+			}
+		}
+		cp.ExtraChannels = newExtra
+		cp.Planes = newPlanes
+		cp.IntPlanes = newInt
+		preview = cp
 	}
 	if len(preview.ExtraChannels) != len(hdr.extraChannels) {
 		return formatErr("encoder", "preview channel layout mismatch")
@@ -1899,6 +2064,8 @@ func writePreviewFrame(ctx context.Context, bw *bitWriter, preview *Raster, hdr 
 	prevOpts.AlreadyDownsampled = false
 	prevOpts.ChromaSubsampling = ChromaSubsamplingNone
 	prevOpts.Progressive = false
+	prevOpts.ProgressiveAC = false
+	prevOpts.QProgressiveAC = false
 	prevOpts.ProgressiveDC = 0
 	prevOpts.CenterFirst = false
 	prevOpts.CenterPoint = nil
@@ -1931,24 +2098,54 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 	hasFeat := false
 	var patchAtlas *Raster
 	if len(opts.Patches) > 0 {
-		totalW := 0
-		maxH := 0
+		numColor := hdr.colorChannels()
+		numExtra := len(hdr.extraChannels)
+		maxPatchW := 0
+		totalArea := int64(0)
 		for _, ps := range opts.Patches {
 			if ps.Source == nil || ps.Source.Width <= 0 || ps.Source.Height <= 0 || len(ps.Placements) == 0 {
 				return nil, nil, formatErr("patches", "invalid patch specification")
 			}
-			totalW += ps.Source.Width
-			if ps.Source.Height > maxH {
-				maxH = ps.Source.Height
-			}
-		}
-		numColor := hdr.colorChannels()
-		numExtra := len(hdr.extraChannels)
-		for _, ps := range opts.Patches {
 			if ps.Source.ColorChannels != numColor {
 				return nil, nil, formatErr("patches", "patch source color channel count mismatch")
 			}
+			if ps.Source.Width > maxPatchW {
+				maxPatchW = ps.Source.Width
+			}
+			totalArea += int64(ps.Source.Width) * int64(ps.Source.Height)
 		}
+		targetW := max(maxPatchW, min(2048, int(math.Ceil(math.Sqrt(float64(totalArea)*1.25)))))
+		order := make([]int, len(opts.Patches))
+		for i := range order {
+			order[i] = i
+		}
+		sort.SliceStable(order, func(i, j int) bool {
+			hi, hj := opts.Patches[order[i]].Source.Height, opts.Patches[order[j]].Source.Height
+			if hi != hj {
+				return hi > hj
+			}
+			return opts.Patches[order[i]].Source.Width > opts.Patches[order[j]].Source.Width
+		})
+		type shelfSlot struct{ x, y int }
+		slots := make([]shelfSlot, len(opts.Patches))
+		curX, curY, rowH, atlasW := 0, 0, 0, 0
+		for _, idx := range order {
+			sw, sh := opts.Patches[idx].Source.Width, opts.Patches[idx].Source.Height
+			if curX > 0 && curX+sw > targetW {
+				curY += rowH
+				curX = 0
+				rowH = 0
+			}
+			slots[idx] = shelfSlot{x: curX, y: curY}
+			curX += sw
+			if curX > atlasW {
+				atlasW = curX
+			}
+			if sh > rowH {
+				rowH = sh
+			}
+		}
+		atlasH := curY + rowH
 		hasAlpha := false
 		alphaCh := uint32(0)
 		for i, ec := range hdr.extraChannels {
@@ -1958,7 +2155,7 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 				break
 			}
 		}
-		atlas, err := NewRaster(totalW, maxH, numColor, hdr.extraChannels)
+		atlas, err := NewRaster(atlasW, atlasH, numColor, hdr.extraChannels)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1975,14 +2172,14 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 			if allInt {
 				atlas.IntPlanes = make([][]int32, len(atlas.Planes))
 				for c := range atlas.IntPlanes {
-					atlas.IntPlanes[c] = make([]int32, totalW*maxH)
+					atlas.IntPlanes[c] = make([]int32, atlasW*atlasH)
 				}
 			}
 		}
 		codedW, codedH := fh.codedSize()
-		xOff := 0
-		for _, ps := range opts.Patches {
+		for i, ps := range opts.Patches {
 			src := ps.Source
+			xOff, yOff := slots[i].x, slots[i].y
 			srcPixels := src.Width * src.Height
 			for c := range len(atlas.Planes) {
 				chBD := hdr.bitDepth
@@ -2001,38 +2198,43 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 				}
 				if c < len(src.Planes) && len(src.Planes[c]) >= srcPixels {
 					for y := range src.Height {
-						copy(atlas.Planes[c][y*totalW+xOff:y*totalW+xOff+src.Width], src.Planes[c][y*src.Width:(y+1)*src.Width])
+						rowDst := (yOff+y)*atlasW + xOff
+						copy(atlas.Planes[c][rowDst:rowDst+src.Width], src.Planes[c][y*src.Width:(y+1)*src.Width])
 					}
 					if atlas.IntPlanes != nil {
 						if c < len(src.IntPlanes) && len(src.IntPlanes[c]) >= srcPixels && !srcBD.FloatSample && srcBD.BitsPerSample == chBD.BitsPerSample {
 							for y := range src.Height {
-								copy(atlas.IntPlanes[c][y*totalW+xOff:y*totalW+xOff+src.Width], src.IntPlanes[c][y*src.Width:(y+1)*src.Width])
+								rowDst := (yOff+y)*atlasW + xOff
+								copy(atlas.IntPlanes[c][rowDst:rowDst+src.Width], src.IntPlanes[c][y*src.Width:(y+1)*src.Width])
 							}
 						} else {
 							for y := range src.Height {
+								rowDst := (yOff+y)*atlasW + xOff
 								for x := range src.Width {
-									atlas.IntPlanes[c][y*totalW+xOff+x] = floatToModularInt(src.Planes[c][y*src.Width+x], chBD)
+									atlas.IntPlanes[c][rowDst+x] = floatToModularInt(src.Planes[c][y*src.Width+x], chBD)
 								}
 							}
 						}
 					}
 				} else if c < len(src.IntPlanes) && len(src.IntPlanes[c]) >= srcPixels {
 					for y := range src.Height {
+						rowDst := (yOff+y)*atlasW + xOff
 						for x := range src.Width {
 							fv := modularIntToFloat(src.IntPlanes[c][y*src.Width+x], srcBD)
-							atlas.Planes[c][y*totalW+xOff+x] = fv
+							atlas.Planes[c][rowDst+x] = fv
 							if atlas.IntPlanes != nil {
-								atlas.IntPlanes[c][y*totalW+xOff+x] = floatToModularInt(fv, chBD)
+								atlas.IntPlanes[c][rowDst+x] = floatToModularInt(fv, chBD)
 							}
 						}
 					}
 				} else if c >= numColor && hdr.extraChannels[c-numColor].Type == ExtraChannelAlpha {
 					maxInt := floatToModularInt(1.0, chBD)
 					for y := range src.Height {
+						rowDst := (yOff+y)*atlasW + xOff
 						for x := range src.Width {
-							atlas.Planes[c][y*totalW+xOff+x] = 1.0
+							atlas.Planes[c][rowDst+x] = 1.0
 							if atlas.IntPlanes != nil {
-								atlas.IntPlanes[c][y*totalW+xOff+x] = maxInt
+								atlas.IntPlanes[c][rowDst+x] = maxInt
 							}
 						}
 					}
@@ -2073,12 +2275,11 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 			feat.patches = append(feat.patches, patchEntry{
 				ref:       uint32(patchRef),
 				x0:        uint32(xOff),
-				y0:        0,
+				y0:        uint32(yOff),
 				width:     uint32(src.Width),
 				height:    uint32(src.Height),
 				positions: positions,
 			})
-			xOff += src.Width
 		}
 		patchAtlas = atlas
 		fh.flags |= FlagPatches
@@ -2104,7 +2305,7 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 		if !hdr.xybEncoded {
 			return nil, nil, formatErr("noise", "noise requires XYB encoding")
 		}
-		np := noiseParams{lut: noiseLUTFromISO(opts.PhotonNoiseISO)}
+		np := noiseParams{lut: noiseLUTFromISO(opts.PhotonNoiseISO, int(hdr.width), int(hdr.height))}
 		feat.noise = &np
 		fh.flags |= FlagNoise
 		hasFeat = true
@@ -2128,6 +2329,8 @@ func writePatchRefFrame(ctx context.Context, bw *bitWriter, atlas *Raster, hdr *
 	refOpts.AlreadyDownsampled = false
 	refOpts.ChromaSubsampling = ChromaSubsamplingNone
 	refOpts.Progressive = false
+	refOpts.ProgressiveAC = false
+	refOpts.QProgressiveAC = false
 	refOpts.ProgressiveDC = 0
 	refOpts.CenterFirst = false
 	refOpts.CenterPoint = nil
@@ -2342,16 +2545,6 @@ func encodeVarDCTCodestream(ctx context.Context, raster *Raster, opts EncodeOpti
 		}
 	}
 	fh := buildFrameHeaderForRaster(raster, hdr, opts, false, true, 0, 0, "", BlendingInfo{Mode: BlendReplace}, false, 0, 0, 0)
-	dcLevel := int(opts.ProgressiveDC)
-	if opts.UseLFFrame && dcLevel == 0 {
-		dcLevel = 1
-	}
-	if dcLevel > 2 {
-		dcLevel = 2
-	}
-	if dcLevel >= 1 && fh.upsampling == 1 && !fh.doYCbCr {
-		fh.flags |= FlagUseLFFrame | FlagSkipAdaptiveLFSmoothing
-	}
 	atlas, feat, err := buildFeaturesForMainFrame(opts, hdr, fh, 0)
 	if err != nil {
 		return nil, nil, err
@@ -2361,20 +2554,7 @@ func encodeVarDCTCodestream(ctx context.Context, raster *Raster, opts EncodeOpti
 			return nil, nil, err
 		}
 	}
-	sections, vd, err := encodeVarDCTFrameData(ctx, raster, hdr, fh, opts, feat)
-	if err != nil {
-		return nil, nil, err
-	}
-	if fh.flags&FlagUseLFFrame != 0 {
-		lfFrames, err := encodeLFFramesFromVarDCT(ctx, vd, raster, hdr, opts, dcLevel)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, lfBytes := range lfFrames {
-			bw.writeBytesAligned(lfBytes)
-		}
-	}
-	if err := writeFrameWithSections(bw, fh, hdr, sections, opts.CenterFirst, opts.CenterPoint); err != nil {
+	if err := encodeVarDCTFrameWithOptionalLF(ctx, bw, raster, hdr, fh, opts, feat); err != nil {
 		return nil, nil, err
 	}
 	return bw.bytes(), hdr, nil

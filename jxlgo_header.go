@@ -288,18 +288,44 @@ func readPreviewHeader(br *bitReader) (PreviewHeader, error) {
 			return PreviewHeader{}, err
 		}
 	}
+	if width == 0 || height == 0 || width > 4096 || height > 4096 {
+		return PreviewHeader{}, formatErr("header", "invalid preview dimensions")
+	}
 	return PreviewHeader{Width: width, Height: height}, nil
 }
 
 // writePreviewHeader 将预览帧尺寸头编码写入位流
 // 入参: bw 位流写入器, p 预览尺寸头
-// 返回: error 写入越界错误
+// 返回: error 尺寸非法或写入越界错误
 func writePreviewHeader(bw *bitWriter, p PreviewHeader) error {
-	bw.writeBool(false)
-	if err := bw.writeU32(p.Height, 1, 6, 65, 8, 321, 10, 1345, 12); err != nil {
-		return err
+	if p.Width == 0 || p.Height == 0 || p.Width > 4096 || p.Height > 4096 {
+		return formatErr("header", "invalid preview dimensions")
 	}
-	bw.writeBits(0, 3)
+	ratio := uint64(0)
+	for r := uint32(1); r <= 7; r++ {
+		if uint32(aspectRatioWidth(p.Height, r)) == p.Width {
+			ratio = uint64(r)
+			break
+		}
+	}
+	canDiv8 := p.Height%8 == 0 && (ratio != 0 || p.Width%8 == 0)
+	bw.writeBool(canDiv8)
+	if canDiv8 {
+		if err := bw.writeU32(p.Height/8, 16, 0, 32, 0, 1, 5, 33, 9); err != nil {
+			return err
+		}
+	} else {
+		if err := bw.writeU32(p.Height, 1, 6, 65, 8, 321, 10, 1345, 12); err != nil {
+			return err
+		}
+	}
+	bw.writeBits(ratio, 3)
+	if ratio != 0 {
+		return nil
+	}
+	if canDiv8 {
+		return bw.writeU32(p.Width/8, 16, 0, 32, 0, 1, 5, 33, 9)
+	}
 	return bw.writeU32(p.Width, 1, 6, 65, 8, 321, 10, 1345, 12)
 }
 
@@ -446,6 +472,9 @@ func readExtraChannelInfo(br *bitReader) (ExtraChannelInfo, error) {
 	if err != nil {
 		return ExtraChannelInfo{}, err
 	}
+	if dimShift > 3 {
+		return ExtraChannelInfo{}, formatErrf("header", "invalid extra channel dim_shift %d", dimShift)
+	}
 	nameLen, err := br.readU32(0, 0, 0, 4, 16, 5, 48, 10)
 	if err != nil {
 		return ExtraChannelInfo{}, err
@@ -527,7 +556,7 @@ func writeExtraChannelInfo(bw *bitWriter, ec ExtraChannelInfo) error {
 	if err := writeBitDepth(bw, ec.BitDepth); err != nil {
 		return err
 	}
-	if ec.DimShift > 8 {
+	if ec.DimShift > 3 {
 		return formatErrf("header", "invalid extra channel dim_shift %d", ec.DimShift)
 	}
 	if err := bw.writeU32(ec.DimShift, 0, 0, 3, 0, 4, 0, 1, 3); err != nil {

@@ -189,18 +189,18 @@ func applyEPF(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool,
 		nCh = 1
 	}
 	stepMul := [3]float64{
-		1.65 * max(0.0, float64(rf.EPFPass0Scale)),
+		1.65 * float64(rf.EPFPass0Scale),
 		1.65,
-		1.65 * max(0.0, float64(rf.EPFPass2Scale)),
+		1.65 * float64(rf.EPFPass2Scale),
 	}
 	fourOneMinusInvSqrt2 := 4.0 * (1.0 - math.Sqrt(0.5))
 	scale := [3]float64{
-		max(0.0, float64(rf.EPFChannelScale[0])),
-		max(0.0, float64(rf.EPFChannelScale[1])),
-		max(0.0, float64(rf.EPFChannelScale[2])),
+		float64(rf.EPFChannelScale[0]),
+		float64(rf.EPFChannelScale[1]),
+		float64(rf.EPFChannelScale[2]),
 	}
 	scaleSum := scale[0] + scale[1] + scale[2]
-	borderMul := max(0.0, float64(rf.EPFBorderSADMul))
+	borderMul := float64(rf.EPFBorderSADMul)
 	modSigma := max(0.0, float64(rf.EPFSigmaModular))
 	out := make([][]float32, nCh)
 	for c := range nCh {

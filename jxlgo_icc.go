@@ -277,13 +277,15 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 		prevTagStart := numTags*12 + 128
 		prevTagSize := uint64(0)
 		emitted := uint64(0)
+		terminated := false
 		for cmdPos < len(cmds) {
 			cmd := cmds[cmdPos]
 			cmdPos++
-			tagcode := cmd & 63
-			if tagcode == 0 {
+			if cmd == 0 {
+				terminated = true
 				break
 			}
+			tagcode := cmd & 63
 			var tag [4]byte
 			switch {
 			case tagcode == 1:
@@ -355,6 +357,9 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 			if len(out) > outSize || emitted > numTags {
 				return nil, formatErr("icc", "ICC tag list exceeds output_size")
 			}
+		}
+		if !terminated {
+			return nil, formatErr("icc", "unterminated ICC tag list")
 		}
 	}
 	for cmdPos < len(cmds) {

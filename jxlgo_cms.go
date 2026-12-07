@@ -57,10 +57,15 @@ type iccLUTPipeline struct {
 	clutData  []float64
 }
 
-// iccProfileParsed 表示解析后的完整ICC配置文件（支持Matrix-TRC、CLUT、白点、黑点与色度适配）
+// iccProfileParsed 表示解析后的完整ICC配置文件（支持Matrix-TRC、CLUT、CICP、DeviceLink、白点、黑点与色度适配）
 type iccProfileParsed struct {
+	version      uint8
 	profileClass string
 	colorSpace   string
+	dstSpace     string
+	isDeviceLink bool
+	hasCICP      bool
+	cicpCE       ColorEncoding
 	intent       RenderingIntent
 	hasWtpt      bool
 	wtpt         [3]float64
@@ -128,14 +133,99 @@ func (b builtinCMS) transformWithContext(srcCE ColorEncoding, srcICC []byte, dst
 		}
 	}
 	intent := dstCE.RenderingIntent
-	if dstCE.WantICC && dstProf != nil {
-		intent = dstProf.intent
+	evalDeviceLink := func(linkProf *iccProfileParsed) ([][]float32, bool) {
+		lut := pickICCLUT(linkProf.a2b, intent)
+		if lut == nil || (lut.outCh != 1 && lut.outCh != 3 && lut.outCh != 4) {
+			return nil, false
+		}
+		switch linkProf.colorSpace {
+		case "CMYK":
+			if len(planes) < 4 || lut.inCh != 4 {
+				return nil, false
+			}
+		case "GRAY":
+			if lut.inCh != 1 || numColor < 1 {
+				return nil, false
+			}
+		default:
+			if lut.inCh != 3 || numColor < 1 {
+				return nil, false
+			}
+		}
+		if linkProf.dstSpace == "GRAY" && dstCE.ColorSpace != ColorSpaceGray {
+			return nil, false
+		}
+		if linkProf.dstSpace == "RGB " && dstCE.ColorSpace == ColorSpaceGray {
+			return nil, false
+		}
+		if linkProf.dstSpace == "CMYK" && len(dstICC) == 0 && !dstCE.WantICC {
+			return nil, false
+		}
+		outColor := make([][]float32, lut.outCh)
+		for c := range lut.outCh {
+			outColor[c] = make([]float32, n)
+		}
+		for i := range n {
+			var in [4]float64
+			if linkProf.colorSpace == "CMYK" {
+				for c := range 4 {
+					in[c] = 1.0 - clamp01(float64(planes[c][i]))
+				}
+			} else {
+				for c := range lut.inCh {
+					in[c] = clamp01(float64(planes[min(c, numColor-1)][i]))
+				}
+			}
+			res := lut.eval(in)
+			for c := range lut.outCh {
+				if linkProf.dstSpace == "CMYK" && lut.outCh == 4 {
+					outColor[c][i] = float32(1.0 - clamp01(res[c]))
+				} else {
+					outColor[c][i] = float32(res[c])
+				}
+			}
+		}
+		extraStart := numColor
+		if numColor == 3 && linkProf.colorSpace == "CMYK" && len(planes) > 3 {
+			extraStart = 4
+		}
+		numExtra := len(planes) - extraStart
+		outPlanes := make([][]float32, len(outColor)+numExtra)
+		copy(outPlanes, outColor)
+		for e := range numExtra {
+			outPlanes[len(outColor)+e] = append([]float32(nil), planes[extraStart+e]...)
+		}
+		return outPlanes, true
+	}
+	if srcProf != nil && srcProf.isDeviceLink {
+		if dstProf != nil {
+			return nil, false
+		}
+		return evalDeviceLink(srcProf)
+	}
+	if dstProf != nil && dstProf.isDeviceLink {
+		if srcProf != nil {
+			if srcProf.colorSpace != dstProf.colorSpace {
+				return nil, false
+			}
+		} else {
+			if dstProf.colorSpace == "CMYK" {
+				return nil, false
+			}
+			if dstProf.colorSpace == "GRAY" && srcCE.ColorSpace != ColorSpaceGray && numColor != 1 {
+				return nil, false
+			}
+			if dstProf.colorSpace == "RGB " && srcCE.ColorSpace == ColorSpaceGray {
+				return nil, false
+			}
+		}
+		return evalDeviceLink(dstProf)
 	}
 	xyzX := make([]float64, n)
 	xyzY := make([]float64, n)
 	xyzZ := make([]float64, n)
 	if srcProf != nil {
-		if !srcProf.toXYZD50(planes, numColor, intent, xyzX, xyzY, xyzZ) {
+		if !srcProf.toXYZD50WithNits(planes, numColor, intent, srcNits, xyzX, xyzY, xyzZ) {
 			return nil, false
 		}
 	} else {
@@ -157,7 +247,7 @@ func (b builtinCMS) transformWithContext(srcCE ColorEncoding, srcICC []byte, dst
 	var outColor [][]float32
 	if dstProf != nil {
 		var ok bool
-		outColor, ok = dstProf.fromXYZD50(xyzX, xyzY, xyzZ, intent)
+		outColor, ok = dstProf.fromXYZD50WithNits(xyzX, xyzY, xyzZ, intent, dstNits)
 		if !ok {
 			return nil, false
 		}
@@ -188,24 +278,31 @@ func parseFullICCProfile(raw []byte) *iccProfileParsed {
 	if len(raw) < 132 || string(raw[36:40]) != "acsp" {
 		return nil
 	}
+	profileClass := string(raw[12:16])
 	cs := string(raw[16:20])
 	pcsStr := string(raw[20:24])
+	isLink := profileClass == "link"
 	var pcs uint8
-	switch pcsStr {
-	case "XYZ ":
-		pcs = iccPCSXYZ
-	case "Lab ":
-		pcs = iccPCSLab
-	default:
-		return nil
+	if !isLink {
+		switch pcsStr {
+		case "XYZ ":
+			pcs = iccPCSXYZ
+		case "Lab ":
+			pcs = iccPCSLab
+		default:
+			return nil
+		}
 	}
 	tagCount := int(binary.BigEndian.Uint32(raw[128:132]))
 	if tagCount <= 0 || tagCount > 4096 || 132+tagCount*12 > len(raw) {
 		return nil
 	}
 	prof := &iccProfileParsed{
-		profileClass: string(raw[12:16]),
+		version:      raw[8],
+		profileClass: profileClass,
 		colorSpace:   cs,
+		dstSpace:     pcsStr,
+		isDeviceLink: isLink,
 		intent:       RenderingIntent(binary.BigEndian.Uint32(raw[64:68]) & 3),
 	}
 	tags := make(map[string][]byte, tagCount)
@@ -218,7 +315,17 @@ func parseFullICCProfile(raw []byte) *iccProfileParsed {
 		if off < 128 || sz == 0 || off > rawLen || sz > rawLen-off {
 			continue
 		}
-		tags[sig] = raw[int(off):int(off+sz)]
+		if _, exists := tags[sig]; !exists {
+			tags[sig] = raw[int(off):int(off+sz)]
+		}
+	}
+	if cs == "RGB " {
+		if cicp, ok := tags["cicp"]; ok && len(cicp) >= 12 && string(cicp[:4]) == "cicp" && cicp[10] == 0 && cicp[11] == 1 {
+			if ce, ok := parseCICPColorEncoding(cicp[8], cicp[9], prof.intent); ok {
+				prof.hasCICP = true
+				prof.cicpCE = ce
+			}
+		}
 	}
 	if wt, ok := tags["wtpt"]; ok && len(wt) >= 20 && string(wt[:4]) == "XYZ " {
 		prof.hasWtpt = true
@@ -623,9 +730,8 @@ func (p *iccLUTPipeline) evalCLUT(in [4]float64) [4]float64 {
 	for d := range p.inCh {
 		g := p.grid[d]
 		x := clamp01(in[d]) * float64(g-1)
-		i0 := int(math.Floor(x))
+		i0 := min(int(math.Floor(x)), g-1)
 		if i0 >= g-1 {
-			i0 = g - 1
 			idx0[d] = i0
 			idx1[d] = i0
 			frac[d] = 0
@@ -807,10 +913,87 @@ func pickICCLUT(tbls [3]*iccLUTPipeline, intent RenderingIntent) *iccLUTPipeline
 	return nil
 }
 
+// parseCICPColorEncoding 将ICC.1:2022 cicp标签中的ITU-T H.273原色与传递特性代码映射为标准ColorEncoding
+// 入参: prim H.273原色编号, tf H.273传递特性编号, intent 渲染意图
+// 返回: ColorEncoding 映射得到的枚举色彩编码, bool 是否成功识别为支持的RGB色彩配置
+func parseCICPColorEncoding(prim, tf byte, intent RenderingIntent) (ColorEncoding, bool) {
+	ce := ColorEncoding{ColorSpace: ColorSpaceRGB, WhitePoint: WhitePointD65, RenderingIntent: intent}
+	switch prim {
+	case 1:
+		ce.Primaries = PrimariesSRGB
+	case 9:
+		ce.Primaries = PrimariesBT2100
+	case 11:
+		ce.Primaries = PrimariesP3
+		ce.WhitePoint = WhitePointDCI
+	case 12:
+		ce.Primaries = PrimariesP3
+	default:
+		return ColorEncoding{}, false
+	}
+	switch tf {
+	case 1, 6, 14, 15:
+		ce.TransferFunction = Transfer709
+	case 8:
+		ce.TransferFunction = TransferLinear
+	case 13:
+		ce.TransferFunction = TransferSRGB
+	case 16:
+		ce.TransferFunction = TransferPQ
+	case 17:
+		ce.TransferFunction = TransferDCI
+	case 18:
+		ce.TransferFunction = TransferHLG
+	default:
+		return ColorEncoding{}, false
+	}
+	return ce, true
+}
+
 // blackPointY 估算ICC配置在相对色度意图下的D50 PCS黑点亮度Y用于Adobe黑点补偿
 // 入参: intent 渲染意图
 // 返回: float64 归一化黑点亮度Y（位于[0,0.5]区间）
 func (p *iccProfileParsed) blackPointY(intent RenderingIntent) float64 {
+	a2b := pickICCLUT(p.a2b, intent)
+	if a2b != nil && a2b.outCh == 3 {
+		b2a := pickICCLUT(p.b2a, intent)
+		if b2a != nil && b2a.inCh == 3 && b2a.outCh == a2b.inCh {
+			minY := 1.0
+			for step := range 5 {
+				lStar := float64(step) * 5.0
+				lx := (lStar + 16.0) / 116.0
+				yRef := lx * lx * lx
+				if lStar <= 8.0 {
+					yRef = lStar / 903.2962962962963
+				}
+				pcsIn := xyzD50ToICCPCS(yRef*iccD50WhiteXYZ[0], yRef*iccD50WhiteXYZ[1], yRef*iccD50WhiteXYZ[2], b2a.pcs, b2a.kind)
+				dev := b2a.eval(pcsIn)
+				pcsOut := a2b.eval(dev)
+				_, y, _ := iccPCSToXYZD50(pcsOut, a2b.pcs, a2b.kind)
+				if y >= 0 && y < minY {
+					minY = y
+				}
+			}
+			if minY < 0.5 {
+				if minY <= 1e-6 {
+					return 0
+				}
+				return minY
+			}
+		}
+		var blackIn [4]float64
+		if p.colorSpace == "CMYK" {
+			blackIn = [4]float64{1, 1, 1, 1}
+		}
+		out := a2b.eval(blackIn)
+		_, y, _ := iccPCSToXYZD50(out, a2b.pcs, a2b.kind)
+		if y < 0.5 {
+			if y <= 1e-6 {
+				return 0
+			}
+			return y
+		}
+	}
 	if p.mtrc != nil {
 		var y float64
 		if p.mtrc.isGray {
@@ -825,32 +1008,30 @@ func (p *iccProfileParsed) blackPointY(intent RenderingIntent) float64 {
 			return y
 		}
 	}
-	a2b := pickICCLUT(p.a2b, intent)
-	if a2b != nil && a2b.outCh == 3 {
-		b2a := pickICCLUT(p.b2a, intent)
-		if b2a != nil && b2a.inCh == 3 && b2a.outCh == a2b.inCh {
-			pcsZero := xyzD50ToICCPCS(0, 0, 0, b2a.pcs, b2a.kind)
-			devBlack := b2a.eval(pcsZero)
-			pcsOut := a2b.eval(devBlack)
-			_, y, _ := iccPCSToXYZD50(pcsOut, a2b.pcs, a2b.kind)
-			if y > 1e-6 && y < 0.5 {
-				return y
-			}
-		}
-		var blackIn [4]float64
-		if p.colorSpace == "CMYK" {
-			blackIn = [4]float64{1, 1, 1, 1}
-		}
-		out := a2b.eval(blackIn)
-		_, y, _ := iccPCSToXYZD50(out, a2b.pcs, a2b.kind)
-		if y > 1e-6 && y < 0.5 {
-			return y
-		}
-	}
 	if p.hasBkpt && p.bkpt[1] > 0 && p.bkpt[1] < 0.5 {
 		return p.bkpt[1]
 	}
 	return 0
+}
+
+// toXYZD50WithNits 将源ICC设备像素平面转换至CIE XYZ D50连接空间，含cicp HDR标签时优先走精确解析传递函数
+// 入参: planes 输入通道平面切片, numColor 源主色通道数, intent 渲染意图, srcNits 源峰值亮度, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量
+// 返回: bool 是否成功完成转换
+func (p *iccProfileParsed) toXYZD50WithNits(planes [][]float32, numColor int, intent RenderingIntent, srcNits float32, xyzX, xyzY, xyzZ []float64) bool {
+	if p.hasCICP && numColor == 3 && isHDRTransfer(p.cicpCE) {
+		return enumPlanesToXYZD50(p.cicpCE, planes, 3, intent, srcNits, defaultOpsinInverseMatrix, xyzX, xyzY, xyzZ)
+	}
+	return p.toXYZD50(planes, numColor, intent, xyzX, xyzY, xyzZ)
+}
+
+// fromXYZD50WithNits 将CIE XYZ D50连接空间像素转换至目标ICC设备色彩空间平面，含cicp HDR标签时优先走精确解析传递函数
+// 入参: xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量, intent 渲染意图, dstNits 目标峰值亮度
+// 返回: [][]float32 目标设备色彩通道平面, bool 是否成功完成转换
+func (p *iccProfileParsed) fromXYZD50WithNits(xyzX, xyzY, xyzZ []float64, intent RenderingIntent, dstNits float32) ([][]float32, bool) {
+	if p.hasCICP && isHDRTransfer(p.cicpCE) {
+		return enumPlanesFromXYZD50(p.cicpCE, intent, dstNits, xyzX, xyzY, xyzZ)
+	}
+	return p.fromXYZD50(xyzX, xyzY, xyzZ, intent)
 }
 
 // toXYZD50 将源ICC设备像素平面转换至CIE XYZ D50连接空间
@@ -987,16 +1168,23 @@ func (p *iccProfileParsed) mediaWhiteXYZ() ([3]float64, bool) {
 	return p.wtpt, true
 }
 
-// applyAbsIntentSrc 在绝对色度渲染意图下按显示配置chad或ICC Annex D.3.2媒体白点将D50相对XYZ转换为绝对色度XYZ
+// applyAbsIntentSrc 在绝对色度渲染意图下按ICC.1:2022 Annex D.3.2将D50相对XYZ转换为绝对色度XYZ
 // 入参: intent 渲染意图, xyzX X分量切片, xyzY Y分量切片, xyzZ Z分量切片
 func (p *iccProfileParsed) applyAbsIntentSrc(intent RenderingIntent, xyzX, xyzY, xyzZ []float64) {
 	if intent != IntentAbsolute {
 		return
 	}
-	if p.profileClass == "mntr" && p.hasChad {
+	if p.version >= 4 && (p.profileClass == "mntr" || p.profileClass == "spac") && p.hasChad {
 		if invChad, ok := mat3Inv(p.chad); ok {
+			sx, sy, sz := 1.0, 1.0, 1.0
+			if mw, hasMW := p.mediaWhiteXYZ(); hasMW {
+				sx = mw[0] / iccD50WhiteXYZ[0]
+				sy = mw[1] / iccD50WhiteXYZ[1]
+				sz = mw[2] / iccD50WhiteXYZ[2]
+			}
 			for i := range xyzX {
-				xyzX[i], xyzY[i], xyzZ[i] = mat3Vec(invChad, xyzX[i], xyzY[i], xyzZ[i])
+				x, y, z := mat3Vec(invChad, xyzX[i]*sx, xyzY[i]*sy, xyzZ[i]*sz)
+				xyzX[i], xyzY[i], xyzZ[i] = x, y, z
 			}
 			return
 		}
@@ -1015,16 +1203,23 @@ func (p *iccProfileParsed) applyAbsIntentSrc(intent RenderingIntent, xyzX, xyzY,
 	}
 }
 
-// applyAbsIntentDst 在绝对色度渲染意图下按显示配置chad或ICC Annex D.3.2将绝对XYZ逆转换回D50相对XYZ
+// applyAbsIntentDst 在绝对色度渲染意图下按ICC.1:2022 Annex D.3.2将绝对XYZ逆转换回D50相对XYZ
 // 入参: intent 渲染意图, xyzX X分量切片, xyzY Y分量切片, xyzZ Z分量切片
 func (p *iccProfileParsed) applyAbsIntentDst(intent RenderingIntent, xyzX, xyzY, xyzZ []float64) {
 	if intent != IntentAbsolute {
 		return
 	}
-	if p.profileClass == "mntr" && p.hasChad {
+	if p.version >= 4 && (p.profileClass == "mntr" || p.profileClass == "spac") && p.hasChad {
 		if _, ok := mat3Inv(p.chad); ok {
+			sx, sy, sz := 1.0, 1.0, 1.0
+			if mw, hasMW := p.mediaWhiteXYZ(); hasMW {
+				sx = iccD50WhiteXYZ[0] / mw[0]
+				sy = iccD50WhiteXYZ[1] / mw[1]
+				sz = iccD50WhiteXYZ[2] / mw[2]
+			}
 			for i := range xyzX {
-				xyzX[i], xyzY[i], xyzZ[i] = mat3Vec(p.chad, xyzX[i], xyzY[i], xyzZ[i])
+				x, y, z := mat3Vec(p.chad, xyzX[i], xyzY[i], xyzZ[i])
+				xyzX[i], xyzY[i], xyzZ[i] = x*sx, y*sy, z*sz
 			}
 			return
 		}

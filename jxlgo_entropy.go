@@ -728,7 +728,7 @@ func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error)
 				}
 				totalCount += counts[i]
 			}
-			if omitLog <= 0 || totalCount >= ansTabSize {
+			if totalCount >= ansTabSize {
 				return ansDist{}, formatErr("entropy", "invalid ANS distribution total")
 			}
 			counts[omitPos] = ansTabSize - totalCount
@@ -1769,6 +1769,27 @@ func writeANSDistribution(bw *bitWriter, counts []uint32, alphabetSize int) {
 		bw.writeBits(uint64(counts[v1]), 12)
 		return
 	}
+	isFlat := len(nonZero) == alphabetSize
+	if isFlat {
+		baseCnt := ansTabSize / uint32(alphabetSize)
+		remCnt := ansTabSize % uint32(alphabetSize)
+		for i := range alphabetSize {
+			want := baseCnt
+			if uint32(i) < remCnt {
+				want++
+			}
+			if counts[i] != want {
+				isFlat = false
+				break
+			}
+		}
+	}
+	if isFlat {
+		bw.writeBool(false)
+		bw.writeBool(true)
+		writeU8ANS(bw, uint32(alphabetSize-1))
+		return
+	}
 	bw.writeBool(false)
 	bw.writeBool(false)
 	bw.writeBits(0b111, 3)
@@ -1867,16 +1888,8 @@ func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, s
 			configs[i] = hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
 		}
 	}
-	const logAlpha = 8
-	const maxAlpha = 1 << logAlpha
-	useANS := preferANS
-	for i := range numClusters {
-		if configs[i].splitExponent > logAlpha {
-			useANS = false
-			break
-		}
-	}
 	maxSym := make([]int, numClusters)
+	globalMaxSym := 0
 	for _, st := range streams {
 		for _, t := range st {
 			cl := clusters[t.ctx]
@@ -1884,9 +1897,26 @@ func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, s
 			if int(tok)+1 > maxSym[cl] {
 				maxSym[cl] = int(tok) + 1
 			}
-			if int(tok) >= maxAlpha {
-				useANS = false
+			if int(tok)+1 > globalMaxSym {
+				globalMaxSym = int(tok) + 1
 			}
+		}
+	}
+	logAlpha := uint32(5)
+	for logAlpha < 8 && (1<<logAlpha) < globalMaxSym {
+		logAlpha++
+	}
+	for i := range numClusters {
+		if configs[i].splitExponent > logAlpha && configs[i].splitExponent <= 8 {
+			logAlpha = configs[i].splitExponent
+		}
+	}
+	maxAlpha := 1 << logAlpha
+	useANS := preferANS
+	for i := range numClusters {
+		if configs[i].splitExponent > 8 || maxSym[i] > maxAlpha {
+			useANS = false
+			break
 		}
 	}
 	freqs := make([][]uint64, numClusters)
@@ -1946,14 +1976,14 @@ func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, s
 		return ee, nil
 	}
 	bw.writeBool(false)
-	bw.writeBits(logAlpha-5, 2)
+	bw.writeBits(uint64(logAlpha-5), 2)
 	for i := range numClusters {
 		writeHybridUintConfig(bw, configs[i], logAlpha)
 	}
 	ee.allCounts = make([][]uint32, numClusters)
 	ee.invAlias = make([][][]uint16, numClusters)
-	const logBucket = ansLogTabSize - logAlpha
-	const bucketMask = (1 << logBucket) - 1
+	logBucket := ansLogTabSize - logAlpha
+	bucketMask := (uint32(1) << logBucket) - 1
 	for c := range numClusters {
 		counts, alphaSz := normalizeANSCounts(freqs[c], maxAlpha)
 		writeANSDistribution(bw, counts, alphaSz)
@@ -2043,22 +2073,36 @@ func encodeEntropyStreamANS(bw *bitWriter, numDist int, tokens []entropyToken, c
 	return nil
 }
 
-// encodeLZ77DistCode 将回溯距离映射为JXL特殊二维距离索引或线性距离编码值
-// 入参: d 回溯距离, distMultiplier 二维距离行跨度乘数
-// 返回: uint32 编码后的距离符号值
-func encodeLZ77DistCode(d uint32, distMultiplier uint32) uint32 {
+// buildLZ77SpecialDistMap 按二维行跨度构建特殊距离到索引的O(1)反向查找表
+// 入参: distMultiplier 二维距离行跨度乘数
+// 返回: map[int64]uint32 特殊距离到索引映射表
+func buildLZ77SpecialDistMap(distMultiplier uint32) map[int64]uint32 {
 	if distMultiplier == 0 {
-		return d - 1
+		return nil
 	}
+	m := make(map[int64]uint32, 120)
 	for idx := range 120 {
 		sd := kSpecialDistances[idx]
 		cand := int64(sd[0]) + int64(distMultiplier)*int64(sd[1])
 		if cand < 1 {
 			cand = 1
 		}
-		if cand == int64(d) {
-			return uint32(idx)
+		if _, exists := m[cand]; !exists {
+			m[cand] = uint32(idx)
 		}
+	}
+	return m
+}
+
+// encodeLZ77DistCode 将回溯距离映射为JXL特殊二维距离索引或线性距离编码值
+// 入参: d 回溯距离, distMultiplier 二维距离行跨度乘数, specialMap 预构建的特殊距离查找表
+// 返回: uint32 编码后的距离符号值
+func encodeLZ77DistCode(d uint32, distMultiplier uint32, specialMap map[int64]uint32) uint32 {
+	if distMultiplier == 0 {
+		return d - 1
+	}
+	if idx, ok := specialMap[int64(d)]; ok {
+		return idx
 	}
 	return d + 119
 }
@@ -2118,11 +2162,21 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 		encodeEntropyStreamPrefix(bw, numDist, tokens, clusters, configs)
 		return nil
 	}
+	origConfigs := configs
+	if maxTok >= minSymbol && preferANS {
+		tightCfgs := make([]hybridUintConfig, numClusters)
+		for i := range numClusters {
+			tightCfgs[i] = hybridUintConfig{splitExponent: 3, split: 8, msbInToken: 1, lsbInToken: 0}
+		}
+		configs = tightCfgs
+		maxTok = 65
+	}
 	maxLZSym := uint32(256)
 	if maxTok >= minSymbol {
 		minSymbol = 256
 		maxLZSym = 512
 	}
+	specialDistMap := buildLZ77SpecialDistMap(distMultiplier)
 	const hashBits = 15
 	const hashSize = 1 << hashBits
 	head := make([]int32, hashSize)
@@ -2177,7 +2231,7 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 		if bestLen >= int(minLength) {
 			cl := allClusters[tokens[i].ctx]
 			lTok, lNb, lEb := encodeHybridUintToken(lzLenConf, uint32(bestLen)-minLength)
-			dCode := encodeLZ77DistCode(bestDist, distMultiplier)
+			dCode := encodeLZ77DistCode(bestDist, distMultiplier, specialDistMap)
 			dTok, dNb, dEb := encodeHybridUintToken(distConf, dCode)
 			if minSymbol+uint32(lTok) < maxLZSym && uint32(dTok) < 256 {
 				syms = append(syms, rawEncSym{cluster: cl, sym: minSymbol + uint32(lTok), nb: lNb, eb: lEb})
@@ -2198,9 +2252,9 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 	}
 	if matchedCount*10 < n*2 {
 		if preferANS {
-			return encodeEntropyStreamANS(bw, numDist, tokens, clusters, configs)
+			return encodeEntropyStreamANS(bw, numDist, tokens, clusters, origConfigs)
 		}
-		encodeEntropyStreamPrefix(bw, numDist, tokens, clusters, configs)
+		encodeEntropyStreamPrefix(bw, numDist, tokens, clusters, origConfigs)
 		return nil
 	}
 	const logAlpha = 8

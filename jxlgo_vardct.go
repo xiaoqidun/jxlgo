@@ -16,11 +16,17 @@ package jxlgo
 
 import (
 	"context"
+	"image"
 	"math"
+	"sync"
 )
 
-// defaultBlockCtxMapValues、coeffFreqContext、coeffNumNonzeroContext保存VarDCT默认块上下文映射与高频系数上下文查找表
+// defaultBlockCtxMapValues、coeffFreqContext、coeffNumNonzeroContext与defaultQuantOnce保存VarDCT默认块上下文映射、高频系数上下文与默认反量化矩阵缓存
 var (
+	defaultQuantOnce   sync.Once
+	defaultQuantCached [17][3][]float64
+	defaultQuantErr    error
+
 	defaultBlockCtxMapValues = []uint8{
 		0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6, 6, 6,
 		7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
@@ -717,6 +723,25 @@ func readDctParams(br *bitReader) ([3][]float64, error) {
 	return res, nil
 }
 
+// getDefaultQuantMatrices 懒初始化并返回只读共享的17种默认VarDCT反量化矩阵缓存
+// 返回: *[17][3][]float64 默认反量化矩阵缓存指针, error 矩阵构建错误
+func getDefaultQuantMatrices() (*[17][3][]float64, error) {
+	defaultQuantOnce.Do(func() {
+		for idx := range 17 {
+			m, err := buildDefaultQuantMatrix(idx)
+			if err != nil {
+				defaultQuantErr = err
+				return
+			}
+			defaultQuantCached[idx] = m
+		}
+	})
+	if defaultQuantErr != nil {
+		return nil, defaultQuantErr
+	}
+	return &defaultQuantCached, nil
+}
+
 // readDequantMatrices 从码流解码全部17种VarDCT变换类型的反量化矩阵
 // 入参: br 位流读取器, globalTree 全局Modular决策树, numLFGroups 帧内低频组总数
 // 返回: *dequantMatrices 解码后的反量化矩阵集合, error 读取或解码错误
@@ -726,13 +751,12 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*d
 	if err != nil {
 		return nil, err
 	}
+	defMats, err := getDefaultQuantMatrices()
+	if err != nil {
+		return nil, err
+	}
 	if allDef {
-		for idx := range 17 {
-			dm.mats[idx], err = buildDefaultQuantMatrix(idx)
-			if err != nil {
-				return nil, err
-			}
-		}
+		dm.mats = *defMats
 		return dm, nil
 	}
 	for idx := range 17 {
@@ -743,7 +767,7 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*d
 		rows, cols := quantMatrixDims[idx][0], quantMatrixDims[idx][1]
 		switch modeVal {
 		case 0:
-			dm.mats[idx], err = buildDefaultQuantMatrix(idx)
+			dm.mats[idx] = defMats[idx]
 		case 1:
 			if rows != 8 || cols != 8 {
 				return nil, formatErr("vardct", "mode 1 dequant requires 8x8 matrix")
@@ -1273,37 +1297,6 @@ func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
 		wAdj    = 0.20345139757231578
 		wDiag   = 0.0334829185968739
 	)
-	if vd.anySub {
-		var out [3][]float64
-		for c := range 3 {
-			w, h := vd.lfBlocksW[c], vd.lfBlocksH[c]
-			p := vd.lfPlanes[c]
-			out[c] = make([]float64, w*h)
-			copy(out[c], p)
-			if w < 3 || h < 3 {
-				continue
-			}
-			for y := 1; y < h-1; y++ {
-				for x := 1; x < w-1; x++ {
-					idx := y*w + x
-					s := p[idx]
-					adj := p[idx-1] + p[idx+1] + p[idx-w] + p[idx+w]
-					diag := p[idx-w-1] + p[idx-w+1] + p[idx+w-1] + p[idx+w+1]
-					wa := wCenter*s + wAdj*adj + wDiag*diag
-					gap := math.Abs(wa-s) * invDC[c]
-					if gap < 0.5 {
-						gap = 0.5
-					}
-					f := 3.0 - 4.0*gap
-					if f > 0 {
-						out[c][idx] = (wa-s)*f + s
-					}
-				}
-			}
-		}
-		vd.lfPlanes = out
-		return
-	}
 	w, h := vd.lfBlocksW[0], vd.lfBlocksH[0]
 	if w < 3 || h < 3 {
 		return
@@ -1390,6 +1383,9 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 		nzGrid[c] = make([]int, nw*nh)
 	}
 	chanOrder := [3]int{1, 0, 2}
+	slabChunk := min(max(gbw*gbh*64, 4096), 65536)
+	var coeffSlab []int32
+	coeffPos := 0
 	for by := range gbh {
 		for bx := range gbw {
 			meta := vd.blockMeta[(by0+by)*vd.blocksW+(bx0+bx)]
@@ -1458,7 +1454,12 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 				blkIdx := gcy*vd.lfBlocksW[c] + gcx
 				qArr := vd.blockCoeffs[c][blkIdx]
 				if qArr == nil {
-					qArr = make([]int32, size)
+					if coeffPos+size > len(coeffSlab) {
+						coeffSlab = make([]int32, max(slabChunk, size))
+						coeffPos = 0
+					}
+					qArr = coeffSlab[coeffPos : coeffPos+size : coeffPos+size]
+					coeffPos += size
 					vd.blockCoeffs[c][blkIdx] = qArr
 				}
 				remNZ := nz
@@ -1504,20 +1505,39 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 // 入参: ctx 控制取消的Context, vd VarDCT帧数据结构, fh 当前帧头, hdr 码流头, workers 并发工作Goroutine数量
 // 返回: [][]float32 重建后的三通道浮点图像平面, []int 各通道平面宽度, []int 各通道平面高度, error 并行处理或取消错误
 func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frameHeader, hdr *codestreamHeader, workers int) ([][]float32, []int, []int, error) {
+	return reconstructVarDCTPlanesROI(ctx, vd, fh, hdr, workers, nil)
+}
+
+// reconstructVarDCTPlanesROI 并行执行VarDCT反量化与逆变换，roi非空且无色度子采样时仅分配并重建局部矩形区域以节省内存与算力
+// 入参: ctx 控制取消的Context, vd VarDCT帧数据结构, fh 当前帧头, hdr 码流头, workers 并发工作Goroutine数量, roi 可选编码坐标系局部重建矩形
+// 返回: [][]float32 重建后的三通道浮点图像平面, []int 各通道平面宽度, []int 各通道平面高度, error 并行处理或取消错误
+func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *frameHeader, hdr *codestreamHeader, workers int, roi *image.Rectangle) ([][]float32, []int, []int, error) {
 	codedW, codedH := fh.codedSize()
 	gd := fh.groupDim()
 	gxCount := (codedW + gd - 1) / gd
 	gyCount := (codedH + gd - 1) / gd
 	numGroups := gxCount * gyCount
+	useLocal := roi != nil && !vd.anySub && !roi.Empty()
+	ox, oy := 0, 0
 	var planes [3][]float32
 	ws := make([]int, 3)
 	hs := make([]int, 3)
-	for c := range 3 {
-		cw := (codedW + (1 << vd.chanHShift[c]) - 1) >> vd.chanHShift[c]
-		ch := (codedH + (1 << vd.chanVShift[c]) - 1) >> vd.chanVShift[c]
-		ws[c] = cw
-		hs[c] = ch
-		planes[c] = make([]float32, cw*ch)
+	if useLocal {
+		ox, oy = roi.Min.X, roi.Min.Y
+		rw, rh := roi.Dx(), roi.Dy()
+		for c := range 3 {
+			ws[c] = rw
+			hs[c] = rh
+			planes[c] = make([]float32, rw*rh)
+		}
+	} else {
+		for c := range 3 {
+			cw := (codedW + (1 << vd.chanHShift[c]) - 1) >> vd.chanHShift[c]
+			ch := (codedH + (1 << vd.chanVShift[c]) - 1) >> vd.chanVShift[c]
+			ws[c] = cw
+			hs[c] = ch
+			planes[c] = make([]float32, cw*ch)
+		}
 	}
 	invGS := 65536.0 / float64(vd.quantizer.globalScale)
 	qmScale := [3]float64{1.0, 1.0, 1.0}
@@ -1534,6 +1554,9 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 		y0 := gy * gd
 		gw := min(gd, codedW-x0)
 		gh := min(gd, codedH-y0)
+		if useLocal && (x0+gw <= ox || x0 >= ox+ws[0] || y0+gh <= oy || y0 >= oy+hs[0]) {
+			return nil
+		}
 		bx0 := x0 / 8
 		by0 := y0 / 8
 		gbw := (gw + 7) / 8
@@ -1565,6 +1588,9 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 					continue
 				}
 				info := dctTypes[meta.dctType]
+				if useLocal && (gbx*8+info.cols <= ox || gbx*8 >= ox+ws[0] || gby*8+info.rows <= oy || gby*8 >= oy+hs[0]) {
+					continue
+				}
 				size := info.rows * info.cols
 				mulBase := invGS / float64(meta.hfMul)
 				var dCoeffs [3][]float64
@@ -1669,11 +1695,14 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 					computeLLF(lfBlk, int(meta.dctType), dCoeffs[c])
 					transformCoeffsToSamplesInto(dCoeffs[c], samples, int(meta.dctType), dctScratch)
 					pw, ph := ws[c], hs[c]
-					px0 := gcx * 8
-					py0 := gcy * 8
+					px0 := gcx*8 - ox
+					py0 := gcy*8 - oy
 					dst := planes[c]
 					for dy := range info.rows {
 						ty := py0 + dy
+						if ty < 0 {
+							continue
+						}
 						if ty >= ph {
 							break
 						}
@@ -1681,6 +1710,9 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 						sRow := samples[dy*info.cols:]
 						for dx := range info.cols {
 							tx := px0 + dx
+							if tx < 0 {
+								continue
+							}
 							if tx >= pw {
 								break
 							}

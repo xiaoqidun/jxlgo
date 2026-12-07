@@ -218,14 +218,13 @@ func WrapCodestream(w io.Writer, codestream []byte, boxes []Box, partialSize int
 			postBoxes = append(postBoxes, b)
 		}
 	}
-	level := uint8(5)
-	if hdr, err := readCodestreamHeader(newBitReader(codestream), Limits{}); err == nil {
-		level, err = resolveCodestreamLevel(hdr, reqLevel)
-		if err != nil {
-			return err
-		}
-	} else if explicitJxll {
-		level = reqLevel
+	hdr, err := readCodestreamHeader(newBitReader(codestream), Limits{})
+	if err != nil {
+		return err
+	}
+	level, err := resolveCodestreamLevel(hdr, reqLevel)
+	if err != nil {
+		return err
 	}
 	out := make([]byte, 0, len(codestream)+128)
 	out = append(out, jxlContainerSig...)
@@ -266,7 +265,7 @@ func WrapCodestream(w io.Writer, codestream []byte, boxes []Box, partialSize int
 			return err
 		}
 	}
-	_, err := w.Write(out)
+	_, err = w.Write(out)
 	return err
 }
 
@@ -618,8 +617,24 @@ func (c *Container) WriteTo(w io.Writer) (int64, error) {
 	if c.Level != 0 && c.Level != 5 && c.Level != 10 {
 		return 0, unsupportedErr("container", "unsupported jxll level")
 	}
-	if err := c.validateCodestream(); err != nil {
+	if c.MinorVersion > 1 {
+		return 0, unsupportedErr("container", "unsupported ftyp minor version")
+	}
+	csHead, err := c.validateCodestreamAndHead()
+	if err != nil {
 		return 0, err
+	}
+	outLevel := c.Level
+	hdr, herr := readCodestreamHeader(newBitReader(csHead), Limits{})
+	if herr != nil {
+		return 0, herr
+	}
+	resolved, rerr := resolveCodestreamLevel(hdr, c.Level)
+	if rerr != nil {
+		return 0, rerr
+	}
+	if c.Level == 0 {
+		outLevel = resolved
 	}
 	out := make([]byte, 0, 256)
 	out = append(out, jxlContainerSig...)
@@ -645,8 +660,8 @@ func (c *Container) WriteTo(w io.Writer) (int64, error) {
 		}
 		out = appendBox(out, [4]byte{'f', 't', 'y', 'p'}, ftypPayload)
 	}
-	if c.Level == 10 || (c.Level == 5 && c.explicitJxll) {
-		out = appendBox(out, [4]byte{'j', 'x', 'l', 'l'}, []byte{c.Level})
+	if outLevel == 10 || (outLevel == 5 && c.explicitJxll) {
+		out = appendBox(out, [4]byte{'j', 'x', 'l', 'l'}, []byte{outLevel})
 	}
 	var seenJxli, seenJhgm, seenJbrd bool
 	for i, b := range c.Boxes {
@@ -690,25 +705,28 @@ func (c *Container) WriteTo(w io.Writer) (int64, error) {
 	return int64(n), err
 }
 
-// validateCodestream 零拷贝校验容器中jxlc或jxlp码流盒的存在性、唯一性与分片索引连续性
-// 返回: error 码流盒缺失、冲突或分片索引非法时返回错误
-func (c *Container) validateCodestream() error {
+// validateCodestreamAndHead 单次遍历校验容器中jxlc或jxlp码流盒的存在性、唯一性与分片索引连续性，并零拷贝或按序提取用于解析码流头的字节切片
+// 返回: []byte 码流字节切片, error 码流盒缺失、冲突或分片索引非法时返回错误
+func (c *Container) validateCodestreamAndHead() ([]byte, error) {
 	var hasJxlc bool
 	var hasJxlp bool
 	var jxlpEnded bool
 	var expectedIdx uint32
-	var jxlpSeen map[uint32]struct{}
+	var jxlcData []byte
+	var jxlpParts map[uint32][]byte
+	var jxlpOrdered [][]byte
 	var jxlpLastIdx uint32
 	for _, b := range c.Boxes {
 		switch b.Type {
 		case [4]byte{'j', 'x', 'l', 'c'}:
 			if hasJxlc || hasJxlp {
-				return formatErr("container", "duplicate or conflicting jxlc box")
+				return nil, formatErr("container", "duplicate or conflicting jxlc box")
 			}
 			hasJxlc = true
+			jxlcData = b.Data
 		case [4]byte{'j', 'x', 'l', 'p'}:
 			if hasJxlc || len(b.Data) < 4 {
-				return formatErr("container", "invalid jxlp box")
+				return nil, formatErr("container", "invalid jxlp box")
 			}
 			hasJxlp = true
 			rawIdx := binary.BigEndian.Uint32(b.Data[:4])
@@ -716,50 +734,73 @@ func (c *Container) validateCodestream() error {
 			idx := rawIdx & 0x7fffffff
 			if c.MinorVersion == 0 {
 				if jxlpEnded || idx != expectedIdx {
-					return formatErr("container", "out-of-order jxlp index")
+					return nil, formatErr("container", "out-of-order jxlp index")
 				}
 				expectedIdx++
 				if isLast {
 					jxlpEnded = true
 				}
+				jxlpOrdered = append(jxlpOrdered, b.Data[4:])
 			} else {
-				if jxlpSeen == nil {
-					jxlpSeen = make(map[uint32]struct{})
+				if jxlpParts == nil {
+					jxlpParts = make(map[uint32][]byte)
 				}
-				if _, dup := jxlpSeen[idx]; dup {
-					return formatErr("container", "duplicate jxlp index")
+				if _, dup := jxlpParts[idx]; dup {
+					return nil, formatErr("container", "duplicate jxlp index")
 				}
 				if isLast {
 					if jxlpEnded {
-						return formatErr("container", "duplicate terminating jxlp box")
+						return nil, formatErr("container", "duplicate terminating jxlp box")
 					}
 					jxlpEnded = true
 					jxlpLastIdx = idx
 				}
-				jxlpSeen[idx] = struct{}{}
+				jxlpParts[idx] = b.Data[4:]
 			}
 		}
 	}
 	if hasJxlc {
-		return nil
+		return jxlcData, nil
 	}
 	if !hasJxlp {
-		return formatErr("container", "container missing codestream box")
+		return nil, formatErr("container", "container missing codestream box")
 	}
 	if !jxlpEnded {
-		return formatErr("container", "missing terminating jxlp box")
+		return nil, formatErr("container", "missing terminating jxlp box")
 	}
-	if c.MinorVersion != 0 {
-		if uint64(jxlpLastIdx)+1 != uint64(len(jxlpSeen)) {
-			return formatErr("container", "non-contiguous jxlp indices")
+	if c.MinorVersion == 0 {
+		if len(jxlpOrdered) == 1 {
+			return jxlpOrdered[0], nil
 		}
-		for i := uint32(0); i <= jxlpLastIdx; i++ {
-			if _, ok := jxlpSeen[i]; !ok {
-				return formatErr("container", "missing jxlp index")
-			}
+		var total int
+		for _, p := range jxlpOrdered {
+			total += len(p)
 		}
+		buf := make([]byte, 0, total)
+		for _, p := range jxlpOrdered {
+			buf = append(buf, p...)
+		}
+		return buf, nil
 	}
-	return nil
+	if uint64(jxlpLastIdx)+1 != uint64(len(jxlpParts)) {
+		return nil, formatErr("container", "non-contiguous jxlp indices")
+	}
+	var total int
+	for i := uint32(0); i <= jxlpLastIdx; i++ {
+		part, ok := jxlpParts[i]
+		if !ok {
+			return nil, formatErr("container", "missing jxlp index")
+		}
+		total += len(part)
+	}
+	if jxlpLastIdx == 0 {
+		return jxlpParts[0], nil
+	}
+	buf := make([]byte, 0, total)
+	for i := uint32(0); i <= jxlpLastIdx; i++ {
+		buf = append(buf, jxlpParts[i]...)
+	}
+	return buf, nil
 }
 
 // detectFormat 根据起始魔数识别输入为JXL容器、裸码流或未知格式
@@ -892,6 +933,9 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 				return nil, formatErr("container", "second box must be ftyp")
 			}
 			minorVer = binary.BigEndian.Uint32(payload[4:8])
+			if minorVer > 1 {
+				return nil, unsupportedErr("container", "unsupported ftyp minor version")
+			}
 			res.minorVersion = minorVer
 			hasCompatJXL := false
 			var brands [][4]byte
@@ -950,7 +994,7 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 			res.rawBrobs = append(res.rawBrobs, rawBrob)
 			switch effType {
 			case [4]byte{'j', 'x', 'l', 'l'}:
-				if boxIdx != 2 || len(effData) != 1 {
+				if res.hasJxll || hasJxlc || hasJxlp || len(effData) != 1 {
 					return nil, formatErr("container", "invalid jxll box")
 				}
 				if effData[0] != 5 && effData[0] != 10 {
@@ -1198,6 +1242,7 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 	var minorVer uint32
 	var hasJxlc bool
 	var hasJxlp bool
+	var hasJxll bool
 	var jxlpEnded bool
 	var expectedJxlpIdx uint32
 	var jxlpParts map[uint32][]byte
@@ -1267,6 +1312,9 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 				return nil, formatErr("container", "second box must be ftyp")
 			}
 			minorVer = binary.BigEndian.Uint32(ftyp[4:8])
+			if minorVer > 1 {
+				return nil, unsupportedErr("container", "unsupported ftyp minor version")
+			}
 			hasCompat := false
 			for off := 8; off < len(ftyp); off += 4 {
 				if bytes.Equal(ftyp[off:off+4], []byte("jxl ")) {
@@ -1284,7 +1332,7 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 			return nil, formatErr("container", "duplicate signature or ftyp box")
 		}
 		if boxType == [4]byte{'j', 'x', 'l', 'l'} {
-			if boxIdx != 2 || unbounded || payloadLen != 1 {
+			if hasJxll || hasJxlc || hasJxlp || unbounded || payloadLen != 1 {
 				return nil, formatErr("container", "invalid jxll box")
 			}
 			var lv [1]byte
@@ -1297,6 +1345,7 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 			if lv[0] != 5 && lv[0] != 10 {
 				return nil, unsupportedErr("container", "unsupported jxll level")
 			}
+			hasJxll = true
 			boxIdx++
 			continue
 		}
@@ -1757,6 +1806,9 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 				return nil, nil, formatErr("container", "second box must be ftyp")
 			}
 			minorVer = binary.BigEndian.Uint32(ftyp[4:8])
+			if minorVer > 1 {
+				return nil, nil, unsupportedErr("container", "unsupported ftyp minor version")
+			}
 			hasCompat := false
 			for off := 8; off < len(ftyp); off += 4 {
 				if bytes.Equal(ftyp[off:off+4], []byte("jxl ")) {
@@ -1774,7 +1826,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			return nil, nil, formatErr("container", "duplicate signature or ftyp box")
 		}
 		if boxType == [4]byte{'j', 'x', 'l', 'l'} {
-			if boxIdx != 2 || unbounded || payloadLen != 1 {
+			if pc.hasJxll || hasJxlc || hasJxlp || unbounded || payloadLen != 1 {
 				return nil, nil, formatErr("container", "invalid jxll box")
 			}
 			var lv [1]byte
@@ -1787,6 +1839,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			if lv[0] != 5 && lv[0] != 10 {
 				return nil, nil, unsupportedErr("container", "unsupported jxll level")
 			}
+			pc.hasJxll = true
 			pc.level = lv[0]
 			pc.boxes = append(pc.boxes, Box{Type: boxType, Data: []byte{lv[0]}})
 			boxIdx++
@@ -2231,7 +2284,7 @@ func brotliCompress(src []byte, quality int) ([]byte, error) {
 // 返回: *FrameIndex 帧索引结构, error 载荷截断、超限或参数非法时返回错误
 func parseFrameIndex(data []byte, limits Limits) (*FrameIndex, error) {
 	nf, n, err := readVarint63(data)
-	if err != nil {
+	if err != nil || nf == 0 {
 		return nil, formatErr("jxli", "invalid frame count")
 	}
 	pos := n
@@ -2255,7 +2308,7 @@ func parseFrameIndex(data []byte, limits Limits) (*FrameIndex, error) {
 		return nil, err
 	}
 	entries := make([]FrameIndexEntry, 0, min(nf, 1024))
-	for range nf {
+	for i := range nf {
 		off, n1, err := readVarint63(data[pos:])
 		if err != nil {
 			return nil, formatErr("jxli", "truncated entry offset")
@@ -2271,6 +2324,9 @@ func parseFrameIndex(data []byte, limits Limits) (*FrameIndex, error) {
 			return nil, formatErr("jxli", "truncated entry frame count")
 		}
 		pos += n3
+		if i > 0 && fc == 0 {
+			return nil, formatErr("jxli", "non-positive frame delta in jxli entry")
+		}
 		entries = append(entries, FrameIndexEntry{
 			OffsetDelta: off,
 			Duration:    dur,
@@ -2291,13 +2347,16 @@ func parseFrameIndex(data []byte, limits Limits) (*FrameIndex, error) {
 // 入参: fi 帧索引结构
 // 返回: []byte 序列化后的jxli载荷, error 索引为空或时间基非法时返回错误
 func encodeFrameIndex(fi *FrameIndex) ([]byte, error) {
-	if fi == nil || fi.TNum == 0 || fi.TDen == 0 {
+	if fi == nil || fi.TNum == 0 || fi.TDen == 0 || len(fi.Entries) == 0 {
 		return nil, formatErr("jxli", "invalid frame index")
 	}
 	out := appendVarint(nil, uint64(len(fi.Entries)))
 	out = binary.BigEndian.AppendUint32(out, fi.TNum)
 	out = binary.BigEndian.AppendUint32(out, fi.TDen)
-	for _, e := range fi.Entries {
+	for i, e := range fi.Entries {
+		if i > 0 && e.FrameCount == 0 {
+			return nil, formatErr("jxli", "non-positive frame delta in jxli entry")
+		}
 		out = appendVarint(out, e.OffsetDelta)
 		out = appendVarint(out, e.Duration)
 		out = appendVarint(out, e.FrameCount)
@@ -2352,9 +2411,8 @@ func parseGainMap(data []byte, limits Limits) (*GainMap, error) {
 	if altICCSize > uint64(len(data)-pos) {
 		return nil, formatErr("jhgm", "truncated gain map ICC")
 	}
-	wantAltICC := gm.HasAltColor && gm.AltColorEncoding.WantICC
-	if (altICCSize > 0) != wantAltICC {
-		return nil, formatErr("jhgm", "alt_icc_size conflicts with alt_colour_encoding.want_icc")
+	if gm.HasAltColor && gm.AltColorEncoding.WantICC && altICCSize == 0 {
+		return nil, formatErr("jhgm", "alt_colour_encoding.want_icc requires non-empty alt_icc")
 	}
 	if altICCSize > 0 {
 		br := newBitReader(data[pos : pos+int(altICCSize)])
@@ -2432,15 +2490,6 @@ func encodeGainMap(gm *GainMap) ([]byte, error) {
 	if err := validateGainMap(gm); err != nil {
 		return nil, err
 	}
-	hasAltColor := gm.HasAltColor
-	altCE := gm.AltColorEncoding
-	if len(gm.AltICC) > 0 {
-		if !hasAltColor {
-			hasAltColor = true
-			altCE = defaultColorEncoding(len(gm.AltICC) >= 20 && string(gm.AltICC[16:20]) == "GRAY")
-		}
-		altCE.WantICC = true
-	}
 	var buf bytes.Buffer
 	buf.WriteByte(gm.Version)
 	var u16 [2]byte
@@ -2448,9 +2497,9 @@ func encodeGainMap(gm *GainMap) ([]byte, error) {
 	buf.Write(u16[:])
 	buf.Write(gm.Metadata)
 	var altCEBytes []byte
-	if hasAltColor {
+	if gm.HasAltColor {
 		bw := newBitWriter(32)
-		if err := writeColorEncoding(bw, altCE); err != nil {
+		if err := writeColorEncoding(bw, gm.AltColorEncoding); err != nil {
 			return nil, err
 		}
 		altCEBytes = bw.bytes()
@@ -2666,7 +2715,7 @@ func appendContainerMetaBoxes(
 		}
 	}
 	for _, x := range xmls {
-		if len(x) == 0 {
+		if x == nil {
 			continue
 		}
 		var err error

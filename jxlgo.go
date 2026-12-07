@@ -547,7 +547,7 @@ type Diagnostic struct {
 // DecodeOptions 指定解码并发、方向、色彩与资源上限配置
 // Workers限制并发Goroutine数量（零值自动按GOMAXPROCS选择），Limits指定输入、像素与内存上限，KeepOrientation为真时保留原始编码方向不旋转翻转
 // SkipPreview为真时跳过内嵌预览帧解码，RenderSpotColor为真时将专色通道叠加合成至主画面，Uncoalesced为真时输出未合成的原始图层或帧
-// UnpremultiplyAlpha为真时将预乘Alpha色彩还原为非预乘Alpha，AllowPartialFiles为真时允许容错解码截断或不完整码流，MaxPasses限制渐进帧最多解码Pass数，Downsampling按目标下采样倍率（2、4或8）提前停止解码
+// UnpremultiplyAlpha为真时将预乘Alpha色彩还原为非预乘Alpha，AllowPartialFiles为真时允许容错解码截断或不完整码流，StrictLevel为真时按ISO/IEC 18181-3严格校验Level 5/10上限，MaxPasses限制渐进帧最多解码Pass数，Downsampling按目标下采样倍率（2、4或8）提前停止解码，ProgressiveDetail控制PushDecoder渐进事件精细度（0默认里程碑、1仅帧级、2至5递增至分组级），Crop在输出坐标系下指定非空裁剪区域以启用局部ROI解码
 // OutputColorEncoding、OutputICCProfile、DisplayNits与CMS控制目标色彩空间转换、目标ICC输出、HDR色调映射及外部色彩管理系统，Warning接收非致命诊断回调
 type DecodeOptions struct {
 	Workers             int
@@ -558,8 +558,11 @@ type DecodeOptions struct {
 	Uncoalesced         bool
 	UnpremultiplyAlpha  bool
 	AllowPartialFiles   bool
+	StrictLevel         bool
 	MaxPasses           int
 	Downsampling        uint32
+	ProgressiveDetail   int
+	Crop                image.Rectangle
 	OutputColorEncoding *ColorEncoding
 	OutputICCProfile    []byte
 	DisplayNits         float32
@@ -593,7 +596,7 @@ type PatchSpec struct {
 
 // EncodeOptions 指定图像编码模式、质量、封装格式与元数据配置
 // Format选择裸码流或容器封装（携带元数据或特定选项时自动封装为容器），Lossless、Modular、ModularXYB与ChromaSubsampling控制无损、Modular及色彩编码模式
-// Distance、AlphaDistance、Quality与Effort调节压缩质量与算力，Progressive、ProgressiveDC、UseLFFrame、CenterFirst与CenterPoint控制渐进解码与中心优先顺序
+// Distance、AlphaDistance、ECDistance、Quality、Effort与DecodingSpeed调节压缩质量、算力与解码速度档位，Progressive、ProgressiveAC、QProgressiveAC、ProgressiveDC、UseLFFrame、CenterFirst与CenterPoint控制渐进解码与中心优先顺序
 // GroupSize、GroupSizeShift、Upsampling、ECUpsampling、AlreadyDownsampled、UpsamplingMode与UpsamplingWeights设置分组与上采样，DiscardInvisible与PremultiplyAlpha控制透明通道预处理
 // BitDepth、Orientation、IntrinsicWidth与IntrinsicHeight指定位深、显示方向与固有尺寸，ColorEncoding、ICCProfile、ToneMapping、OpsinInverseMatrix、RestorationFilter、Preview、Splines、Patches、PhotonNoiseISO与NoiseLUT配置色彩、滤波与合成特性
 // Level、Exif、Exifs、ExifTIFFOffset、ExifTIFFOffsets、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、BrotliEffort、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，Workers与Limits限制并发和资源上限
@@ -605,9 +608,13 @@ type EncodeOptions struct {
 	ChromaSubsampling     ChromaSubsampling
 	Distance              float32
 	AlphaDistance         float32
+	ECDistance            []float32
 	Quality               float32
 	Effort                int
+	DecodingSpeed         int
 	Progressive           bool
+	ProgressiveAC         bool
+	QProgressiveAC        bool
 	ProgressiveDC         uint8
 	GroupSize             int
 	GroupSizeShift        int
