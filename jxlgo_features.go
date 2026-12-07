@@ -64,12 +64,14 @@ type noiseParams struct {
 	lut [8]float32
 }
 
-// refFrameBuffer 保存用于补丁、混合或LF帧引用的参考帧宽高、主色通道数、阶段标记与通道平面
+// refFrameBuffer 保存用于补丁、混合或LF帧引用的参考帧宽高、主色通道数、阶段标记、各通道尺寸与通道平面
 type refFrameBuffer struct {
 	width         int
 	height        int
 	numColor      int
 	savedBeforeCT bool
+	widths        []int
+	heights       []int
 	planes        [][]float32
 }
 
@@ -421,7 +423,7 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 		ph := int64(p.height)
 		sx0 := int64(p.x0)
 		sy0 := int64(p.y0)
-		if sx0 < 0 || sy0 < 0 || sx0+pw > int64(rb.width) || sy0+ph > int64(rb.height) {
+		if sx0+pw > int64(rb.width) || sy0+ph > int64(rb.height) {
 			return formatErr("patches", "patch source rectangle out of bounds")
 		}
 		refNumColor := rb.numColor
@@ -441,7 +443,7 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 					si := sOff + ix
 					di := dOff + ix
 					for e := range numExtra {
-						if numColor+e < len(planes) && refNumColor+e < len(rb.planes) {
+						if numColor+e < len(planes) && refNumColor+e < len(rb.planes) && di < len(planes[numColor+e]) && si < len(rb.planes[refNumColor+e]) {
 							oldAlphas[e] = float64(planes[numColor+e][di])
 							newAlphas[e] = float64(rb.planes[refNumColor+e][si])
 						} else {
@@ -449,41 +451,15 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 							newAlphas[e] = 0
 						}
 					}
-					for cIdx := range numExtra + 1 {
+					for cIdx := 1; cIdx <= numExtra; cIdx++ {
 						pb := pos.blending[cIdx]
 						if pb.mode == 0 {
 							continue
 						}
-						var bm BlendMode
-						swap := false
-						switch pb.mode {
-						case 1:
-							bm = BlendReplace
-						case 2:
-							bm = BlendAdd
-						case 3:
-							bm = BlendMul
-						case 4:
-							bm = BlendBlend
-						case 5:
-							bm = BlendBlend
-							swap = true
-						case 6:
-							bm = BlendMulAdd
-						case 7:
-							bm = BlendMulAdd
-							swap = true
-						}
+						cMode, swap := patchBlendMode(pb.mode)
 						var oa, na float64
 						var premul bool
-						cMode := bm
-						if !hasAlpha {
-							if cMode == BlendBlend {
-								cMode = BlendReplace
-							} else if cMode == BlendMulAdd {
-								cMode = BlendAdd
-							}
-						} else if cMode == BlendBlend || cMode == BlendMulAdd {
+						if cMode == BlendBlend || cMode == BlendMulAdd {
 							ac := int(pb.alphaChannel)
 							if ac < numExtra {
 								oa = oldAlphas[ac]
@@ -491,36 +467,53 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 								premul = hdr.extraChannels[ac].AlphaAssociated
 							}
 						}
-						if cIdx == 0 {
-							for cc := range numColor {
-								srcC := cc
-								if srcC >= refNumColor {
-									srcC = 0
-								}
-								if srcC >= len(rb.planes) {
-									continue
-								}
-								os := float64(planes[cc][di])
-								ns := float64(rb.planes[srcC][si])
-								if swap && cMode != BlendReplace {
-									planes[cc][di] = float32(blendSample(cMode, ns, os, na, oa, premul, false, pb.clamp))
-								} else {
-									planes[cc][di] = float32(blendSample(cMode, os, ns, oa, na, premul, false, pb.clamp))
-								}
-							}
+						ch := numColor + cIdx - 1
+						rch := refNumColor + cIdx - 1
+						if ch >= len(planes) || rch >= len(rb.planes) || di >= len(planes[ch]) || si >= len(rb.planes[rch]) {
+							continue
+						}
+						os := float64(planes[ch][di])
+						ns := float64(rb.planes[rch][si])
+						isA := (cMode == BlendBlend || cMode == BlendMulAdd) && int(pb.alphaChannel) == cIdx-1
+						if swap && cMode != BlendReplace {
+							planes[ch][di] = float32(blendSample(cMode, ns, os, na, oa, premul, isA, pb.clamp))
 						} else {
-							ch := numColor + cIdx - 1
-							rch := refNumColor + cIdx - 1
-							if ch >= len(planes) || rch >= len(rb.planes) {
+							planes[ch][di] = float32(blendSample(cMode, os, ns, oa, na, premul, isA, pb.clamp))
+						}
+					}
+					pb0 := pos.blending[0]
+					if pb0.mode != 0 {
+						cMode, swap := patchBlendMode(pb0.mode)
+						var oa, na float64
+						var premul bool
+						ac := int(pb0.alphaChannel)
+						if !hasAlpha {
+							if cMode == BlendBlend {
+								cMode = BlendReplace
+							} else if cMode == BlendMulAdd {
+								cMode = BlendAdd
+							}
+						} else if cMode == BlendBlend || cMode == BlendMulAdd {
+							if ac < numExtra {
+								oa = oldAlphas[ac]
+								na = newAlphas[ac]
+								premul = hdr.extraChannels[ac].AlphaAssociated
+							}
+						}
+						for cc := range numColor {
+							srcC := cc
+							if srcC >= refNumColor {
+								srcC = 0
+							}
+							if srcC >= len(rb.planes) {
 								continue
 							}
-							os := float64(planes[ch][di])
-							ns := float64(rb.planes[rch][si])
-							isA := hasAlpha && (cMode == BlendBlend || cMode == BlendMulAdd) && int(pb.alphaChannel) == cIdx-1
+							os := float64(planes[cc][di])
+							ns := float64(rb.planes[srcC][si])
 							if swap && cMode != BlendReplace {
-								planes[ch][di] = float32(blendSample(cMode, ns, os, na, oa, premul, isA, pb.clamp))
+								planes[cc][di] = float32(blendSample(cMode, ns, os, na, oa, premul, false, pb0.clamp))
 							} else {
-								planes[ch][di] = float32(blendSample(cMode, os, ns, oa, na, premul, isA, pb.clamp))
+								planes[cc][di] = float32(blendSample(cMode, os, ns, oa, na, premul, false, pb0.clamp))
 							}
 						}
 					}
@@ -532,9 +525,9 @@ func renderPatches(planes [][]float32, numColor, w, h int, patches []patchEntry,
 }
 
 // decodeSplines 从位流中熵解码样条曲线控制点及量化后的颜色与宽度DCT系数
-// 入参: br 位流读取器, hdr 码流头配置, limits 解码资源限制
+// 入参: br 位流读取器, frameW 当前帧宽度, frameH 当前帧高度, limits 解码资源限制
 // 返回: *splinesData 解码得到的样条数据, error 格式或解码错误
-func decodeSplines(br *bitReader, hdr *codestreamHeader, limits Limits) (*splinesData, error) {
+func decodeSplines(br *bitReader, frameW, frameH int, limits Limits) (*splinesData, error) {
 	ed, err := newEntropyDecoder(br, 6)
 	if err != nil {
 		return nil, err
@@ -544,7 +537,7 @@ func decodeSplines(br *bitReader, hdr *codestreamHeader, limits Limits) (*spline
 		return nil, err
 	}
 	numSplines := uint64(numSplinesVal) + 1
-	pixels := uint64(hdr.width) * uint64(hdr.height)
+	pixels := uint64(max(1, frameW)) * uint64(max(1, frameH))
 	maxControlPoints := min(uint64(1<<20), max(uint64(1024), pixels/2))
 	if numSplines > maxControlPoints {
 		return nil, formatErr("splines", "spline count exceeds limit")
@@ -666,9 +659,6 @@ func decodeSplines(br *bitReader, hdr *codestreamHeader, limits Limits) (*spline
 // dequantizeSplines 结合通道相关性系数对样条DCT系数执行反量化
 // 入参: sd 样条数据指针, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
 func dequantizeSplines(sd *splinesData, baseCorrX, baseCorrB float64) {
-	if sd == nil {
-		return
-	}
 	var qa float64
 	if sd.quantAdjust >= 0 {
 		qa = 1.0 + float64(sd.quantAdjust)/8.0
@@ -701,9 +691,6 @@ func continuousIDCT32(dct [32]float64, t float64) float64 {
 // renderSplines 通过向心Catmull-Rom细分、弧长重采样与高斯误差函数核将样条叠加渲染到XYB平面
 // 入参: planes 目标XYB通道平面切片, w 平面宽度, h 平面高度, sd 反量化后的样条数据
 func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
-	if sd == nil || len(planes) < 3 {
-		return
-	}
 	type arcSample struct {
 		x   float64
 		y   float64
@@ -712,9 +699,6 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
 	sqrtOneEighth := math.Sqrt(0.125)
 	for _, sp := range sd.splines {
 		pts := sp.points
-		if len(pts) == 0 {
-			continue
-		}
 		var upsampled [][2]float64
 		if len(pts) == 1 {
 			upsampled = append(upsampled, pts[0])
@@ -799,10 +783,10 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) {
 				next++
 			}
 		}
-		if len(samples) == 0 {
-			continue
+		totalArc := float64(len(samples) - 1)
+		if next >= len(upsampled) && len(samples) >= 2 {
+			totalArc = float64(len(samples)-2) + samples[len(samples)-1].len
 		}
-		totalArc := float64(len(samples)-2) + samples[len(samples)-1].len
 		for i, smp := range samples {
 			if math.IsNaN(smp.x) || math.IsNaN(smp.y) || math.IsInf(smp.x, 0) || math.IsInf(smp.y, 0) {
 				continue
@@ -932,12 +916,29 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 	startXs := make([]int64, len(splines))
 	startYs := make([]int64, len(splines))
 	var lastX, lastY int64
+	const splineCoordLimit = int64(1<<23) - 1
+	checkCoord := func(v float64) (int64, error) {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, formatErr("splines", "spline coordinate is not finite")
+		}
+		iv := int64(math.Round(v))
+		if iv < -splineCoordLimit || iv > splineCoordLimit {
+			return 0, formatErr("splines", "spline coordinate out of range")
+		}
+		return iv, nil
+	}
 	for i, sp := range splines {
 		if len(sp.Points) == 0 {
 			return formatErr("splines", "spline must have at least 1 control point")
 		}
-		sx := int64(math.Round(sp.Points[0][0]))
-		sy := int64(math.Round(sp.Points[0][1]))
+		sx, err := checkCoord(sp.Points[0][0])
+		if err != nil {
+			return err
+		}
+		sy, err := checkCoord(sp.Points[0][1])
+		if err != nil {
+			return err
+		}
 		if i == 0 {
 			if sx < 0 {
 				sx = 0
@@ -960,8 +961,14 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 		curY := startYs[i]
 		var prevDX, prevDY int64
 		for j := 1; j < len(pts); j++ {
-			nx := int64(math.Round(pts[j][0]))
-			ny := int64(math.Round(pts[j][1]))
+			nx, err := checkCoord(pts[j][0])
+			if err != nil {
+				return err
+			}
+			ny, err := checkCoord(pts[j][1])
+			if err != nil {
+				return err
+			}
 			dx := nx - curX
 			dy := ny - curY
 			ddx := dx - prevDX
@@ -972,11 +979,17 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 		}
 		var qY [32]int32
 		for k := range 32 {
-			qY[k] = int32(math.Round(sp.ColorY[k] * qaScale / 0.075))
+			if math.IsNaN(sp.ColorY[k]) || math.IsInf(sp.ColorY[k], 0) ||
+				math.IsNaN(sp.ColorX[k]) || math.IsInf(sp.ColorX[k], 0) ||
+				math.IsNaN(sp.ColorB[k]) || math.IsInf(sp.ColorB[k], 0) ||
+				math.IsNaN(sp.Sigma[k]) || math.IsInf(sp.Sigma[k], 0) {
+				return formatErr("splines", "spline coefficient is not finite")
+			}
+			qY[k] = roundClampInt32(sp.ColorY[k] * qaScale / 0.075)
 		}
 		for k := range 32 {
 			recY := float64(qY[k]) * 0.075 / qaScale
-			qX := int32(math.Round((sp.ColorX[k] - baseCorrX*recY) * qaScale / 0.0042))
+			qX := roundClampInt32((sp.ColorX[k] - baseCorrX*recY) * qaScale / 0.0042)
 			tokens = append(tokens, entropyToken{ctx: 5, val: packSigned(qX)})
 		}
 		for k := range 32 {
@@ -984,11 +997,11 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 		}
 		for k := range 32 {
 			recY := float64(qY[k]) * 0.075 / qaScale
-			qB := int32(math.Round((sp.ColorB[k] - baseCorrB*recY) * qaScale / 0.07))
+			qB := roundClampInt32((sp.ColorB[k] - baseCorrB*recY) * qaScale / 0.07)
 			tokens = append(tokens, entropyToken{ctx: 5, val: packSigned(qB)})
 		}
 		for k := range 32 {
-			qS := int32(math.Round(sp.Sigma[k] * qaScale / 0.3333))
+			qS := roundClampInt32(sp.Sigma[k] * qaScale / 0.3333)
 			tokens = append(tokens, entropyToken{ctx: 5, val: packSigned(qS)})
 		}
 	}
@@ -1058,9 +1071,6 @@ func splitMix64(z uint64) uint64 {
 // renderNoise 按帧分组边长分块生成Xorshift128+伪随机噪声并经5x5高通滤波与亮度查找表调幅后叠加到XYB平面
 // 入参: planes 目标XYB通道平面切片, w 平面宽度, h 平面高度, groupDim 帧分组边长像素数, np 噪声参数, visFrameIdx 可见帧序号, invisFrameIdx 不可见帧序号, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
 func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFrameIdx, invisFrameIdx uint64, baseCorrX, baseCorrB float64) {
-	if len(planes) < 3 || w <= 0 || h <= 0 {
-		return
-	}
 	raw := [3][]float32{
 		make([]float32, w*h),
 		make([]float32, w*h),
@@ -1145,17 +1155,21 @@ func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFram
 	for i := range w * h {
 		x := float64(planes[0][i])
 		y := float64(planes[1][i])
-		inR := max(0.0, (y+x)*3.0)
-		inG := max(0.0, (y-x)*3.0)
+		inR := (y + x) * 3.0
+		inG := (y - x) * 3.0
 		var sr, sg float64
-		if inR >= 7.0 {
+		if !(inR > 0) {
+			sr = float64(lut[0])
+		} else if inR >= 7.0 {
 			sr = float64(lut[7])
 		} else {
 			idx := int(math.Floor(inR))
 			frac := inR - float64(idx)
 			sr = float64(lut[idx])*(1.0-frac) + float64(lut[idx+1])*frac
 		}
-		if inG >= 7.0 {
+		if !(inG > 0) {
+			sg = float64(lut[0])
+		} else if inG >= 7.0 {
 			sg = float64(lut[7])
 		} else {
 			idx := int(math.Floor(inG))
@@ -1267,6 +1281,38 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 			break
 		}
 	}
+	checkRefSlot := func(src uint8) error {
+		rb := refs[src]
+		if rb == nil {
+			return nil
+		}
+		if rb.savedBeforeCT {
+			return formatErr("blend", "blending references pre-color-transform frame")
+		}
+		if rb.width < imgW || rb.height < imgH {
+			return formatErr("blend", "blending reference frame smaller than canvas")
+		}
+		return nil
+	}
+	if hasAlpha && (fh.blendingInfo.Mode == BlendBlend || fh.blendingInfo.Mode == BlendMulAdd) {
+		ac := int(fh.blendingInfo.AlphaChannel)
+		if ac < numExtra {
+			if err := checkRefSlot(fh.ecBlendingInfo[ac].Source); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for e := range numExtra {
+		ebi := fh.ecBlendingInfo[e]
+		if ebi.Mode == BlendBlend || ebi.Mode == BlendMulAdd {
+			ac := int(ebi.AlphaChannel)
+			if ac < numExtra {
+				if err := checkRefSlot(fh.ecBlendingInfo[ac].Source); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	newAlphas := make([]float64, numExtra)
 	for y := startY; y < endY; y++ {
 		sy := y - y0
@@ -1277,25 +1323,6 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 			for e := range numExtra {
 				newAlphas[e] = float64(framePlanes[numColor+e][si])
 			}
-			cbi := fh.blendingInfo
-			cMode := cbi.Mode
-			var cOldA, cNewA float64
-			var cPremul bool
-			if !hasAlpha {
-				if cMode == BlendBlend {
-					cMode = BlendReplace
-				} else if cMode == BlendMulAdd {
-					cMode = BlendAdd
-				}
-			} else if cMode == BlendBlend || cMode == BlendMulAdd {
-				ac := int(cbi.AlphaChannel)
-				cOldA = refAlphaAt(fh.ecBlendingInfo[ac].Source, ac, x, y)
-				cNewA = newAlphas[ac]
-				cPremul = hdr.extraChannels[ac].AlphaAssociated
-			}
-			for cc := range numColor {
-				out[cc][di] = float32(blendSample(cMode, float64(out[cc][di]), float64(framePlanes[cc][si]), cOldA, cNewA, cPremul, false, cbi.Clamp))
-			}
 			for e := range numExtra {
 				ebi := fh.ecBlendingInfo[e]
 				eMode := ebi.Mode
@@ -1303,13 +1330,7 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 				var eOldA, eNewA float64
 				var ePremul bool
 				isA := false
-				if !hasAlpha {
-					if eMode == BlendBlend {
-						eMode = BlendReplace
-					} else if eMode == BlendMulAdd {
-						eMode = BlendAdd
-					}
-				} else if eMode == BlendBlend || eMode == BlendMulAdd {
+				if eMode == BlendBlend || eMode == BlendMulAdd {
 					ac := int(ebi.AlphaChannel)
 					eOldA = refAlphaAt(fh.ecBlendingInfo[ac].Source, ac, x, y)
 					eNewA = newAlphas[ac]
@@ -1317,6 +1338,25 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 					isA = ac == e
 				}
 				out[ch][di] = float32(blendSample(eMode, float64(out[ch][di]), float64(framePlanes[ch][si]), eOldA, eNewA, ePremul, isA, ebi.Clamp))
+			}
+			cbi := fh.blendingInfo
+			cMode := cbi.Mode
+			var cOldA, cNewA float64
+			var cPremul bool
+			cAC := int(cbi.AlphaChannel)
+			if !hasAlpha {
+				if cMode == BlendBlend {
+					cMode = BlendReplace
+				} else if cMode == BlendMulAdd {
+					cMode = BlendAdd
+				}
+			} else if cMode == BlendBlend || cMode == BlendMulAdd {
+				cOldA = refAlphaAt(fh.ecBlendingInfo[cAC].Source, cAC, x, y)
+				cNewA = newAlphas[cAC]
+				cPremul = hdr.extraChannels[cAC].AlphaAssociated
+			}
+			for cc := range numColor {
+				out[cc][di] = float32(blendSample(cMode, float64(out[cc][di]), float64(framePlanes[cc][si]), cOldA, cNewA, cPremul, false, cbi.Clamp))
 			}
 		}
 	}
@@ -1346,6 +1386,10 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) 
 			break
 		}
 	}
+	var spotMTRC *iccMatrixTRC
+	if !isLinear && ce.WantICC && len(hdr.iccProfile) > 0 {
+		spotMTRC = parseICCMatrixTRC(hdr.iccProfile)
+	}
 	for e, ec := range hdr.extraChannels {
 		if ec.Type != ExtraChannelSpotColor || numColor+e >= len(planes) {
 			continue
@@ -1358,9 +1402,17 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) 
 		if numColor == 1 {
 			sy := 0.21263900587151036*sr + 0.71516867876775593*sg + 0.07219231536073371*sb
 			if !isLinear {
-				sp := []float32{float32(sy)}
-				applyTransferOETF(sp, nil, nil, ce, it)
-				sy = float64(sp[0])
+				if spotMTRC != nil {
+					sy = spotMTRC.trc[0].fromLinear(sy)
+				} else {
+					sp := []float32{float32(sy)}
+					oetfCE := ce
+					if oetfCE.WantICC {
+						oetfCE = defaultColorEncoding(true)
+					}
+					applyTransferOETF(sp, nil, nil, oetfCE, it)
+					sy = float64(sp[0])
+				}
 			}
 			for i := range n {
 				mix := clamp01(float64(sPlane[i]) * sol)
@@ -1372,15 +1424,30 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) 
 			}
 			continue
 		}
-		if needMat {
+		if spotMTRC == nil && needMat {
 			sr, sg, sb = mat3Vec(mTarget, sr, sg, sb)
 		}
 		if !isLinear {
-			pr := []float32{float32(sr)}
-			pg := []float32{float32(sg)}
-			pb := []float32{float32(sb)}
-			applyTransferOETF(pr, pg, pb, ce, it)
-			sr, sg, sb = float64(pr[0]), float64(pg[0]), float64(pb[0])
+			if spotMTRC != nil {
+				if !spotMTRC.isGray {
+					if invM, ok := mat3Inv(spotMTRC.iccToSRGB); ok {
+						sr, sg, sb = mat3Vec(invM, sr, sg, sb)
+					}
+				}
+				sr = spotMTRC.trc[0].fromLinear(sr)
+				sg = spotMTRC.trc[1].fromLinear(sg)
+				sb = spotMTRC.trc[2].fromLinear(sb)
+			} else {
+				pr := []float32{float32(sr)}
+				pg := []float32{float32(sg)}
+				pb := []float32{float32(sb)}
+				oetfCE := ce
+				if oetfCE.WantICC {
+					oetfCE = defaultColorEncoding(false)
+				}
+				applyTransferOETF(pr, pg, pb, oetfCE, it)
+				sr, sg, sb = float64(pr[0]), float64(pg[0]), float64(pb[0])
+			}
 		}
 		for i := range n {
 			mix := clamp01(float64(sPlane[i]) * sol)
@@ -1393,5 +1460,27 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) 
 			planes[1][i] = float32(mix*sg*scale + inv*float64(planes[1][i]))
 			planes[2][i] = float32(mix*sb*scale + inv*float64(planes[2][i]))
 		}
+	}
+}
+
+// patchBlendMode 将补丁规范混合模式编号映射为标准BlendMode及前景背景交换标志
+// 入参: mode 补丁混合模式编号（1至7）
+// 返回: BlendMode 对应的标准混合模式, bool 是否交换背景与前景操作数
+func patchBlendMode(mode uint32) (BlendMode, bool) {
+	switch mode {
+	case 2:
+		return BlendAdd, false
+	case 3:
+		return BlendMul, false
+	case 4:
+		return BlendBlend, false
+	case 5:
+		return BlendBlend, true
+	case 6:
+		return BlendMulAdd, false
+	case 7:
+		return BlendMulAdd, true
+	default:
+		return BlendReplace, false
 	}
 }

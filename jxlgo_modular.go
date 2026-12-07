@@ -17,6 +17,7 @@ package jxlgo
 import (
 	"math"
 	"math/bits"
+	"sort"
 )
 
 // modTransformRCT、modTransformPalette、modTransformSqueeze定义Modular可逆变换类型标识
@@ -148,6 +149,16 @@ type modularEncodeConfig struct {
 	predictor      uint8
 	quantSteps     []int32
 	useANS         bool
+}
+
+// maTreeBuildNode 表示数据驱动元自适应决策树构建过程中的临时二叉树节点
+type maTreeBuildNode struct {
+	prop  int32
+	val   int32
+	pred  uint8
+	mul   int32
+	left  *maTreeBuildNode
+	right *maTreeBuildNode
 }
 
 // defaultWPParams 返回JXL规范定义的默认加权预测器参数
@@ -658,81 +669,62 @@ func (st *wpState) predict(x, y int, wv, nv, nwv, nev, nnv int64) (int64, int32)
 	curErr := st.errRow[st.curRow]
 	prevErr := st.errRow[st.prevRow]
 	var teW, teN, teNW, teNE int64
+	var errSums [4]uint32
 	if y > 0 && x >= 2 && x+1 < st.w {
 		teW = int64(curErr[x-1])
 		teN = int64(prevErr[x])
 		teNW = int64(prevErr[x-1])
 		teNE = int64(prevErr[x+1])
-		p := &st.params
-		sp0 := w3 + ne3 - n3
-		sp1 := n3 - (((teW + teN + teNE) * p.p1) >> 5)
-		sp2 := w3 - (((teW + teN + teNW) * p.p2) >> 5)
-		sp3 := n3 - ((teNW*p.p3a + teN*p.p3b + teNE*p.p3c + (nn3-n3)*p.p3d + (nw3-w3)*p.p3e) >> 5)
-		st.lastSub[0] = sp0
-		st.lastSub[1] = sp1
-		st.lastSub[2] = sp2
-		st.lastSub[3] = sp3
-		var weights [4]int64
-		var sumWeights int64
 		for i := range 4 {
 			pr := st.subErr[i][st.prevRow]
 			cr := st.subErr[i][st.curRow]
-			errSum := pr[x] + cr[x-1] + pr[x-1] + cr[x-2] + pr[x+1]
-			shift := 0
-			if errSum > 31 {
-				shift = bits.Len64(uint64(errSum)+1) - 6
-			}
-			denom := int64((errSum >> shift) + 1)
-			weights[i] = 4 + ((p.w[i] * wpDivLUT[denom]) >> shift)
-			sumWeights += weights[i]
+			errSums[i] = pr[x] + cr[x-1] + pr[x-1] + cr[x-2] + pr[x+1]
 		}
-		logWeight := bits.Len64(uint64(sumWeights))
-		if logWeight > 5 {
-			sh := uint(logWeight - 5)
-			sumWeights = 0
-			for i := range 4 {
-				weights[i] >>= sh
-				sumWeights += weights[i]
-			}
-		}
-		s := (sumWeights >> 1) - 1 + sp0*weights[0] + sp1*weights[1] + sp2*weights[2] + sp3*weights[3]
-		pred := mulShift24(s, wpDivLUT[sumWeights])
-		if ((int32(teN) ^ int32(teW)) | (int32(teN) ^ int32(teNW))) <= 0 {
-			lo := min(w3, min(n3, ne3))
-			hi := max(w3, max(n3, ne3))
-			if pred < lo {
-				pred = lo
-			} else if pred > hi {
-				pred = hi
-			}
-		}
-		st.lastPred = pred
-		maxErr := teW
-		if abs64(teN) > abs64(maxErr) {
-			maxErr = teN
-		}
-		if abs64(teNW) > abs64(maxErr) {
-			maxErr = teNW
-		}
-		if abs64(teNE) > abs64(maxErr) {
-			maxErr = teNE
-		}
-		return pred, int32(maxErr)
-	}
-	if x > 0 {
-		teW = int64(curErr[x-1])
-	}
-	if y > 0 {
-		teN = int64(prevErr[x])
+	} else {
 		if x > 0 {
-			teNW = int64(prevErr[x-1])
-		} else {
-			teNW = teN
+			teW = int64(curErr[x-1])
 		}
-		if x+1 < st.w {
-			teNE = int64(prevErr[x+1])
-		} else {
-			teNE = teN
+		if y > 0 {
+			teN = int64(prevErr[x])
+			if x > 0 {
+				teNW = int64(prevErr[x-1])
+			} else {
+				teNW = teN
+			}
+			if x+1 < st.w {
+				teNE = int64(prevErr[x+1])
+			} else {
+				teNE = teN
+			}
+		}
+		for i := range 4 {
+			var eN, eW, eNW, eWW, eNE uint32
+			if y > 0 {
+				pr := st.subErr[i][st.prevRow]
+				eN = pr[x]
+				if x > 0 {
+					eNW = pr[x-1]
+				} else {
+					eNW = eN
+				}
+				if x+1 < st.w {
+					eNE = pr[x+1]
+				} else {
+					eNE = eN
+				}
+			}
+			if x > 0 {
+				cr := st.subErr[i][st.curRow]
+				eW = cr[x-1]
+				if x > 1 {
+					eWW = cr[x-2]
+				}
+			}
+			es := eN + eW + eNW + eWW + eNE
+			if x == st.w-1 {
+				es += eW
+			}
+			errSums[i] = es
 		}
 	}
 	p := &st.params
@@ -747,32 +739,7 @@ func (st *wpState) predict(x, y int, wv, nv, nwv, nev, nnv int64) (int64, int32)
 	var weights [4]int64
 	var sumWeights int64
 	for i := range 4 {
-		var eN, eW, eNW, eWW, eNE uint32
-		if y > 0 {
-			pr := st.subErr[i][st.prevRow]
-			eN = pr[x]
-			if x > 0 {
-				eNW = pr[x-1]
-			} else {
-				eNW = eN
-			}
-			if x+1 < st.w {
-				eNE = pr[x+1]
-			} else {
-				eNE = eN
-			}
-		}
-		if x > 0 {
-			cr := st.subErr[i][st.curRow]
-			eW = cr[x-1]
-			if x > 1 {
-				eWW = cr[x-2]
-			}
-		}
-		errSum := eN + eW + eNW + eWW + eNE
-		if x == st.w-1 {
-			errSum += eW
-		}
+		errSum := errSums[i]
 		shift := 0
 		if errSum > 31 {
 			shift = bits.Len64(uint64(errSum)+1) - 6
@@ -1147,13 +1114,17 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 	maxW := uint32(0)
 	if maxDim > 0 {
 		lfgd := maxDim * 8
+		seenLarge := false
 		for i := mi.nbMetaChannels; i < len(mi.channels); i++ {
 			ch := &mi.channels[i]
 			if ch.w == 0 || ch.h == 0 || ch.hshift < 0 || ch.vshift < 0 {
 				continue
 			}
-			if ch.w <= maxDim && ch.h <= maxDim {
-				continue
+			if !seenLarge {
+				if ch.w <= maxDim && ch.h <= maxDim {
+					continue
+				}
+				seenLarge = true
 			}
 			maxShift := max(ch.hshift, ch.vshift)
 			if maxShift > 30 {
@@ -1763,6 +1734,9 @@ func decodeModularGroup(br *bitReader, gmod *modularImage, globalTree *maTree, f
 // 返回: float32 转换后的单精度浮点样本
 func modularIntToFloat(val int32, bd BitDepth) float32 {
 	if !bd.FloatSample {
+		if bd.BitsPerSample == 0 {
+			return 0
+		}
 		denom := float64((uint64(1) << bd.BitsPerSample) - 1)
 		if bd.BitsPerSample == 32 {
 			return float32(float64(uint32(val)) / denom)
@@ -1815,9 +1789,12 @@ func modularIntToFloat(val int32, bd BitDepth) float32 {
 // 返回: int32 转换后的Modular整数样本
 func floatToModularInt(v float32, bd BitDepth) int32 {
 	if !bd.FloatSample {
+		if bd.BitsPerSample == 0 {
+			return 0
+		}
 		maxV := float64((uint64(1) << bd.BitsPerSample) - 1)
 		f := float64(v) * maxV
-		if f < 0 {
+		if math.IsNaN(f) || f < 0 {
 			f = 0
 		}
 		if f > maxV {
@@ -1952,18 +1929,17 @@ func forwardRCT(r, g, b []int32, rctType int) ([]int32, []int32, []int32) {
 	return c0, c1, c2
 }
 
-// selectBestRCT 通过采样评估候选可逆颜色变换的邻域梯度残差能量并选出最优RCT编号
+// selectBestRCT 通过采样评估全部42种可逆颜色变换的邻域梯度残差能量并选出最优RCT编号
 // 入参: r 首个通道样本, g 第二通道样本, b 第三通道样本, w 通道宽度, h 通道高度
 // 返回: int 最优RCT变换编号（0表示不应用RCT）
 func selectBestRCT(r, g, b []int32, w, h int) int {
-	cands := [8]int{0, 6, 3, 10, 17, 5, 12, 19}
 	stride := 1
 	if w*h > 4096 {
 		stride = max(1, int(math.Sqrt(float64(w*h)/4096.0)))
 	}
 	bestType := 0
 	bestCost := int64(math.MaxInt64)
-	for _, rt := range cands {
+	for rt := range 42 {
 		perm := rt / 7
 		typ := rt % 7
 		i0 := perm % 3
@@ -2128,9 +2104,6 @@ func applyForwardDefaultSqueeze(mi *modularImage) {
 	for _, p := range sp {
 		begin := p.beginC
 		end := begin + p.numC - 1
-		if p.numC <= 0 || begin < 0 || end >= len(mi.channels) {
-			break
-		}
 		r := len(mi.channels)
 		if p.inPlace {
 			r = end + 1
@@ -2148,6 +2121,32 @@ func applyForwardDefaultSqueeze(mi *modularImage) {
 		next = append(next, res...)
 		next = append(next, mi.channels[r:]...)
 		mi.channels = next
+	}
+}
+
+// applySqueezeBandQuant 对有损Squeeze分解后的低频根通道与多级高频残差通道赋予频段加权量化步长
+// 入参: mi 已完成Squeeze分解的Modular图像, rootCount Squeeze分解前的原始非元通道数
+func applySqueezeBandQuant(mi *modularImage, rootCount int) {
+	meta := mi.nbMetaChannels
+	for i := meta; i < len(mi.channels); i++ {
+		ch := &mi.channels[i]
+		if ch.quantStep <= 1 {
+			continue
+		}
+		base := ch.quantStep
+		if i < meta+rootCount {
+			ch.quantStep = max(int32(1), base/2)
+			continue
+		}
+		lvl := ch.hshift + ch.vshift
+		switch {
+		case lvl <= 2:
+			ch.quantStep = base
+		case lvl <= 4:
+			ch.quantStep = max(int32(1), (base*3+2)/4)
+		default:
+			ch.quantStep = max(int32(1), (base+1)/2)
+		}
 	}
 }
 
@@ -2193,11 +2192,57 @@ func tryForwardPalette(channels []modularChannel, maxColors int) (modularChannel
 	if nbCol == 0 || nbCol*2 > n {
 		return modularChannel{}, modularChannel{}, modularTransform{}, false
 	}
+	order := make([]int, nbCol)
+	for i := range nbCol {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		a, b := colors[order[i]], colors[order[j]]
+		switch numC {
+		case 1:
+			return a[0] < b[0]
+		case 2:
+			if a[1] != b[1] {
+				return a[1] < b[1]
+			}
+			return a[0] < b[0]
+		case 4:
+			if a[3] != b[3] {
+				return a[3] < b[3]
+			}
+			la := 2*int64(a[0]) + 5*int64(a[1]) + int64(a[2])
+			lb := 2*int64(b[0]) + 5*int64(b[1]) + int64(b[2])
+			if la != lb {
+				return la < lb
+			}
+		default:
+			la := 2*int64(a[0]) + 5*int64(a[1]) + int64(a[2])
+			lb := 2*int64(b[0]) + 5*int64(b[1]) + int64(b[2])
+			if la != lb {
+				return la < lb
+			}
+		}
+		for c := range numC {
+			if a[c] != b[c] {
+				return a[c] < b[c]
+			}
+		}
+		return false
+	})
+	oldToNew := make([]int32, nbCol)
+	sortedColors := make([]palKey, nbCol)
+	for newIdx, oldIdx := range order {
+		oldToNew[oldIdx] = int32(newIdx)
+		sortedColors[newIdx] = colors[oldIdx]
+	}
+	for i, oldIdx := range idxData {
+		idxData[i] = oldToNew[oldIdx]
+	}
 	palData := make([]int32, nbCol*numC)
 	for c := range numC {
 		rowOff := c * nbCol
 		for i := range nbCol {
-			palData[rowOff+i] = colors[i][c]
+			palData[rowOff+i] = sortedColors[i][c]
 		}
 	}
 	palCh := modularChannel{w: nbCol, h: numC, hshift: -1, vshift: -1, data: palData}
@@ -2245,88 +2290,11 @@ func writeMATree(bw *bitWriter, nodes []maNode) {
 	encodeEntropyStreamPrefix(bw, 6, tokens, []uint8{0, 1, 2, 3, 4, 5}, nil)
 }
 
-// buildAdaptiveMATree 按通道预测器、量化步长与多叶开关构建层序排列的自适应决策树
-// 入参: numChannels 通道数量, predictors 各通道预测器列表, quantSteps 各通道量化步长列表, multiLeaf 是否按邻域梯度或加权误差细分叶节点
-// 返回: []maNode 构建完成的决策树节点列表, int 叶节点上下文总数
-func buildAdaptiveMATree(numChannels int, predictors []uint8, quantSteps []int32, multiLeaf bool) ([]maNode, int) {
-	if numChannels <= 0 {
-		numChannels = 1
-	}
-	getPred := func(c int) uint8 {
-		if c < len(predictors) {
-			return predictors[c]
-		}
-		if len(predictors) > 0 {
-			return predictors[len(predictors)-1]
-		}
-		return 5
-	}
-	getQuant := func(c int) int32 {
-		if c < len(quantSteps) && quantSteps[c] > 0 {
-			return quantSteps[c]
-		}
-		return 1
-	}
-	sameAll := true
-	p0, q0 := getPred(0), getQuant(0)
-	for c := 1; c < numChannels; c++ {
-		if getPred(c) != p0 || getQuant(c) != q0 {
-			sameAll = false
-			break
-		}
-	}
-	if !multiLeaf && sameAll {
-		return []maNode{{property: -1, ctx: 0, predictor: p0, multiplier: q0}}, 1
-	}
-	type buildNode struct {
-		prop  int32
-		val   int32
-		pred  uint8
-		mul   int32
-		left  *buildNode
-		right *buildNode
-	}
-	var makeSub func(pred uint8, mul int32) *buildNode
-	makeSub = func(pred uint8, mul int32) *buildNode {
-		if !multiLeaf {
-			return &buildNode{prop: -1, pred: pred, mul: mul}
-		}
-		splitProp := int32(5)
-		if pred == 6 {
-			splitProp = 15
-		}
-		return &buildNode{
-			prop: splitProp,
-			val:  4,
-			left: &buildNode{
-				prop:  splitProp,
-				val:   24,
-				left:  &buildNode{prop: -1, pred: pred, mul: mul},
-				right: &buildNode{prop: -1, pred: pred, mul: mul},
-			},
-			right: &buildNode{prop: -1, pred: pred, mul: mul},
-		}
-	}
-	var makeChanTree func(lo, hi int) *buildNode
-	makeChanTree = func(lo, hi int) *buildNode {
-		if lo == hi {
-			return makeSub(getPred(lo), getQuant(lo))
-		}
-		mid := (lo + hi) / 2
-		return &buildNode{
-			prop:  0,
-			val:   int32(mid),
-			left:  makeChanTree(mid+1, hi),
-			right: makeChanTree(lo, mid),
-		}
-	}
-	var root *buildNode
-	if sameAll {
-		root = makeSub(p0, q0)
-	} else {
-		root = makeChanTree(0, numChannels-1)
-	}
-	queue := []*buildNode{root}
+// flattenMATreeBuildNode 将二叉树形式的决策树节点按层序扁平化为JXL位流所需的maNode数组
+// 入参: root 决策树根节点
+// 返回: []maNode 层序排列的maNode切片, int 叶节点上下文总数
+func flattenMATreeBuildNode(root *maTreeBuildNode) ([]maNode, int) {
+	queue := []*maTreeBuildNode{root}
 	nodes := make([]maNode, 0, 16)
 	leafCtx := uint32(0)
 	for head := 0; head < len(queue); head++ {
@@ -2353,118 +2321,264 @@ func buildAdaptiveMATree(numChannels int, predictors []uint8, quantSteps []int32
 	return nodes, int(leafCtx)
 }
 
-// writeModularTransform 将单个RCT、Palette或Squeeze变换头按JXL语法写入位写入器
-// 入参: bw 目标位写入器, tr 待写入的变换描述
-// 返回: error 写入错误
-func writeModularTransform(bw *bitWriter, tr modularTransform) error {
-	bw.writeBits(uint64(tr.id), 2)
-	if tr.id != modTransformSqueeze {
-		if err := bw.writeU32(uint32(tr.beginC), 0, 3, 8, 6, 72, 10, 1096, 13); err != nil {
-			return err
-		}
+// buildChannelDataDrivenSubtree 基于单通道局部采样统计通过33桶熵增益贪心构建通道级决策子树
+// 入参: ch 待建模通道, defaultPred 默认预测器编号, mul 通道量化步长, allowWP 是否允许评估加权预测器, wp 加权预测器参数
+// 返回: *maTreeBuildNode 该通道的最优决策子树根节点
+func buildChannelDataDrivenSubtree(ch *modularChannel, defaultPred uint8, mul int32, allowWP bool, wp wpParams) *maTreeBuildNode {
+	if ch.w <= 0 || ch.h <= 0 || ch.w*ch.h < 128 {
+		return &maTreeBuildNode{prop: -1, pred: defaultPred, mul: mul}
 	}
-	switch tr.id {
-	case modTransformRCT:
-		return bw.writeU32(uint32(tr.rctType), 6, 0, 0, 2, 2, 4, 10, 6)
-	case modTransformPalette:
-		if err := bw.writeU32(uint32(tr.numC), 1, 0, 3, 0, 4, 0, 1, 13); err != nil {
-			return err
+	var candPreds []uint8
+	if defaultPred == 0 {
+		candPreds = []uint8{0}
+	} else if allowWP {
+		candPreds = []uint8{1, 2, 5, 6, 13}
+	} else {
+		candPreds = []uint8{1, 2, 5, 13}
+	}
+	candProps := []int32{4, 5, 10, 11, 12}
+	if allowWP && defaultPred != 0 {
+		candProps = append(candProps, 15)
+	}
+	w, h := ch.w, ch.h
+	subW, subH := min(w, 256), min(h, 256)
+	ox := (w - subW) / 2
+	oy := (h - subH) / 2
+	step := 1
+	if subW*subH > 8192 {
+		step = 2
+	}
+	type samplePt struct {
+		props [6]int32
+		bits  [5]uint8
+	}
+	samples := make([]samplePt, 0, min(subW*subH, 8192))
+	var wst *wpState
+	if allowWP && defaultPred != 0 {
+		wst = newWPState(wp, subW)
+	}
+	subData := make([]int32, subW*subH)
+	for y := range subH {
+		copy(subData[y*subW:(y+1)*subW], ch.data[(oy+y)*w+ox:(oy+y)*w+ox+subW])
+	}
+	mul64 := int64(mul)
+	for y := range subH {
+		if wst != nil && y > 0 {
+			wst.nextRow()
 		}
-		if err := bw.writeU32(uint32(tr.nbColours), 0, 8, 256, 10, 1280, 12, 5376, 16); err != nil {
-			return err
-		}
-		if err := bw.writeU32(uint32(tr.nbDeltas), 0, 0, 1, 8, 257, 10, 1281, 16); err != nil {
-			return err
-		}
-		bw.writeBits(uint64(tr.dPred), 4)
-	case modTransformSqueeze:
-		if err := bw.writeU32(uint32(len(tr.sp)), 0, 0, 1, 4, 9, 6, 41, 8); err != nil {
-			return err
-		}
-		for _, p := range tr.sp {
-			bw.writeBool(p.horizontal)
-			bw.writeBool(p.inPlace)
-			if err := bw.writeU32(uint32(p.beginC), 0, 3, 8, 6, 72, 10, 1096, 13); err != nil {
-				return err
+		rowOff := y * subW
+		for x := range subW {
+			wv, nv, nwv, nev, nnv, neev, wwv := modNeighbors(subData, subW, x, y)
+			var wpPred int64
+			var maxErr int32
+			if wst != nil {
+				wpPred, maxErr = wst.predict(x, y, wv, nv, nwv, nev, nnv)
+				wst.update(x, int64(subData[rowOff+x]))
 			}
-			if err := bw.writeU32(uint32(p.numC), 1, 0, 2, 0, 3, 0, 4, 4); err != nil {
-				return err
+			if (x%step) != 0 || (y%step) != 0 {
+				continue
 			}
-		}
-	}
-	return nil
-}
-
-// encodeModularChannelsBody 写入Modular子流头、变换序列、决策树与前numCh个通道的预测残差熵流
-// 入参: bw 目标位写入器, mi 已应用正向变换的Modular图像, transforms 待写入的变换序列, numCh 需在当前子流编码的通道数量, rootCount Squeeze分解前的原始通道数, usedPalette 是否应用了调色板变换, usedSqueeze 是否应用了Squeeze变换, cfg Modular编码配置
-// 返回: error 编码或写入错误
-func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []modularTransform, numCh, rootCount int, usedPalette, usedSqueeze bool, cfg modularEncodeConfig) error {
-	bw.writeBool(false)
-	bw.writeBool(true)
-	if err := bw.writeU32(uint32(len(transforms)), 0, 0, 1, 0, 2, 4, 18, 8); err != nil {
-		return err
-	}
-	for _, tr := range transforms {
-		if err := writeModularTransform(bw, tr); err != nil {
-			return err
-		}
-	}
-	activeCh := 0
-	if mi != nil {
-		for i := range numCh {
-			if mi.channels[i].w > 0 && mi.channels[i].h > 0 {
-				activeCh++
-			}
-		}
-	}
-	if activeCh == 0 {
-		return nil
-	}
-	preds := make([]uint8, numCh)
-	qSteps := make([]int32, numCh)
-	for i := range numCh {
-		if i < mi.nbMetaChannels {
-			preds[i] = 1
-			qSteps[i] = 1
-			continue
-		}
-		if usedSqueeze {
-			if i < mi.nbMetaChannels+rootCount {
-				preds[i] = 5
-			} else {
-				preds[i] = 0
-			}
-			if mi.channels[i].quantStep > 1 {
-				qSteps[i] = mi.channels[i].quantStep
-			} else {
-				origIdx := i - mi.nbMetaChannels
-				if mi.channels[i].quantStep == 0 && origIdx < len(cfg.quantSteps) && cfg.quantSteps[origIdx] > 1 {
-					qSteps[i] = cfg.quantSteps[origIdx]
+			var sp samplePt
+			sp.props[0] = absInt32Safe(nv)
+			sp.props[1] = absInt32Safe(wv)
+			sp.props[2] = int32(wv - nwv)
+			sp.props[3] = int32(nwv - nv)
+			sp.props[4] = int32(nv - nev)
+			sp.props[5] = maxErr
+			curVal := int64(subData[rowOff+x])
+			for pi, pr := range candPreds {
+				predVal := modPredict(pr, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
+				rawDiff := curVal - predVal
+				var qDiff int64
+				if mul64 <= 1 {
+					qDiff = rawDiff
+				} else if rawDiff >= 0 {
+					qDiff = (rawDiff + mul64/2) / mul64
 				} else {
-					qSteps[i] = 1
+					qDiff = -((-rawDiff + mul64/2) / mul64)
+				}
+				u := packSigned(int32(clamp64(qDiff, math.MinInt32, math.MaxInt32)))
+				sp.bits[pi] = uint8(bits.Len32(u))
+			}
+			samples = append(samples, sp)
+		}
+	}
+	if len(samples) < 128 {
+		return &maTreeBuildNode{prop: -1, pred: defaultPred, mul: mul}
+	}
+	scaleRatio := float64(w*h) / float64(len(samples))
+	evalNode := func(idxs []int) (uint8, float64) {
+		bestPred := candPreds[0]
+		bestBits := math.MaxFloat64
+		n := float64(len(idxs))
+		logN := math.Log2(n)
+		for pi, pr := range candPreds {
+			var hist [33]int
+			var extra float64
+			for _, si := range idxs {
+				b := samples[si].bits[pi]
+				hist[b]++
+				if b > 1 {
+					extra += float64(b - 1)
 				}
 			}
-			continue
+			ent := n * logN
+			for _, c := range hist {
+				if c > 0 {
+					fc := float64(c)
+					ent -= fc * math.Log2(fc)
+				}
+			}
+			tot := ent + extra
+			if tot < bestBits {
+				bestBits = tot
+				bestPred = pr
+			}
 		}
-		if usedPalette {
-			preds[i] = 1
-			qSteps[i] = 1
-			continue
+		return bestPred, bestBits
+	}
+	allIdxs := make([]int, len(samples))
+	for i := range samples {
+		allIdxs[i] = i
+	}
+	var splitRec func(idxs []int, depth int, mins, maxs [6]int32) *maTreeBuildNode
+	splitRec = func(idxs []int, depth int, mins, maxs [6]int32) *maTreeBuildNode {
+		bestPred, baseBits := evalNode(idxs)
+		if depth >= 3 || len(idxs) < 128 {
+			return &maTreeBuildNode{prop: -1, pred: bestPred, mul: mul}
 		}
-		if cfg.useWP {
-			preds[i] = 6
-		} else {
-			preds[i] = cfg.predictor
+		bestPropIdx := -1
+		bestThresh := int32(0)
+		bestGain := 0.0
+		var bestLeft, bestRight []int
+		vals := make([]int32, len(idxs))
+		leftBuf := make([]int, 0, len(idxs))
+		rightBuf := make([]int, 0, len(idxs))
+		for pIdx := range len(candProps) {
+			for i, si := range idxs {
+				vals[i] = samples[si].props[pIdx]
+			}
+			sort.Slice(vals, func(i, j int) bool { return vals[i] < vals[j] })
+			t0 := vals[len(vals)/4]
+			t1 := vals[len(vals)/2]
+			t2 := vals[(len(vals)*3)/4]
+			threshs := [3]int32{t0, t1, t2}
+			for ti, th := range threshs {
+				if ti > 0 && th == threshs[ti-1] {
+					continue
+				}
+				if th < mins[pIdx] || th >= maxs[pIdx] {
+					continue
+				}
+				leftBuf = leftBuf[:0]
+				rightBuf = rightBuf[:0]
+				for _, si := range idxs {
+					if samples[si].props[pIdx] > th {
+						leftBuf = append(leftBuf, si)
+					} else {
+						rightBuf = append(rightBuf, si)
+					}
+				}
+				if len(leftBuf) < 64 || len(rightBuf) < 64 {
+					continue
+				}
+				_, lBits := evalNode(leftBuf)
+				_, rBits := evalNode(rightBuf)
+				gain := (baseBits - (lBits + rBits)) * scaleRatio
+				if gain > bestGain {
+					bestGain = gain
+					bestPropIdx = pIdx
+					bestThresh = th
+					bestLeft = append(bestLeft[:0], leftBuf...)
+					bestRight = append(bestRight[:0], rightBuf...)
+				}
+			}
 		}
-		origIdx := i - mi.nbMetaChannels
-		if origIdx < len(cfg.quantSteps) && cfg.quantSteps[origIdx] > 1 {
-			qSteps[i] = cfg.quantSteps[origIdx]
-		} else {
-			qSteps[i] = 1
+		if bestPropIdx < 0 || bestGain < 180.0 {
+			return &maTreeBuildNode{prop: -1, pred: bestPred, mul: mul}
+		}
+		lMins, rMaxs := mins, maxs
+		lMins[bestPropIdx] = bestThresh + 1
+		rMaxs[bestPropIdx] = bestThresh
+		return &maTreeBuildNode{
+			prop:  candProps[bestPropIdx],
+			val:   bestThresh,
+			left:  splitRec(bestLeft, depth+1, lMins, maxs),
+			right: splitRec(bestRight, depth+1, mins, rMaxs),
 		}
 	}
-	nodes, numLeaves := buildAdaptiveMATree(numCh, preds, qSteps, cfg.useMultiLeafMA)
-	writeMATree(bw, nodes)
+	var initMins, initMaxs [6]int32
+	for i := range 6 {
+		initMins[i] = math.MinInt32
+		initMaxs[i] = math.MaxInt32
+	}
+	return splitRec(allIdxs, 0, initMins, initMaxs)
+}
+
+// buildChannelSubtreeMerged 按通道索引将多个Modular通道的数据驱动子树归并为单棵二叉树
+// 入参: mi Modular图像, numCh 参与建模的通道数量, predictors 各通道默认预测器列表, quantSteps 各通道量化步长列表, allowWP 是否允许使用加权预测器, dataDriven 是否启用数据驱动统计分裂
+// 返回: *maTreeBuildNode 归并后的二叉树根节点
+func buildChannelSubtreeMerged(mi *modularImage, numCh int, predictors []uint8, quantSteps []int32, allowWP, dataDriven bool) *maTreeBuildNode {
+	if numCh <= 0 {
+		return &maTreeBuildNode{prop: -1, pred: 0, mul: 1}
+	}
+	if !dataDriven {
+		p0, q0 := predictors[0], max(int32(1), quantSteps[0])
+		if mi.nbMetaChannels > 0 {
+			p0, q0 = 1, 1
+		}
+		same := true
+		for c := 1; c < numCh; c++ {
+			pc, qc := predictors[c], max(int32(1), quantSteps[c])
+			if c < mi.nbMetaChannels {
+				pc, qc = 1, 1
+			}
+			if pc != p0 || qc != q0 {
+				same = false
+				break
+			}
+		}
+		if same {
+			return &maTreeBuildNode{prop: -1, pred: p0, mul: q0}
+		}
+	}
+	subtrees := make([]*maTreeBuildNode, numCh)
+	for c := range numCh {
+		if c < mi.nbMetaChannels {
+			subtrees[c] = &maTreeBuildNode{prop: -1, pred: 1, mul: 1}
+			continue
+		}
+		pr := predictors[c]
+		qs := quantSteps[c]
+		if qs < 1 {
+			qs = 1
+		}
+		if dataDriven {
+			subtrees[c] = buildChannelDataDrivenSubtree(&mi.channels[c], pr, qs, allowWP, mi.wp)
+		} else {
+			subtrees[c] = &maTreeBuildNode{prop: -1, pred: pr, mul: qs}
+		}
+	}
+	var mergeCh func(lo, hi int) *maTreeBuildNode
+	mergeCh = func(lo, hi int) *maTreeBuildNode {
+		if lo == hi {
+			return subtrees[lo]
+		}
+		mid := (lo + hi) / 2
+		return &maTreeBuildNode{
+			prop:  0,
+			val:   int32(mid),
+			left:  mergeCh(mid+1, hi),
+			right: mergeCh(lo, mid),
+		}
+	}
+	return mergeCh(0, numCh-1)
+}
+
+// collectModularTokens 使用给定MA决策树对前numCh个通道执行逐像素预测与量化并收集有序熵令牌
+// 入参: mi 待编码的Modular图像, numCh 需编码的通道数, nodes 层序MA决策树节点列表, streamIdx 当前子流索引
+// 返回: []entropyToken 收集得到的熵令牌切片, uint32 参与编码通道的最大宽度
+func collectModularTokens(mi *modularImage, numCh int, nodes []maNode, streamIdx int) ([]entropyToken, uint32) {
 	usesWP := false
 	for _, nd := range nodes {
 		if nd.property == 15 || (nd.property < 0 && nd.predictor == 6) {
@@ -2486,6 +2600,7 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 	}
 	tokens := make([]entropyToken, 0, totalPix)
 	var props [16]int32
+	props[1] = int32(streamIdx)
 	for chIdx := range numCh {
 		ch := &mi.channels[chIdx]
 		w, h := ch.w, ch.h
@@ -2568,11 +2683,117 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 			}
 		}
 	}
-	numClusters := min(numLeaves, 254)
-	clusters := make([]uint8, numLeaves)
-	for i := range numLeaves {
-		clusters[i] = uint8(i % numClusters)
+	return tokens, maxW
+}
+
+// writeModularTransform 将单个RCT、Palette或Squeeze变换头按JXL语法写入位写入器
+// 入参: bw 目标位写入器, tr 待写入的变换描述
+// 返回: error 写入错误
+func writeModularTransform(bw *bitWriter, tr modularTransform) error {
+	bw.writeBits(uint64(tr.id), 2)
+	if tr.id != modTransformSqueeze {
+		if err := bw.writeU32(uint32(tr.beginC), 0, 3, 8, 6, 72, 10, 1096, 13); err != nil {
+			return err
+		}
 	}
+	switch tr.id {
+	case modTransformRCT:
+		return bw.writeU32(uint32(tr.rctType), 6, 0, 0, 2, 2, 4, 10, 6)
+	case modTransformPalette:
+		if err := bw.writeU32(uint32(tr.numC), 1, 0, 3, 0, 4, 0, 1, 13); err != nil {
+			return err
+		}
+		if err := bw.writeU32(uint32(tr.nbColours), 0, 8, 256, 10, 1280, 12, 5376, 16); err != nil {
+			return err
+		}
+		if err := bw.writeU32(uint32(tr.nbDeltas), 0, 0, 1, 8, 257, 10, 1281, 16); err != nil {
+			return err
+		}
+		bw.writeBits(uint64(tr.dPred), 4)
+	case modTransformSqueeze:
+		if err := bw.writeU32(uint32(len(tr.sp)), 0, 0, 1, 4, 9, 6, 41, 8); err != nil {
+			return err
+		}
+		for _, p := range tr.sp {
+			bw.writeBool(p.horizontal)
+			bw.writeBool(p.inPlace)
+			if err := bw.writeU32(uint32(p.beginC), 0, 3, 8, 6, 72, 10, 1096, 13); err != nil {
+				return err
+			}
+			if err := bw.writeU32(uint32(p.numC), 1, 0, 2, 0, 3, 0, 4, 4); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// encodeModularChannelsBody 写入Modular子流头、变换序列、决策树与前numCh个通道的预测残差熵流
+// 入参: bw 目标位写入器, mi 已应用正向变换的Modular图像, transforms 待写入的变换序列, numCh 需在当前子流编码的通道数量, rootCount Squeeze分解前的原始通道数, usedPalette 是否应用了调色板变换, usedSqueeze 是否应用了Squeeze变换, cfg Modular编码配置
+// 返回: error 编码或写入错误
+func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []modularTransform, numCh, rootCount int, usedPalette, usedSqueeze bool, cfg modularEncodeConfig) error {
+	bw.writeBool(false)
+	bw.writeBool(true)
+	if err := bw.writeU32(uint32(len(transforms)), 0, 0, 1, 0, 2, 4, 18, 8); err != nil {
+		return err
+	}
+	for _, tr := range transforms {
+		if err := writeModularTransform(bw, tr); err != nil {
+			return err
+		}
+	}
+	activeCh := 0
+	for i := range numCh {
+		if mi.channels[i].w > 0 && mi.channels[i].h > 0 {
+			activeCh++
+		}
+	}
+	if activeCh == 0 {
+		return nil
+	}
+	preds := make([]uint8, numCh)
+	qSteps := make([]int32, numCh)
+	for i := range numCh {
+		if i < mi.nbMetaChannels {
+			preds[i] = 1
+			qSteps[i] = 1
+			continue
+		}
+		if usedSqueeze {
+			if i < mi.nbMetaChannels+rootCount {
+				preds[i] = 5
+			} else {
+				preds[i] = 0
+			}
+			if mi.channels[i].quantStep > 1 {
+				qSteps[i] = mi.channels[i].quantStep
+			} else {
+				qSteps[i] = 1
+			}
+			continue
+		}
+		if usedPalette {
+			preds[i] = 1
+			qSteps[i] = 1
+			continue
+		}
+		if cfg.useWP {
+			preds[i] = 6
+		} else {
+			preds[i] = cfg.predictor
+		}
+		origIdx := i - mi.nbMetaChannels
+		if origIdx < len(cfg.quantSteps) && cfg.quantSteps[origIdx] > 1 {
+			qSteps[i] = cfg.quantSteps[origIdx]
+		} else {
+			qSteps[i] = 1
+		}
+	}
+	allowWP := cfg.useWP && !usedSqueeze && !usedPalette
+	dataDriven := cfg.useMultiLeafMA && !usedPalette
+	nodes, numLeaves := flattenMATreeBuildNode(buildChannelSubtreeMerged(mi, numCh, preds, qSteps, allowWP, dataDriven))
+	writeMATree(bw, nodes)
+	tokens, maxW := collectModularTokens(mi, numCh, nodes, 0)
 	maxTokenVal := uint32(0)
 	for _, tk := range tokens {
 		if tk.val > maxTokenVal {
@@ -2583,9 +2804,15 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 	if maxTokenVal >= 1<<30 {
 		msbInToken = 2
 	}
+	baseCfg := hybridUintConfig{splitExponent: 4, split: 16, msbInToken: msbInToken, lsbInToken: 0}
+	initClusters := make([]uint8, numLeaves)
+	for i := range numLeaves {
+		initClusters[i] = uint8(i % min(numLeaves, 254))
+	}
+	clusters, numClusters := clusterHistograms(initClusters, [][]entropyToken{tokens}, baseCfg, min(numLeaves, 254))
 	configs := make([]hybridUintConfig, numClusters)
 	for i := range numClusters {
-		configs[i] = hybridUintConfig{splitExponent: 4, split: 16, msbInToken: msbInToken, lsbInToken: 0}
+		configs[i] = baseCfg
 	}
 	if cfg.useLZ77 {
 		return encodeEntropyStreamLZ77(bw, numLeaves, tokens, clusters, configs, maxW, cfg.useANS)
@@ -2597,20 +2824,16 @@ func encodeModularChannelsBody(bw *bitWriter, mi *modularImage, transforms []mod
 	return nil
 }
 
-// encodeModularSubstreamEx 按完整编码配置对通道执行正向变换、预测残差量化及熵编码并写入子流
-// 入参: bw 目标位写入器, channels 待编码Modular通道列表, cfg Modular编码配置
-// 返回: error 编码或写入错误
-func encodeModularSubstreamEx(bw *bitWriter, channels []modularChannel, cfg modularEncodeConfig) error {
-	if len(channels) == 0 {
-		return nil
-	}
+// prepareModularForwardTransforms 深拷贝通道并按配置依次执行调色板、RCT及多级Squeeze正向变换
+// 入参: channels 待编码原始Modular通道切片, cfg Modular编码配置
+// 返回: *modularImage 变换后的Modular图像, []modularTransform 已应用的正向变换列表, int 根通道数量, bool 是否启用调色板变换, bool 是否启用Squeeze小波变换
+func prepareModularForwardTransforms(channels []modularChannel, cfg modularEncodeConfig) (*modularImage, []modularTransform, int, bool, bool) {
 	mi := &modularImage{
 		channels: make([]modularChannel, len(channels)),
 		wp:       defaultWPParams(),
 	}
+	quantActive := false
 	for i, ch := range channels {
-		cp := make([]int32, len(ch.data))
-		copy(cp, ch.data)
 		qs := ch.quantStep
 		if qs <= 0 {
 			if i < len(cfg.quantSteps) && cfg.quantSteps[i] > 0 {
@@ -2619,19 +2842,21 @@ func encodeModularSubstreamEx(bw *bitWriter, channels []modularChannel, cfg modu
 				qs = 1
 			}
 		}
-		mi.channels[i] = modularChannel{w: ch.w, h: ch.h, hshift: ch.hshift, vshift: ch.vshift, quantStep: qs, data: cp}
-	}
-	quantActive := false
-	for _, q := range cfg.quantSteps {
-		if q > 1 {
+		if qs > 1 {
 			quantActive = true
-			break
 		}
+		cp := make([]int32, len(ch.data))
+		copy(cp, ch.data)
+		mi.channels[i] = modularChannel{w: ch.w, h: ch.h, hshift: ch.hshift, vshift: ch.vshift, quantStep: qs, data: cp}
 	}
 	var transforms []modularTransform
 	usedPalette := false
-	if cfg.usePalette && !quantActive {
-		if palCh, idxCh, tr, ok := tryForwardPalette(mi.channels, 256); ok {
+	if cfg.usePalette && !quantActive && !cfg.useSqueeze {
+		maxPal := 256
+		if cfg.autoRCT {
+			maxPal = 1024
+		}
+		if palCh, idxCh, tr, ok := tryForwardPalette(mi.channels, maxPal); ok {
 			mi.nbMetaChannels = 1
 			mi.channels = []modularChannel{palCh, idxCh}
 			transforms = append(transforms, tr)
@@ -2644,12 +2869,25 @@ func encodeModularSubstreamEx(bw *bitWriter, channels []modularChannel, cfg modu
 		}
 	}
 	rootCount := len(mi.channels) - mi.nbMetaChannels
-	usedSqueeze := false
-	if cfg.useSqueeze && !usedPalette && len(mi.channels) > mi.nbMetaChannels && (mi.channels[mi.nbMetaChannels].w > 8 || mi.channels[mi.nbMetaChannels].h > 8) {
+	usedSqueeze := cfg.useSqueeze && !usedPalette && len(mi.channels) > mi.nbMetaChannels && (mi.channels[mi.nbMetaChannels].w > 8 || mi.channels[mi.nbMetaChannels].h > 8)
+	if usedSqueeze {
 		applyForwardDefaultSqueeze(mi)
+		if quantActive {
+			applySqueezeBandQuant(mi, rootCount)
+		}
 		transforms = append(transforms, modularTransform{id: modTransformSqueeze})
-		usedSqueeze = true
 	}
+	return mi, transforms, rootCount, usedPalette, usedSqueeze
+}
+
+// encodeModularSubstreamEx 按完整编码配置对通道执行正向变换、预测残差量化及熵编码并写入子流
+// 入参: bw 目标位写入器, channels 待编码Modular通道列表, cfg Modular编码配置
+// 返回: error 编码或写入错误
+func encodeModularSubstreamEx(bw *bitWriter, channels []modularChannel, cfg modularEncodeConfig) error {
+	if len(channels) == 0 {
+		return nil
+	}
+	mi, transforms, rootCount, usedPalette, usedSqueeze := prepareModularForwardTransforms(channels, cfg)
 	return encodeModularChannelsBody(bw, mi, transforms, len(mi.channels), rootCount, usedPalette, usedSqueeze, cfg)
 }
 

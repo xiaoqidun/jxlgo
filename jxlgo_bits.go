@@ -613,6 +613,17 @@ func (bw *bitWriter) writeBytesAligned(b []byte) {
 	bw.data = append(bw.data, b...)
 }
 
+// appendBitWriter 将另一个bitWriter中已写入的全部字节与余位精确拼接到当前位流末尾
+// 入参: src 待拼接的源位流写入器
+func (bw *bitWriter) appendBitWriter(src *bitWriter) {
+	for _, b := range src.data {
+		bw.writeBits(uint64(b), 8)
+	}
+	if src.bits > 0 {
+		bw.writeBits(src.buf, src.bits)
+	}
+}
+
 // bytes 零填充对齐末尾字节并返回底层已写入的字节切片
 // 返回: []byte 完整输出字节切片
 func (bw *bitWriter) bytes() []byte {

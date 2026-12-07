@@ -220,6 +220,16 @@ const (
 	PixelBGRA
 	// PixelCMYK 表示青品黄黑四通道交错布局
 	PixelCMYK
+	// PixelARGB 表示透明度与红绿蓝四通道交错布局
+	PixelARGB
+	// PixelABGR 表示透明度与蓝绿红四通道交错布局
+	PixelABGR
+	// PixelRGBX 表示红绿蓝加填充字节四通道交错布局
+	PixelRGBX
+	// PixelBGRX 表示蓝绿红加填充字节四通道交错布局
+	PixelBGRX
+	// PixelCMYKA 表示青品黄黑加透明度五通道交错布局
+	PixelCMYKA
 )
 
 const (
@@ -227,9 +237,13 @@ const (
 	StreamNeedMoreInput StreamStatus = iota
 	// StreamBasicInfo 表示已解析出图像基础元信息与容器头
 	StreamBasicInfo
+	// StreamPreview 表示已解码出内嵌预览帧画面
+	StreamPreview
 	// StreamProgressive 表示已有可用的渐进低分辨率或部分解码画面
 	StreamProgressive
-	// StreamComplete 表示完整图像已解码就绪
+	// StreamFrame 表示动画流中已有新的一帧可见画面完整解码就绪
+	StreamFrame
+	// StreamComplete 表示完整图像或动画全部帧已解码就绪
 	StreamComplete
 )
 
@@ -444,15 +458,16 @@ type GainMapMetadata struct {
 
 // ColorManagementSystem 定义外部或内置色彩管理系统转换接口，用于处理CLUT或CMYK等复杂ICC配置
 type ColorManagementSystem interface {
-	// Transform将输入通道平面（前numColor个为主色通道）从源色彩配置转换至目标色彩配置
+	// Transform 将输入通道平面（前numColor个为主色通道）从源色彩配置转换至目标色彩配置
 	// 入参: srcCE 源色彩编码, srcICC 源ICC配置字节, dstCE 目标色彩编码, dstICC 目标ICC配置字节, planes 输入通道平面切片, numColor 源主色通道数
 	// 返回: [][]float32 转换后的通道平面切片, bool 是否成功完成色彩转换
 	Transform(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncoding, dstICC []byte, planes [][]float32, numColor int) ([][]float32, bool)
 }
 
 // Info 描述JXL文件或码流的完整元信息
-// Width与Height为应用方向变换后的显示尺寸，CodedWidth与CodedHeight为原始编码尺寸，IntrinsicWidth与IntrinsicHeight为固有显示尺寸
-// ColorEncoding、ICCProfile、ToneMapping与ExtraChannels描述色彩与通道布局，Exif、Exifs、XML、JUMBF、FrameIndex、GainMap与Boxes保留容器元数据
+// Format与Level标识封装格式与容器档次，Width与Height为应用方向变换后的显示尺寸，CodedWidth与CodedHeight为原始编码尺寸，IntrinsicWidth与IntrinsicHeight为固有显示尺寸，Orientation描述EXIF方向
+// BitDepth、Modular16Bit、XYBEncoded、ColorEncoding、ICCProfile、ToneMapping、OpsinInverseMatrix、UpsamplingWeights与ExtraChannels描述色彩、位深与通道布局
+// HavePreview与Preview、HaveAnimation与Animation描述预览与动画时序，Exif、ExifTIFFOffset、Exifs、ExifTIFFOffsets、XML、JUMBF、FrameIndex、GainMap、HasJPEGReconstruct与Boxes保留容器元数据与JPEG重建标识
 type Info struct {
 	Format             Format
 	Level              uint8
@@ -578,7 +593,8 @@ type PatchSpec struct {
 // Format选择裸码流或容器封装（携带元数据或特定选项时自动封装为容器），Lossless、Modular、ModularXYB与ChromaSubsampling控制无损、Modular及色彩编码模式
 // Distance、AlphaDistance、Quality与Effort调节压缩质量与算力，Progressive、ProgressiveDC、UseLFFrame、CenterFirst与CenterPoint控制渐进解码与中心优先顺序
 // GroupSize、GroupSizeShift、Upsampling、ECUpsampling、AlreadyDownsampled、UpsamplingMode与UpsamplingWeights设置分组与上采样，DiscardInvisible与PremultiplyAlpha控制透明通道预处理
-// ColorEncoding、ICCProfile、ToneMapping、Preview、Splines与Patches配置色彩与编码特性，Level、Exif、Exifs、ExifTIFFOffset、ExifTIFFOffsets、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、BrotliEffort、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，Workers与Limits限制并发和资源上限
+// BitDepth、Orientation、IntrinsicWidth与IntrinsicHeight指定位深、显示方向与固有尺寸，ColorEncoding、ICCProfile、ToneMapping、OpsinInverseMatrix、RestorationFilter、Preview、Splines、Patches、PhotonNoiseISO与NoiseLUT配置色彩、滤波与合成特性
+// Level、Exif、Exifs、ExifTIFFOffset、ExifTIFFOffsets、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、BrotliEffort、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，Workers与Limits限制并发和资源上限
 type EncodeOptions struct {
 	Format                Format
 	Lossless              bool
@@ -649,7 +665,7 @@ type JPEGTranscodeOptions struct {
 	Limits                Limits
 }
 
-// Frame 表示动画或多图层图像中的单帧数据、时序与混合配置
+// Frame 表示动画或多图层图像中的单帧数据、时序、混合与单帧编码覆盖配置
 type Frame struct {
 	Raster          *Raster
 	Image           image.Image
@@ -661,6 +677,7 @@ type Frame struct {
 	SaveAsReference uint8
 	X0              int
 	Y0              int
+	Options         *EncodeOptions
 }
 
 // Animation 表示完整的多帧JXL动画序列

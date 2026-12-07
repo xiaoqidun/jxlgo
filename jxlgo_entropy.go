@@ -54,34 +54,25 @@ var (
 		{-6, 7}, {7, 6}, {-7, 6}, {8, 5}, {7, 7}, {-7, 7}, {8, 6}, {8, 7},
 	}
 
+	ansLogCountCodes = [14]struct {
+		code uint8
+		bits uint8
+	}{
+		{0b10001, 5}, {0b1011, 4}, {0b1111, 4}, {0b0011, 4},
+		{0b1001, 4}, {0b0111, 4}, {0b100, 3}, {0b010, 3},
+		{0b101, 3}, {0b110, 3}, {0b000, 3}, {0b100001, 6},
+		{0b0000001, 7}, {0b1000001, 7},
+	}
+
 	ansLogCountLUT = func() [128]struct {
 		sym  uint8
 		bits uint8
 	} {
-		codes := [14]struct {
-			code uint8
-			bits uint8
-		}{
-			{0b10001, 5},
-			{0b1011, 4},
-			{0b1111, 4},
-			{0b0011, 4},
-			{0b1001, 4},
-			{0b0111, 4},
-			{0b100, 3},
-			{0b010, 3},
-			{0b101, 3},
-			{0b110, 3},
-			{0b000, 3},
-			{0b100001, 6},
-			{0b0000001, 7},
-			{0b1000001, 7},
-		}
 		var lut [128]struct {
 			sym  uint8
 			bits uint8
 		}
-		for s, c := range codes {
+		for s, c := range ansLogCountCodes {
 			step := 1 << c.bits
 			for i := int(c.code); i < 128; i += step {
 				lut[i].sym = uint8(s)
@@ -326,14 +317,8 @@ func buildHuffTable(lengths []uint8, singleSym int) (huffTable, error) {
 		code = (code + blCount[b-1]) << 1
 		nextCode[b] = code
 	}
-	if code+(blCount[15]) != (1 << 15) {
-		var space uint32 = 1 << 15
-		for b := 1; b <= 15; b++ {
-			space -= blCount[b] << (15 - b)
-		}
-		if space != 0 {
-			return ht, formatErr("entropy", "incomplete or oversubscribed huffman code")
-		}
+	if code+blCount[15] != (1 << 15) {
+		return ht, formatErr("entropy", "incomplete or oversubscribed huffman code")
 	}
 	if maxBits > huffRootBits {
 		ht.subBits = make([]uint8, huffRootSize)
@@ -1590,15 +1575,6 @@ func writePrefixCode(bw *bitWriter, lengths []uint8, alphabetSize int) {
 			nonZeroCL++
 		}
 	}
-	if nonZeroCL == 0 {
-		for sym, f := range clFreqs {
-			if f > 0 {
-				clLengths[sym] = 1
-				nonZeroCL = 1
-				break
-			}
-		}
-	}
 	bw.writeBits(0, 2)
 	clCodeBits := [6]struct {
 		code uint8
@@ -1803,23 +1779,11 @@ func writeANSDistribution(bw *bitWriter, counts []uint32, alphabetSize int) {
 		bw.writeBits(uint64(counts[v1]), 12)
 		return
 	}
-	if alphabetSize < 3 {
-		alphabetSize = 3
-	}
 	bw.writeBool(false)
 	bw.writeBool(false)
 	bw.writeBits(0b111, 3)
 	bw.writeBits(5, 3)
 	writeU8ANS(bw, uint32(alphabetSize-3))
-	logCodes := [14]struct {
-		code uint8
-		bits uint8
-	}{
-		{0b10001, 5}, {0b1011, 4}, {0b1111, 4}, {0b0011, 4},
-		{0b1001, 4}, {0b0111, 4}, {0b100, 3}, {0b010, 3},
-		{0b101, 3}, {0b110, 3}, {0b000, 3}, {0b100001, 6},
-		{0b0000001, 7}, {0b1000001, 7},
-	}
 	logcounts := make([]int, alphabetSize)
 	omitLog := -1
 	omitPos := 0
@@ -1837,7 +1801,7 @@ func writeANSDistribution(bw *bitWriter, counts []uint32, alphabetSize int) {
 	}
 	for i := range alphabetSize {
 		lc := logcounts[i]
-		bw.writeBits(uint64(logCodes[lc].code), int(logCodes[lc].bits))
+		bw.writeBits(uint64(ansLogCountCodes[lc].code), int(ansLogCountCodes[lc].bits))
 	}
 	for i := range alphabetSize {
 		if i == omitPos {
@@ -2387,4 +2351,147 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 		bw.writeBits(uint64(stack[i].val), int(stack[i].bits))
 	}
 	return nil
+}
+
+// clusterHistograms 基于香农熵与分布头开销增量对初始聚类执行贪心合并以压缩熵流体积
+// 入参: clusters 初始上下文到聚类映射表, streams 参与联合统计的令牌流集合, cfg 混合无符号整数配置, maxClusters 目标最大聚类数
+// 返回: []uint8 合并重编号后的上下文聚类映射表, int 合并后的活跃聚类总数
+func clusterHistograms(clusters []uint8, streams [][]entropyToken, cfg hybridUintConfig, maxClusters int) ([]uint8, int) {
+	if maxClusters < 1 {
+		maxClusters = 1
+	}
+	if maxClusters > 255 {
+		maxClusters = 255
+	}
+	used := make([]bool, 256)
+	for _, st := range streams {
+		for _, t := range st {
+			if int(t.ctx) < len(clusters) {
+				used[clusters[t.ctx]] = true
+			}
+		}
+	}
+	var initRemap [256]uint8
+	k := 0
+	for c := range 256 {
+		if used[c] {
+			initRemap[c] = uint8(k)
+			k++
+		}
+	}
+	if k <= 1 {
+		return make([]uint8, len(clusters)), 1
+	}
+	const bins = 256
+	hists := make([][]uint64, k)
+	totals := make([]uint64, k)
+	for i := range k {
+		hists[i] = make([]uint64, bins)
+	}
+	for _, st := range streams {
+		for _, t := range st {
+			if int(t.ctx) >= len(clusters) {
+				continue
+			}
+			c := initRemap[clusters[t.ctx]]
+			tok, _, _ := encodeHybridUintToken(cfg, t.val)
+			b := int(tok)
+			if b >= bins {
+				b = bins - 1
+			}
+			hists[c][b]++
+			totals[c]++
+		}
+	}
+	histCost := func(h []uint64, tot uint64) float64 {
+		if tot == 0 {
+			return 0
+		}
+		var entropy float64
+		nonZero := 0
+		lastSym := 0
+		for i, f := range h {
+			if f > 0 {
+				nonZero++
+				lastSym = i
+				ff := float64(f)
+				entropy -= ff * math.Log2(ff)
+			}
+		}
+		ft := float64(tot)
+		entropy += ft * math.Log2(ft)
+		var hdr float64
+		switch {
+		case nonZero <= 1:
+			hdr = 10.0
+		case nonZero == 2:
+			hdr = 28.0
+		default:
+			hdr = 20.0 + 5.5*float64(lastSym+1) + 2.5*float64(nonZero)
+		}
+		return entropy + hdr
+	}
+	costs := make([]float64, k)
+	active := make([]bool, k)
+	parent := make([]int, k)
+	for i := range k {
+		costs[i] = histCost(hists[i], totals[i])
+		active[i] = true
+		parent[i] = i
+	}
+	merged := make([]uint64, bins)
+	activeCount := k
+	for activeCount > 1 {
+		bestI, bestJ := -1, -1
+		bestDelta := math.MaxFloat64
+		for i := range k {
+			if !active[i] {
+				continue
+			}
+			for j := i + 1; j < k; j++ {
+				if !active[j] {
+					continue
+				}
+				for b := range bins {
+					merged[b] = hists[i][b] + hists[j][b]
+				}
+				delta := histCost(merged, totals[i]+totals[j]) - costs[i] - costs[j]
+				if delta < bestDelta {
+					bestDelta = delta
+					bestI = i
+					bestJ = j
+				}
+			}
+		}
+		if bestI < 0 || (activeCount <= maxClusters && bestDelta >= 0) {
+			break
+		}
+		for b := range bins {
+			hists[bestI][b] += hists[bestJ][b]
+		}
+		totals[bestI] += totals[bestJ]
+		costs[bestI] = histCost(hists[bestI], totals[bestI])
+		active[bestJ] = false
+		for m := range k {
+			if parent[m] == bestJ {
+				parent[m] = bestI
+			}
+		}
+		activeCount--
+	}
+	finalID := make([]uint8, k)
+	nextID := uint8(0)
+	for i := range k {
+		if active[i] {
+			finalID[i] = nextID
+			nextID++
+		}
+	}
+	out := make([]uint8, len(clusters))
+	for i, c := range clusters {
+		if used[c] {
+			out[i] = finalID[parent[initRemap[c]]]
+		}
+	}
+	return out, int(nextID)
 }

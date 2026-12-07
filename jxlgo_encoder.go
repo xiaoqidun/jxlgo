@@ -51,8 +51,8 @@ func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *Encode
 	if w == nil || raster == nil {
 		return formatErr("encoder", "nil writer or raster")
 	}
-	if raster.Width <= 0 || raster.Height <= 0 {
-		return formatErr("encoder", "invalid raster dimensions")
+	if err := validateRasterForEncode(raster); err != nil {
+		return err
 	}
 	var o EncodeOptions
 	if opts != nil {
@@ -68,7 +68,7 @@ func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *Encode
 		return err
 	}
 	totalCh := uint64(raster.ColorChannels + len(raster.ExtraChannels))
-	if err := checkLimitsMemory(o.Limits, limW*limH*totalCh*4, "encoder raster buffer"); err != nil {
+	if err := checkCanvasMemoryLimit(o.Limits, limW, limH, totalCh, "encoder raster buffer"); err != nil {
 		return err
 	}
 	raster = prepareRasterForEncode(raster, o)
@@ -115,6 +115,7 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 	}
 	rasters := make([]*Raster, len(anim.Frames))
 	var protoAlpha *ExtraChannelInfo
+	protoAlphaIdx := -1
 	for i, f := range anim.Frames {
 		if f.Raster != nil {
 			rasters[i] = f.Raster
@@ -127,12 +128,13 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 		} else {
 			return formatErrf("encoder", "frame %d has neither Raster nor Image", i)
 		}
-		if rasters[i].Width <= 0 || rasters[i].Height <= 0 {
-			return formatErrf("encoder", "frame %d has invalid dimensions", i)
+		if err := validateRasterForEncode(rasters[i]); err != nil {
+			return err
 		}
 		if ai := rasters[i].AlphaIndex(); ai >= 0 && protoAlpha == nil {
 			ec := rasters[i].ExtraChannels[ai]
 			protoAlpha = &ec
+			protoAlphaIdx = ai
 		}
 	}
 	if protoAlpha != nil {
@@ -140,30 +142,7 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			if r.AlphaIndex() >= 0 {
 				continue
 			}
-			cp := r.Clone()
-			ec := *protoAlpha
-			if ec.BitDepth.BitsPerSample == 0 {
-				ec.BitDepth = cp.BitDepth
-				if ec.BitDepth.BitsPerSample == 0 {
-					ec.BitDepth.BitsPerSample = 8
-				}
-			}
-			nPix := cp.Width * cp.Height
-			ap := make([]float32, nPix)
-			for k := range nPix {
-				ap[k] = 1.0
-			}
-			cp.ExtraChannels = append(cp.ExtraChannels, ec)
-			cp.Planes = append(cp.Planes, ap)
-			if len(cp.IntPlanes) == cp.ColorChannels+len(cp.ExtraChannels)-1 && !ec.BitDepth.FloatSample {
-				ai := make([]int32, nPix)
-				maxVal := floatToModularInt(1.0, ec.BitDepth)
-				for k := range nPix {
-					ai[k] = maxVal
-				}
-				cp.IntPlanes = append(cp.IntPlanes, ai)
-			}
-			rasters[i] = cp
+			rasters[i] = insertOpaqueAlpha(r, protoAlphaIdx, *protoAlpha, r.BitDepth)
 		}
 	}
 	for i := 1; i < len(rasters); i++ {
@@ -176,25 +155,27 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			}
 		}
 	}
+	frameOpts := make([]EncodeOptions, len(anim.Frames))
 	for i, r := range rasters {
-		rasters[i] = prepareRasterForEncode(r, o)
+		frameOpts[i] = mergeFrameEncodeOptions(o, anim.Frames[i].Options)
+		rasters[i] = prepareRasterForEncode(r, frameOpts[i])
 	}
 	canvasW := anim.Info.Width
 	canvasH := anim.Info.Height
-	up := resolveUpsampling(o.Upsampling)
 	if canvasW <= 0 || canvasH <= 0 {
+		up0 := resolveUpsampling(frameOpts[0].Upsampling)
 		canvasW = rasters[0].Width
 		canvasH = rasters[0].Height
-		if o.AlreadyDownsampled && up > 1 {
-			canvasW *= int(up)
-			canvasH *= int(up)
+		if frameOpts[0].AlreadyDownsampled && up0 > 1 {
+			canvasW *= int(up0)
+			canvasH *= int(up0)
 		}
 	}
 	if err := checkLimitsPixels(o.Limits, uint64(canvasW), uint64(canvasH)); err != nil {
 		return err
 	}
 	totalCh := uint64(rasters[0].ColorChannels + len(rasters[0].ExtraChannels))
-	if err := checkLimitsMemory(o.Limits, uint64(canvasW)*uint64(canvasH)*totalCh*4, "encoder animation canvas"); err != nil {
+	if err := checkCanvasMemoryLimit(o.Limits, uint64(canvasW), uint64(canvasH), totalCh, "encoder animation canvas"); err != nil {
 		return err
 	}
 	useModular := shouldUseModular(rasters[0], o)
@@ -294,10 +275,11 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			savedSlot[f.SaveAsReference] = true
 		}
 		r := rasters[i]
+		foUp := resolveUpsampling(frameOpts[i].Upsampling)
 		effW, effH := r.Width, r.Height
-		if o.AlreadyDownsampled && up > 1 {
-			effW *= int(up)
-			effH *= int(up)
+		if frameOpts[i].AlreadyDownsampled && foUp > 1 {
+			effW *= int(foUp)
+			effH *= int(foUp)
 		}
 		frameCrop[i] = f.X0 != 0 || f.Y0 != 0 || effW != canvasW || effH != canvasH
 		bi, err := resolveBlend(i, f.Blend)
@@ -368,33 +350,54 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 		haveCrop := frameCrop[i]
 		blend := frameBlend[i]
 		saveRef := frameSaveRef[i]
-		fh := buildFrameHeaderForRaster(r, hdr, o, useModular, isLast, f.Duration, f.Timecode, f.Name, blend, haveCrop, int32(f.X0), int32(f.Y0), saveRef)
+		fo := frameOpts[i]
+		frameUseModular := resolveFrameUseModular(r, fo, hdr, useModular)
+		fh := buildFrameHeaderForRaster(r, hdr, fo, frameUseModular, isLast, f.Duration, f.Timecode, f.Name, blend, haveCrop, int32(f.X0), int32(f.Y0), saveRef)
 		if len(frameECBlend[i]) > 0 {
 			fh.ecBlendingInfo = frameECBlend[i]
 		}
-		var feat *frameFeaturesEncode
-		if hdr.xybEncoded && (o.NoiseLUT != nil || o.PhotonNoiseISO > 0) {
-			var np noiseParams
-			if o.NoiseLUT != nil {
-				np.lut = *o.NoiseLUT
-			} else {
-				np.lut = noiseLUTFromISO(o.PhotonNoiseISO)
+		patchSlot := uint8(0)
+		if len(fo.Patches) > 0 {
+			var usedSlots [4]bool
+			for j := i; j < nFrames; j++ {
+				if frameCrop[j] || frameBlend[j].Mode != BlendReplace {
+					usedSlots[frameBlend[j].Source] = true
+				}
+				for _, eb := range frameECBlend[j] {
+					if frameCrop[j] || eb.Mode != BlendReplace {
+						usedSlots[eb.Source] = true
+					}
+				}
 			}
-			feat = &frameFeaturesEncode{noise: &np}
-			fh.flags |= FlagNoise
+			if usedSlots[0] {
+				for _, cand := range [3]uint8{3, 2, 1} {
+					if !usedSlots[cand] {
+						patchSlot = cand
+						break
+					}
+				}
+			}
+		}
+		atlas, feat, err := buildFeaturesForMainFrame(fo, hdr, fh, patchSlot)
+		if err != nil {
+			return err
+		}
+		if atlas != nil {
+			if err := writePatchRefFrame(ctx, bw, atlas, hdr, frameUseModular, fo, patchSlot); err != nil {
+				return err
+			}
 		}
 		var sections [][]byte
-		var err error
-		if useModular {
-			chans, mcfg := buildModularChannelsAndConfig(r, hdr, fh, o)
-			sections, err = encodeModularFrameSections(ctx, chans, mcfg, fh, hdr, feat, o.Workers)
+		if frameUseModular {
+			chans, mcfg := buildModularChannelsAndConfig(r, hdr, fh, fo)
+			sections, err = encodeModularFrameSections(ctx, chans, mcfg, fh, hdr, feat, fo.Workers)
 		} else {
-			sections, _, err = encodeVarDCTFrameData(ctx, r, hdr, fh, o, feat)
+			sections, _, err = encodeVarDCTFrameData(ctx, r, hdr, fh, fo, feat)
 		}
 		if err != nil {
 			return err
 		}
-		if err := writeFrameWithSections(bw, fh, hdr, sections, o.CenterFirst, o.CenterPoint); err != nil {
+		if err := writeFrameWithSections(bw, fh, hdr, sections, fo.CenterFirst, fo.CenterPoint); err != nil {
 			return err
 		}
 		if o.IncludeIndex && hdr.haveAnimation {
@@ -430,6 +433,132 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 	return writeEncodedOutput(w, bw.bytes(), hdr, fi, o)
 }
 
+// DistanceFromQuality 按libjxl标准质量曲线将0至100质量分换算为Butteraugli目标失真距离
+// 入参: quality 目标质量分（100表示无损距离0，90对应约1.0，低于30按二次曲线增长）
+// 返回: float32 对应的Butteraugli失真距离
+func DistanceFromQuality(quality float32) float32 {
+	q := float64(quality)
+	if math.IsNaN(q) {
+		return 1.0
+	}
+	if q >= 100 {
+		return 0
+	}
+	if q < 0 {
+		q = 0
+	}
+	if q >= 30 {
+		return float32(0.1 + (100.0-q)*0.09)
+	}
+	return float32(53.0/3000.0*q*q - 23.0/20.0*q + 25.0)
+}
+
+// mergeFrameEncodeOptions 将单帧可选编码覆盖配置合并到动画基础编码选项中
+// 入参: base 动画基础编码选项, override 单帧覆盖编码选项（可为nil）
+// 返回: EncodeOptions 合并后的该帧生效编码选项
+func mergeFrameEncodeOptions(base EncodeOptions, override *EncodeOptions) EncodeOptions {
+	if override == nil {
+		return base
+	}
+	res := base
+	if override.Distance > 0 {
+		res.Distance = override.Distance
+		res.Quality = 0
+		res.Lossless = false
+	} else if override.Quality > 0 {
+		res.Quality = override.Quality
+		res.Distance = 0
+		res.Lossless = override.Quality >= 100
+	}
+	if override.Lossless {
+		res.Lossless = true
+		res.Modular = true
+		res.Distance = 0
+	}
+	if override.Modular {
+		res.Modular = true
+	}
+	if override.ModularXYB {
+		res.ModularXYB = true
+	}
+	if override.AlphaDistance > 0 {
+		res.AlphaDistance = override.AlphaDistance
+	}
+	if override.Effort > 0 {
+		res.Effort = override.Effort
+	}
+	if override.Progressive {
+		res.Progressive = true
+	}
+	if override.GroupSize > 0 {
+		res.GroupSize = override.GroupSize
+	}
+	if override.GroupSizeShift > 0 {
+		res.GroupSizeShift = override.GroupSizeShift
+	}
+	if override.Upsampling > 0 {
+		res.Upsampling = override.Upsampling
+	}
+	if len(override.ECUpsampling) > 0 {
+		res.ECUpsampling = override.ECUpsampling
+	}
+	if override.AlreadyDownsampled {
+		res.AlreadyDownsampled = true
+	}
+	if override.DiscardInvisible {
+		res.DiscardInvisible = true
+	}
+	if override.PremultiplyAlpha {
+		res.PremultiplyAlpha = true
+	}
+	if override.RestorationFilter != nil {
+		res.RestorationFilter = override.RestorationFilter
+	}
+	if override.CenterFirst {
+		res.CenterFirst = true
+	}
+	if override.CenterPoint != nil {
+		res.CenterPoint = override.CenterPoint
+	}
+	if override.PhotonNoiseISO > 0 {
+		res.PhotonNoiseISO = override.PhotonNoiseISO
+	}
+	if override.NoiseLUT != nil {
+		res.NoiseLUT = override.NoiseLUT
+	}
+	if len(override.Splines) > 0 {
+		res.Splines = override.Splines
+	}
+	if len(override.Patches) > 0 {
+		res.Patches = override.Patches
+	}
+	return res
+}
+
+// resolveFrameUseModular 在既定码流头XYB约束下判定动画单帧应采用Modular还是VarDCT编码模式
+// 入参: r 单帧光栅图像, fo 单帧生效编码选项, hdr 码流头配置, baseModular 动画默认Modular标志
+// 返回: bool 该帧是否应采用Modular编码模式
+func resolveFrameUseModular(r *Raster, fo EncodeOptions, hdr *codestreamHeader, baseModular bool) bool {
+	if !hdr.xybEncoded && fo.ChromaSubsampling == ChromaSubsamplingNone {
+		return true
+	}
+	if fo.Lossless || fo.Modular || fo.ModularXYB || (fo.Quality >= 100 && fo.Distance == 0) {
+		return true
+	}
+	if fo.Distance > 0 || (fo.Quality > 0 && fo.Quality < 100) {
+		if r.ColorChannels != 1 && r.ColorChannels != 3 {
+			return true
+		}
+		for _, ec := range r.ExtraChannels {
+			if ec.Type == ExtraChannelBlack {
+				return true
+			}
+		}
+		return false
+	}
+	return baseModular
+}
+
 // prepareRasterForEncode 按编码选项对输入光栅执行强制预乘Alpha与透明像素隐藏色平滑预处理
 // 入参: raster 原始输入光栅图像, opts 编码选项
 // 返回: *Raster 预处理后的光栅图像（无需修改时直接返回原指针）
@@ -446,9 +575,17 @@ func prepareRasterForEncode(raster *Raster, opts EncodeOptions) *Raster {
 	cp := raster.Clone()
 	cp.IntPlanes = nil
 	aPlane := cp.Planes[cp.ColorChannels+ai]
+	bi := cp.BlackIndex()
+	targetChs := make([]int, 0, cp.ColorChannels+1)
+	for c := range cp.ColorChannels {
+		targetChs = append(targetChs, c)
+	}
+	if bi >= 0 && cp.ColorChannels+bi < len(cp.Planes) {
+		targetChs = append(targetChs, cp.ColorChannels+bi)
+	}
 	w, h := cp.Width, cp.Height
 	if needPremul {
-		for c := range cp.ColorChannels {
+		for _, c := range targetChs {
 			p := cp.Planes[c]
 			for i := range p {
 				p[i] *= float32(clamp01(float64(aPlane[i])))
@@ -457,7 +594,7 @@ func prepareRasterForEncode(raster *Raster, opts EncodeOptions) *Raster {
 		cp.ExtraChannels[ai].AlphaAssociated = true
 	}
 	if needDiscard {
-		for c := range cp.ColorChannels {
+		for _, c := range targetChs {
 			p := cp.Planes[c]
 			for y := range h {
 				row := y * w
@@ -710,6 +847,16 @@ func buildCodestreamHeaderFromRaster(raster *Raster, opts EncodeOptions, xyb boo
 	tm := ToneMapping{IntensityTarget: 255.0}
 	if opts.ToneMapping != nil {
 		tm = *opts.ToneMapping
+	} else if raster.ToneMapping != (ToneMapping{}) {
+		tm = raster.ToneMapping
+	}
+	if tm.IntensityTarget == 0 {
+		tm.IntensityTarget = 255.0
+	}
+	if tm.IntensityTarget != 255.0 || tm.MinNits != 0 || tm.RelativeToMax || tm.LinearBelow != 0 {
+		tm.IntensityTarget = f16ToF32(f32ToF16(tm.IntensityTarget))
+		tm.MinNits = f16ToF32(f32ToF16(tm.MinNits))
+		tm.LinearBelow = f16ToF32(f32ToF16(tm.LinearBelow))
 	}
 	ori := opts.Orientation
 	if ori == 0 {
@@ -718,9 +865,24 @@ func buildCodestreamHeaderFromRaster(raster *Raster, opts EncodeOptions, xyb boo
 	om := defaultOpsinInverseMatrix
 	if opts.OpsinInverseMatrix != nil {
 		om = *opts.OpsinInverseMatrix
+	} else if raster.OpsinInverseMatrix != (OpsinInverseMatrix{}) {
+		om = raster.OpsinInverseMatrix
+	}
+	if xyb && om != defaultOpsinInverseMatrix {
+		for i := range 9 {
+			om.Matrix[i] = f16ToF32(f32ToF16(om.Matrix[i]))
+		}
+		for i := range 3 {
+			om.OpsinBias[i] = f16ToF32(f32ToF16(om.OpsinBias[i]))
+			om.QuantBias[i] = f16ToF32(f32ToF16(om.QuantBias[i]))
+		}
+		om.QuantBiasNumerator = f16ToF32(f32ToF16(om.QuantBiasNumerator))
 	}
 	mod16 := true
 	if !xyb && (bd.FloatSample || bd.BitsPerSample > 12 || opts.Progressive) {
+		mod16 = false
+	}
+	if xyb && opts.ModularXYB && isHDRTransfer(ce) {
 		mod16 = false
 	}
 	for _, ec := range raster.ExtraChannels {
@@ -867,7 +1029,7 @@ func buildFrameHeaderForRaster(
 		}
 		codedW, codedH := fh.codedSize()
 		gd := fh.groupDim()
-		if opts.Progressive && !hdr.bitDepth.FloatSample && (codedW > gd || codedH > gd) {
+		if opts.Progressive && !hasWideOrFloatBitDepth(hdr) && (codedW > gd || codedH > gd) {
 			fh.passes = PassesInfo{
 				NumPasses:  3,
 				NumDS:      2,
@@ -901,19 +1063,12 @@ func buildFrameHeaderForRaster(
 		}
 	}
 	if opts.Progressive {
-		if len(hdr.extraChannels) == 0 {
-			fh.passes = PassesInfo{
-				NumPasses:  3,
-				NumDS:      1,
-				Shift:      []uint8{0, 1, 0},
-				Downsample: []uint32{2},
-				LastPass:   []uint32{0},
-			}
-		} else {
-			fh.passes = PassesInfo{
-				NumPasses: 3,
-				Shift:     []uint8{2, 1, 0},
-			}
+		fh.passes = PassesInfo{
+			NumPasses:  3,
+			NumDS:      1,
+			Shift:      []uint8{0, 1, 0},
+			Downsample: []uint32{2},
+			LastPass:   []uint32{0},
 		}
 	}
 	return fh
@@ -964,19 +1119,23 @@ func downsampleRasterColor(src *Raster, factor int) *Raster {
 }
 
 // rasterToModularChannels 按主色彩与各扩展通道独立上采样倍率将光栅图像转换为Modular整数通道列表
-// 入参: raster 源光栅图像, bd 主色彩通道位深, hdrEC 码流头扩展通道元数据列表, colorUp 主色彩上采样倍率, ecUp 各扩展通道独立上采样倍率列表, alreadyDownsampled 输入主色彩是否已预先下采样
+// 入参: raster 源光栅图像, bd 主色彩通道位深, hdrEC 码流头扩展通道元数据列表, colorUp 主色彩上采样倍率, ecUp 各扩展通道独立上采样倍率列表, alreadyDownsampled 输入主色彩是否已预先下采样, skipColor 为真时跳过主色彩通道仅转换扩展通道
 // 返回: []modularChannel 转换后的Modular通道切片
-func rasterToModularChannels(raster *Raster, bd BitDepth, hdrEC []ExtraChannelInfo, colorUp uint32, ecUp []uint32, alreadyDownsampled bool) []modularChannel {
+func rasterToModularChannels(raster *Raster, bd BitDepth, hdrEC []ExtraChannelInfo, colorUp uint32, ecUp []uint32, alreadyDownsampled, skipColor bool) []modularChannel {
 	w, h := raster.Width, raster.Height
+	startC := 0
+	if skipColor {
+		startC = raster.ColorChannels
+	}
 	totalCh := raster.ColorChannels + len(raster.ExtraChannels)
-	chans := make([]modularChannel, totalCh)
+	chans := make([]modularChannel, totalCh-startC)
 	baseSrcBD := raster.BitDepth
 	if baseSrcBD.BitsPerSample == 0 {
 		baseSrcBD.BitsPerSample = 8
 	}
 	colorUpNorm := resolveUpsampling(colorUp)
 	colorShift := bits.TrailingZeros32(colorUpNorm)
-	for c := range totalCh {
+	for c := startC; c < totalCh; c++ {
 		chBD := bd
 		srcBD := baseSrcBD
 		totalShift := colorShift
@@ -1044,7 +1203,7 @@ func rasterToModularChannels(raster *Raster, bd BitDepth, hdrEC []ExtraChannelIn
 				}
 			}
 		}
-		chans[c] = modularChannel{w: cw, h: chh, hshift: relShift, vshift: relShift, data: data}
+		chans[c-startC] = modularChannel{w: cw, h: chh, hshift: relShift, vshift: relShift, data: data}
 	}
 	return chans
 }
@@ -1100,13 +1259,7 @@ func buildModularEncodeConfig(raster *Raster, hdr *codestreamHeader, opts Encode
 		effort = 7
 	}
 	isFloat := hdr.bitDepth.FloatSample
-	hasWideOrFloat := isFloat || hdr.bitDepth.BitsPerSample >= 31
-	for _, ec := range hdr.extraChannels {
-		if ec.BitDepth.FloatSample || ec.BitDepth.BitsPerSample >= 31 {
-			hasWideOrFloat = true
-			break
-		}
-	}
+	hasWideOrFloat := hasWideOrFloatBitDepth(hdr)
 	lossy := !opts.Lossless && (opts.Distance > 0 || (opts.Quality > 0 && opts.Quality < 100))
 	totalCh := raster.ColorChannels + len(raster.ExtraChannels)
 	qSteps := make([]int32, totalCh)
@@ -1123,12 +1276,13 @@ func buildModularEncodeConfig(raster *Raster, hdr *codestreamHeader, opts Encode
 	for i, q := range extraQ {
 		qSteps[raster.ColorChannels+i] = q
 	}
+	useSqueeze := (opts.Progressive || (lossy && effort >= 5 && (raster.Width > 8 || raster.Height > 8))) && !hasWideOrFloat
 	cfg := modularEncodeConfig{
 		useRCT:         raster.ColorChannels == 3 && !hasWideOrFloat,
 		autoRCT:        !hasWideOrFloat && effort >= 7,
 		usePalette:     !lossy && !hasWideOrFloat && !opts.Progressive && effort >= 5,
-		useSqueeze:     opts.Progressive && !hasWideOrFloat,
-		useWP:          !hasWideOrFloat && !opts.Progressive && effort >= 6,
+		useSqueeze:     useSqueeze,
+		useWP:          !hasWideOrFloat && !useSqueeze && effort >= 6,
 		useMultiLeafMA: !hasWideOrFloat && effort >= 5,
 		useLZ77:        effort >= 6,
 		predictor:      5,
@@ -1177,153 +1331,60 @@ func encodeModularFrameSections(
 	}
 	numSections := 2 + numLFGroups + numGroups*np
 	sections := make([][]byte, numSections)
-	lfgBW := newBitWriter(256)
-	if err := writeFrameGlobalFeatures(lfgBW, fh, hdr, feat, 0.0, 1.0); err != nil {
-		return nil, err
-	}
-	lfgBW.writeBool(true)
-	lfgBW.writeBool(false)
-	remChans := make([]modularChannel, len(channels))
-	for i, ch := range channels {
-		qs := ch.quantStep
-		if qs <= 0 {
-			if i < len(cfg.quantSteps) && cfg.quantSteps[i] > 0 {
-				qs = cfg.quantSteps[i]
-			} else {
-				qs = 1
-			}
-		}
-		remChans[i] = modularChannel{w: ch.w, h: ch.h, hshift: ch.hshift, vshift: ch.vshift, quantStep: qs, data: ch.data}
-	}
-	globalSqueeze := cfg.useSqueeze && len(remChans) > 0 && (remChans[0].w > 8 || remChans[0].h > 8)
-	if globalSqueeze {
-		gmi := &modularImage{
-			channels: make([]modularChannel, len(remChans)),
-			wp:       defaultWPParams(),
-		}
-		for i, ch := range remChans {
-			cp := make([]int32, len(ch.data))
-			copy(cp, ch.data)
-			gmi.channels[i] = modularChannel{w: ch.w, h: ch.h, hshift: ch.hshift, vshift: ch.vshift, quantStep: ch.quantStep, data: cp}
-		}
-		var transforms []modularTransform
-		if cfg.useRCT {
-			if tr, ok := applyForwardRCT(gmi, cfg.autoRCT); ok {
-				transforms = append(transforms, tr)
-			}
-		}
-		rootCount := len(gmi.channels)
-		applyForwardDefaultSqueeze(gmi)
-		transforms = append(transforms, modularTransform{id: modTransformSqueeze})
-		globalCount := 0
-		for i := range gmi.channels {
-			if gmi.channels[i].w > gd || gmi.channels[i].h > gd {
-				break
-			}
-			globalCount++
-		}
-		if err := encodeModularChannelsBody(lfgBW, gmi, transforms, globalCount, rootCount, false, true, cfg); err != nil {
-			return nil, err
-		}
-		remChans = gmi.channels[globalCount:]
-	} else {
-		globalCount := 0
-		for i := range remChans {
-			if remChans[i].w > gd || remChans[i].h > gd {
-				break
-			}
-			globalCount++
-		}
-		if globalCount > 0 {
-			gmi := &modularImage{
-				channels: make([]modularChannel, globalCount),
-				wp:       defaultWPParams(),
-			}
-			gQuant := make([]int32, globalCount)
-			for i := range globalCount {
-				cp := make([]int32, len(remChans[i].data))
-				copy(cp, remChans[i].data)
-				gmi.channels[i] = modularChannel{w: remChans[i].w, h: remChans[i].h, hshift: remChans[i].hshift, vshift: remChans[i].vshift, quantStep: remChans[i].quantStep, data: cp}
-				gQuant[i] = remChans[i].quantStep
-			}
-			gCfg := cfg
-			gCfg.useRCT = false
-			gCfg.usePalette = false
-			gCfg.useSqueeze = false
-			gCfg.quantSteps = gQuant
-			if err := encodeModularChannelsBody(lfgBW, gmi, nil, globalCount, globalCount, false, false, gCfg); err != nil {
-				return nil, err
-			}
-			remChans = remChans[globalCount:]
-		} else if err := encodeModularChannelsBody(lfgBW, nil, nil, 0, 0, false, false, cfg); err != nil {
-			return nil, err
-		}
-	}
-	sections[0] = lfgBW.bytes()
-	chanQuant := func(ci int) int32 {
-		if ci < len(remChans) && remChans[ci].quantStep > 0 {
-			return remChans[ci].quantStep
-		}
-		return 1
-	}
-	hasLFChans := false
-	for _, ch := range remChans {
-		if ch.hshift >= 3 && ch.vshift >= 3 {
-			hasLFChans = true
+	gmi, globalTransforms, rootCount, usedPalette, globalSqueeze := prepareModularForwardTransforms(channels, cfg)
+	globalCount := 0
+	for i := range gmi.channels {
+		if i >= gmi.nbMetaChannels && (gmi.channels[i].w > gd || gmi.channels[i].h > gd) {
 			break
 		}
+		globalCount++
 	}
-	if hasLFChans {
-		if err := runWorkers(ctx, workers, numLFGroups, func(_ context.Context, lfg int) error {
-			gx := lfg % lfx
-			gy := lfg / lfx
-			x0 := gx * lfgd
-			y0 := gy * lfgd
-			gw := min(lfgd, w-x0)
-			gh := min(lfgd, h-y0)
-			var sub []modularChannel
-			var subQ []int32
-			for ci, ch := range remChans {
-				if ch.hshift < 3 || ch.vshift < 3 || ch.hshift > 30 || ch.vshift > 30 {
-					continue
-				}
-				if (lfgd>>ch.hshift) <= 0 || (lfgd>>ch.vshift) <= 0 {
-					continue
-				}
-				cx := x0 >> ch.hshift
-				cy := y0 >> ch.vshift
-				cw := min((gw+(1<<ch.hshift)-1)>>ch.hshift, ch.w-cx)
-				chh := min((gh+(1<<ch.vshift)-1)>>ch.vshift, ch.h-cy)
-				if cw <= 0 || chh <= 0 {
-					continue
-				}
-				d := make([]int32, cw*chh)
-				for ry := range chh {
-					copy(d[ry*cw:(ry+1)*cw], ch.data[(cy+ry)*ch.w+cx:(cy+ry)*ch.w+cx+cw])
-				}
-				sub = append(sub, modularChannel{w: cw, h: chh, hshift: ch.hshift, vshift: ch.vshift, data: d})
-				subQ = append(subQ, chanQuant(ci))
+	remChans := gmi.channels[globalCount:]
+	type groupSubTask struct {
+		secIdx    int
+		streamIdx int
+		chans     []modularChannel
+		quant     []int32
+	}
+	var tasks []groupSubTask
+	for lfg := range numLFGroups {
+		gx := lfg % lfx
+		gy := lfg / lfx
+		x0 := gx * lfgd
+		y0 := gy * lfgd
+		gw := min(lfgd, w-x0)
+		gh := min(lfgd, h-y0)
+		var sub []modularChannel
+		var subQ []int32
+		for _, ch := range remChans {
+			if ch.hshift < 3 || ch.vshift < 3 || ch.hshift > 30 || ch.vshift > 30 {
+				continue
 			}
-			if len(sub) == 0 {
-				return nil
+			if (lfgd>>ch.hshift) <= 0 || (lfgd>>ch.vshift) <= 0 {
+				continue
 			}
-			subCfg := cfg
-			subCfg.useRCT = false
-			subCfg.usePalette = false
-			subCfg.useSqueeze = false
-			if globalSqueeze {
-				subCfg.useWP = false
-				subCfg.predictor = 0
+			cx := x0 >> ch.hshift
+			cy := y0 >> ch.vshift
+			cw := min((gw+(1<<ch.hshift)-1)>>ch.hshift, ch.w-cx)
+			chh := min((gh+(1<<ch.vshift)-1)>>ch.vshift, ch.h-cy)
+			if cw <= 0 || chh <= 0 {
+				continue
 			}
-			subCfg.quantSteps = subQ
-			lbw := newBitWriter(256)
-			if err := encodeModularSubstreamEx(lbw, sub, subCfg); err != nil {
-				return err
+			d := make([]int32, cw*chh)
+			for ry := range chh {
+				copy(d[ry*cw:(ry+1)*cw], ch.data[(cy+ry)*ch.w+cx:(cy+ry)*ch.w+cx+cw])
 			}
-			sections[1+lfg] = lbw.bytes()
-			return nil
-		}); err != nil {
-			return nil, err
+			qs := max(int32(1), ch.quantStep)
+			sub = append(sub, modularChannel{w: cw, h: chh, hshift: ch.hshift, vshift: ch.vshift, quantStep: qs, data: d})
+			subQ = append(subQ, qs)
+		}
+		if len(sub) > 0 {
+			tasks = append(tasks, groupSubTask{
+				secIdx:    1 + lfg,
+				streamIdx: 1 + numLFGroups + lfg,
+				chans:     sub,
+				quant:     subQ,
+			})
 		}
 	}
 	for p := range np {
@@ -1332,7 +1393,7 @@ func encodeModularFrameSections(
 			continue
 		}
 		passBase := 2 + numLFGroups + p*numGroups
-		if err := runWorkers(ctx, workers, numGroups, func(_ context.Context, g int) error {
+		for g := range numGroups {
 			gx := g % gxCount
 			gy := g / gxCount
 			x0 := gx * gd
@@ -1341,7 +1402,7 @@ func encodeModularFrameSections(
 			gh := min(gd, h-y0)
 			var sub []modularChannel
 			var subQ []int32
-			for ci, ch := range remChans {
+			for _, ch := range remChans {
 				if ch.hshift > 30 || ch.vshift > 30 || (ch.hshift >= 3 && ch.vshift >= 3) {
 					continue
 				}
@@ -1363,30 +1424,242 @@ func encodeModularFrameSections(
 				for ry := range chh {
 					copy(d[ry*cw:(ry+1)*cw], ch.data[(cy+ry)*ch.w+cx:(cy+ry)*ch.w+cx+cw])
 				}
-				sub = append(sub, modularChannel{w: cw, h: chh, hshift: ch.hshift, vshift: ch.vshift, data: d})
-				subQ = append(subQ, chanQuant(ci))
+				qs := max(int32(1), ch.quantStep)
+				sub = append(sub, modularChannel{w: cw, h: chh, hshift: ch.hshift, vshift: ch.vshift, quantStep: qs, data: d})
+				subQ = append(subQ, qs)
 			}
-			if len(sub) == 0 {
-				return nil
+			if len(sub) > 0 {
+				tasks = append(tasks, groupSubTask{
+					secIdx:    passBase + g,
+					streamIdx: 1 + 3*numLFGroups + 17 + numGroups*p + g,
+					chans:     sub,
+					quant:     subQ,
+				})
 			}
-			subCfg := cfg
-			if globalSqueeze {
-				subCfg.useRCT = false
-				subCfg.usePalette = false
-				subCfg.useSqueeze = false
-				subCfg.useWP = false
-				subCfg.predictor = 0
+		}
+	}
+	canShareGlobal := len(tasks) > 1
+	uniformRemQ := int32(1)
+	if canShareGlobal {
+		if globalSqueeze {
+			uniformRemQ = tasks[0].quant[0]
+			for _, tk := range tasks {
+				for _, q := range tk.quant {
+					if q != uniformRemQ {
+						canShareGlobal = false
+						break
+					}
+				}
+				if !canShareGlobal {
+					break
+				}
 			}
-			subCfg.quantSteps = subQ
-			gbw := newBitWriter(gw * gh)
-			if err := encodeModularSubstreamEx(gbw, sub, subCfg); err != nil {
-				return err
+		} else {
+			baseLen := len(tasks[0].chans)
+			baseQ := tasks[0].quant
+			for _, tk := range tasks[1:] {
+				if len(tk.chans) != baseLen {
+					canShareGlobal = false
+					break
+				}
+				for i, q := range tk.quant {
+					if q != baseQ[i] {
+						canShareGlobal = false
+						break
+					}
+				}
+				if !canShareGlobal {
+					break
+				}
 			}
-			sections[passBase+g] = gbw.bytes()
+		}
+	}
+	if canShareGlobal {
+		var nonGlobalRoot *maTreeBuildNode
+		if globalSqueeze {
+			bestIdx := 0
+			bestArea := 0
+			for i, ch := range tasks[len(tasks)-1].chans {
+				if ch.w*ch.h > bestArea {
+					bestArea = ch.w * ch.h
+					bestIdx = i
+				}
+			}
+			if cfg.useMultiLeafMA {
+				nonGlobalRoot = buildChannelDataDrivenSubtree(&tasks[len(tasks)-1].chans[bestIdx], 0, uniformRemQ, false, gmi.wp)
+			} else {
+				nonGlobalRoot = &maTreeBuildNode{prop: -1, pred: 0, mul: uniformRemQ}
+			}
+		} else {
+			rep := tasks[0]
+			repPreds := make([]uint8, len(rep.chans))
+			for i := range repPreds {
+				if usedPalette {
+					repPreds[i] = 1
+				} else if cfg.useWP {
+					repPreds[i] = 6
+				} else {
+					repPreds[i] = cfg.predictor
+				}
+			}
+			repMI := &modularImage{channels: rep.chans, wp: gmi.wp}
+			nonGlobalRoot = buildChannelSubtreeMerged(repMI, len(rep.chans), repPreds, rep.quant, cfg.useWP && !usedPalette, cfg.useMultiLeafMA)
+		}
+		var treeRoot *maTreeBuildNode
+		activeGlobal := 0
+		for i := range globalCount {
+			if gmi.channels[i].w > 0 && gmi.channels[i].h > 0 {
+				activeGlobal++
+			}
+		}
+		if activeGlobal > 0 {
+			gPreds := make([]uint8, globalCount)
+			gQuant := make([]int32, globalCount)
+			for i := range globalCount {
+				if i < gmi.nbMetaChannels {
+					gPreds[i] = 1
+					gQuant[i] = 1
+				} else if globalSqueeze {
+					if i < gmi.nbMetaChannels+rootCount {
+						gPreds[i] = 5
+					} else {
+						gPreds[i] = 0
+					}
+					gQuant[i] = max(int32(1), gmi.channels[i].quantStep)
+				} else if usedPalette {
+					gPreds[i] = 1
+					gQuant[i] = 1
+				} else {
+					if cfg.useWP {
+						gPreds[i] = 6
+					} else {
+						gPreds[i] = cfg.predictor
+					}
+					gQuant[i] = max(int32(1), gmi.channels[i].quantStep)
+				}
+			}
+			globalRoot := buildChannelSubtreeMerged(gmi, globalCount, gPreds, gQuant, cfg.useWP && !globalSqueeze && !usedPalette, cfg.useMultiLeafMA && !usedPalette)
+			treeRoot = &maTreeBuildNode{
+				prop:  1,
+				val:   0,
+				left:  nonGlobalRoot,
+				right: globalRoot,
+			}
+		} else {
+			treeRoot = nonGlobalRoot
+		}
+		globalNodes, numLeaves := flattenMATreeBuildNode(treeRoot)
+		var globalTokens []entropyToken
+		if activeGlobal > 0 {
+			globalTokens, _ = collectModularTokens(gmi, globalCount, globalNodes, 0)
+		}
+		taskTokens := make([][]entropyToken, len(tasks))
+		if err := runWorkers(ctx, workers, len(tasks), func(_ context.Context, ti int) error {
+			subMI := &modularImage{channels: tasks[ti].chans, wp: gmi.wp}
+			taskTokens[ti], _ = collectModularTokens(subMI, len(tasks[ti].chans), globalNodes, tasks[ti].streamIdx)
 			return nil
 		}); err != nil {
 			return nil, err
 		}
+		allStreams := make([][]entropyToken, 0, len(tasks)+1)
+		if activeGlobal > 0 {
+			allStreams = append(allStreams, globalTokens)
+		}
+		allStreams = append(allStreams, taskTokens...)
+		maxTokenVal := uint32(0)
+		for _, st := range allStreams {
+			for _, tk := range st {
+				if tk.val > maxTokenVal {
+					maxTokenVal = tk.val
+				}
+			}
+		}
+		msbInToken := uint32(1)
+		if maxTokenVal >= 1<<30 {
+			msbInToken = 2
+		}
+		baseCfg := hybridUintConfig{splitExponent: 4, split: 16, msbInToken: msbInToken, lsbInToken: 0}
+		initCl := make([]uint8, numLeaves)
+		for i := range numLeaves {
+			initCl[i] = uint8(i % min(numLeaves, 254))
+		}
+		clusters, numClusters := clusterHistograms(initCl, allStreams, baseCfg, min(numLeaves, 254))
+		configs := make([]hybridUintConfig, numClusters)
+		for i := range numClusters {
+			configs[i] = baseCfg
+		}
+		lfgBW := newBitWriter(1024)
+		if err := writeFrameGlobalFeatures(lfgBW, fh, hdr, feat, 0.0, 1.0); err != nil {
+			return nil, err
+		}
+		lfgBW.writeBool(true)
+		lfgBW.writeBool(true)
+		writeMATree(lfgBW, globalNodes)
+		globalEE, err := buildAndWriteEntropyEncoder(lfgBW, numLeaves, clusters, allStreams, configs, cfg.useANS)
+		if err != nil {
+			return nil, err
+		}
+		lfgBW.writeBool(true)
+		lfgBW.writeBool(true)
+		if err := lfgBW.writeU32(uint32(len(globalTransforms)), 0, 0, 1, 0, 2, 4, 18, 8); err != nil {
+			return nil, err
+		}
+		for _, tr := range globalTransforms {
+			if err := writeModularTransform(lfgBW, tr); err != nil {
+				return nil, err
+			}
+		}
+		if activeGlobal > 0 {
+			globalEE.encodeStream(lfgBW, globalTokens)
+		}
+		sections[0] = lfgBW.bytes()
+		if err := runWorkers(ctx, workers, len(tasks), func(_ context.Context, ti int) error {
+			gbw := newBitWriter(len(taskTokens[ti]) + 64)
+			gbw.writeBool(true)
+			gbw.writeBool(true)
+			if err := gbw.writeU32(0, 0, 0, 1, 0, 2, 4, 18, 8); err != nil {
+				return err
+			}
+			globalEE.encodeStream(gbw, taskTokens[ti])
+			sections[tasks[ti].secIdx] = gbw.bytes()
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		return sections, nil
+	}
+	lfgBW := newBitWriter(256)
+	if err := writeFrameGlobalFeatures(lfgBW, fh, hdr, feat, 0.0, 1.0); err != nil {
+		return nil, err
+	}
+	lfgBW.writeBool(true)
+	lfgBW.writeBool(false)
+	if err := encodeModularChannelsBody(lfgBW, gmi, globalTransforms, globalCount, rootCount, usedPalette, globalSqueeze, cfg); err != nil {
+		return nil, err
+	}
+	sections[0] = lfgBW.bytes()
+	if err := runWorkers(ctx, workers, len(tasks), func(_ context.Context, ti int) error {
+		tk := tasks[ti]
+		subCfg := cfg
+		subCfg.useRCT = false
+		subCfg.usePalette = false
+		subCfg.useSqueeze = false
+		if globalSqueeze {
+			subCfg.useWP = false
+			subCfg.predictor = 0
+		} else if usedPalette {
+			subCfg.useWP = false
+			subCfg.predictor = 1
+		}
+		subCfg.quantSteps = tk.quant
+		gbw := newBitWriter(256)
+		if err := encodeModularSubstreamEx(gbw, tk.chans, subCfg); err != nil {
+			return err
+		}
+		sections[tk.secIdx] = gbw.bytes()
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return sections, nil
 }
@@ -1408,12 +1681,12 @@ func buildModularChannelsAndConfig(raster *Raster, hdr *codestreamHeader, fh *fr
 		xData := make([]int32, n)
 		bData := make([]int32, n)
 		for i := range n {
-			yv := int32(math.Round(float64(yP[i]) * 512.0))
-			xv := int32(math.Round(float64(xP[i]) * 4096.0))
-			bv := int32(math.Round(float64(bP[i])*256.0)) - yv
+			yv := roundClampInt32(float64(yP[i]) * 512.0)
+			xv := roundClampInt32(float64(xP[i]) * 4096.0)
+			bvRaw := int64(roundClampInt32(float64(bP[i])*256.0)) - int64(yv)
 			yData[i] = yv
 			xData[i] = xv
-			bData[i] = bv
+			bData[i] = int32(clamp64(bvRaw, math.MinInt32, math.MaxInt32))
 		}
 		chans := []modularChannel{
 			{w: cw, h: ch, data: yData},
@@ -1421,14 +1694,19 @@ func buildModularChannelsAndConfig(raster *Raster, hdr *codestreamHeader, fh *fr
 			{w: cw, h: ch, data: bData},
 		}
 		if len(raster.ExtraChannels) > 0 {
-			allEC := rasterToModularChannels(raster, hdr.bitDepth, hdr.extraChannels, fh.upsampling, fh.ecUpsampling, opts.AlreadyDownsampled)
-			chans = append(chans, allEC[raster.ColorChannels:]...)
+			chans = append(chans, rasterToModularChannels(raster, hdr.bitDepth, hdr.extraChannels, fh.upsampling, fh.ecUpsampling, opts.AlreadyDownsampled, true)...)
 		}
 		dist := distanceFromOptions(opts)
-		if dist > 0 {
-			mcfg.quantSteps[0] = max(int32(1), int32(math.Round(dist*4.0)))
-			mcfg.quantSteps[1] = max(int32(1), int32(math.Round(dist*12.0)))
-			mcfg.quantSteps[2] = max(int32(1), int32(math.Round(dist*6.0)))
+		if !opts.Lossless && dist > 0 {
+			if mcfg.useSqueeze {
+				mcfg.quantSteps[0] = max(int32(1), roundClampInt32(dist*2.5))
+				mcfg.quantSteps[1] = max(int32(1), roundClampInt32(dist*7.0))
+				mcfg.quantSteps[2] = max(int32(1), roundClampInt32(dist*3.5))
+			} else {
+				mcfg.quantSteps[0] = max(int32(1), roundClampInt32(dist*4.0))
+				mcfg.quantSteps[1] = max(int32(1), roundClampInt32(dist*12.0))
+				mcfg.quantSteps[2] = max(int32(1), roundClampInt32(dist*6.0))
+			}
 		}
 		mcfg.useRCT = false
 		mcfg.autoRCT = false
@@ -1468,22 +1746,21 @@ func buildModularChannelsAndConfig(raster *Raster, hdr *codestreamHeader, fh *fr
 					if hdr.bitDepth.FloatSample {
 						data[y*sw+x] = floatToModularInt(float32(avg), hdr.bitDepth)
 					} else {
-						data[y*sw+x] = int32(clamp64(int64(math.Round(avg*maxV)), math.MinInt32, math.MaxInt32))
+						data[y*sw+x] = roundClampInt32(avg * maxV)
 					}
 				}
 			}
 			chans[c] = modularChannel{w: sw, h: shh, hshift: hs[c], vshift: vs[c], data: data}
 		}
 		if len(raster.ExtraChannels) > 0 {
-			allEC := rasterToModularChannels(raster, hdr.bitDepth, hdr.extraChannels, fh.upsampling, fh.ecUpsampling, opts.AlreadyDownsampled)
-			chans = append(chans, allEC[raster.ColorChannels:]...)
+			chans = append(chans, rasterToModularChannels(raster, hdr.bitDepth, hdr.extraChannels, fh.upsampling, fh.ecUpsampling, opts.AlreadyDownsampled, true)...)
 		}
 		mcfg.useRCT = false
 		mcfg.autoRCT = false
 		mcfg.usePalette = false
 		return chans, mcfg
 	}
-	return rasterToModularChannels(raster, hdr.bitDepth, hdr.extraChannels, fh.upsampling, fh.ecUpsampling, opts.AlreadyDownsampled), mcfg
+	return rasterToModularChannels(raster, hdr.bitDepth, hdr.extraChannels, fh.upsampling, fh.ecUpsampling, opts.AlreadyDownsampled, false), mcfg
 }
 
 // writeFrameWithSections 向位写入器写入帧头、TOC表及字节对齐的各分段载荷
@@ -1493,8 +1770,8 @@ func writeFrameWithSections(bw *bitWriter, fh *frameHeader, hdr *codestreamHeade
 	if err := writeFrameHeader(bw, fh, hdr); err != nil {
 		return err
 	}
-	numGroups, numLFGroups, numSections := fh.groupCounts()
-	if centerFirst && numSections > 1 && numGroups > 1 {
+	numGroups, numLFGroups, _ := fh.groupCounts()
+	if centerFirst && numGroups > 1 {
 		codedW, codedH := fh.codedSize()
 		gd := fh.groupDim()
 		gxCount := (codedW + gd - 1) / gd
@@ -1545,24 +1822,7 @@ func writePreviewFrame(ctx context.Context, bw *bitWriter, preview *Raster, hdr 
 		return formatErr("encoder", "preview channel layout mismatch")
 	}
 	if len(preview.ExtraChannels) == 0 && len(hdr.extraChannels) == 1 && hdr.extraChannels[0].Type == ExtraChannelAlpha {
-		cp := preview.Clone()
-		ec := hdr.extraChannels[0]
-		nPix := cp.Width * cp.Height
-		ap := make([]float32, nPix)
-		for k := range nPix {
-			ap[k] = 1.0
-		}
-		cp.ExtraChannels = []ExtraChannelInfo{ec}
-		cp.Planes = append(cp.Planes, ap)
-		if len(cp.IntPlanes) == cp.ColorChannels && !ec.BitDepth.FloatSample {
-			ai := make([]int32, nPix)
-			maxVal := floatToModularInt(1.0, ec.BitDepth)
-			for k := range nPix {
-				ai[k] = maxVal
-			}
-			cp.IntPlanes = append(cp.IntPlanes, ai)
-		}
-		preview = cp
+		preview = insertOpaqueAlpha(preview, 0, hdr.extraChannels[0], hdr.bitDepth)
 	}
 	if len(preview.ExtraChannels) != len(hdr.extraChannels) {
 		return formatErr("encoder", "preview channel layout mismatch")
@@ -1602,9 +1862,9 @@ func writePreviewFrame(ctx context.Context, bw *bitWriter, preview *Raster, hdr 
 }
 
 // buildFeaturesForMainFrame 根据编码选项构建主帧的补丁图集、样条及噪声等附加特征
-// 入参: opts 编码选项, hdr 码流头, fh 待更新标志位的主帧头
+// 入参: opts 编码选项, hdr 码流头, fh 待更新标志位的主帧头, patchRef 补丁参考图集使用的参考帧槽位索引
 // 返回: *Raster 补丁参考图集光栅图像, *frameFeaturesEncode 主帧附加特征结构, error 构建错误
-func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *frameHeader) (*Raster, *frameFeaturesEncode, error) {
+func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *frameHeader, patchRef uint8) (*Raster, *frameFeaturesEncode, error) {
 	var feat frameFeaturesEncode
 	hasFeat := false
 	var patchAtlas *Raster
@@ -1650,21 +1910,32 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 				}
 			}
 		}
+		codedW, codedH := fh.codedSize()
 		xOff := 0
 		for _, ps := range opts.Patches {
 			src := ps.Source
 			srcPixels := src.Width * src.Height
 			for c := range len(atlas.Planes) {
 				chBD := hdr.bitDepth
-				if c >= numColor && c-numColor < len(hdr.extraChannels) && hdr.extraChannels[c-numColor].BitDepth.BitsPerSample > 0 {
-					chBD = hdr.extraChannels[c-numColor].BitDepth
+				srcBD := src.BitDepth
+				if c >= numColor {
+					ecIdx := c - numColor
+					if hdr.extraChannels[ecIdx].BitDepth.BitsPerSample > 0 {
+						chBD = hdr.extraChannels[ecIdx].BitDepth
+					}
+					if ecIdx < len(src.ExtraChannels) && src.ExtraChannels[ecIdx].BitDepth.BitsPerSample > 0 {
+						srcBD = src.ExtraChannels[ecIdx].BitDepth
+					}
+				}
+				if srcBD.BitsPerSample == 0 {
+					srcBD = chBD
 				}
 				if c < len(src.Planes) && len(src.Planes[c]) >= srcPixels {
 					for y := range src.Height {
 						copy(atlas.Planes[c][y*totalW+xOff:y*totalW+xOff+src.Width], src.Planes[c][y*src.Width:(y+1)*src.Width])
 					}
 					if atlas.IntPlanes != nil {
-						if c < len(src.IntPlanes) && len(src.IntPlanes[c]) >= srcPixels && src.BitDepth.BitsPerSample == chBD.BitsPerSample {
+						if c < len(src.IntPlanes) && len(src.IntPlanes[c]) >= srcPixels && !srcBD.FloatSample && srcBD.BitsPerSample == chBD.BitsPerSample {
 							for y := range src.Height {
 								copy(atlas.IntPlanes[c][y*totalW+xOff:y*totalW+xOff+src.Width], src.IntPlanes[c][y*src.Width:(y+1)*src.Width])
 							}
@@ -1677,10 +1948,6 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 						}
 					}
 				} else if c < len(src.IntPlanes) && len(src.IntPlanes[c]) >= srcPixels {
-					srcBD := src.BitDepth
-					if srcBD.BitsPerSample == 0 {
-						srcBD = chBD
-					}
 					for y := range src.Height {
 						for x := range src.Width {
 							fv := modularIntToFloat(src.IntPlanes[c][y*src.Width+x], srcBD)
@@ -1704,7 +1971,7 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 			}
 			positions := make([]patchPosition, len(ps.Placements))
 			for j, pl := range ps.Placements {
-				if pl.X < 0 || pl.Y < 0 || int64(pl.X)+int64(src.Width) > int64(fh.width) || int64(pl.Y)+int64(src.Height) > int64(fh.height) {
+				if pl.X < 0 || pl.Y < 0 || int64(pl.X)+int64(src.Width) > int64(codedW) || int64(pl.Y)+int64(src.Height) > int64(codedH) {
 					return nil, nil, formatErr("patches", "patch placement out of frame bounds")
 				}
 				pmode := uint32(1)
@@ -1727,7 +1994,7 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 				positions[j] = patchPosition{x: int32(pl.X), y: int32(pl.Y), blending: blends}
 			}
 			feat.patches = append(feat.patches, patchEntry{
-				ref:       0,
+				ref:       uint32(patchRef),
 				x0:        uint32(xOff),
 				y0:        0,
 				width:     uint32(src.Width),
@@ -1772,9 +2039,9 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 }
 
 // writePatchRefFrame 将补丁参考图集编码为仅参考帧并写入位写入器
-// 入参: ctx 取消与超时控制Context, bw 目标位写入器, atlas 补丁参考图集, hdr 码流头, useModular 是否采用Modular模式, opts 编码选项
+// 入参: ctx 取消与超时控制Context, bw 目标位写入器, atlas 补丁参考图集, hdr 码流头, useModular 是否采用Modular模式, opts 编码选项, refSlot 保存目标参考槽位索引
 // 返回: error 编码或写入错误
-func writePatchRefFrame(ctx context.Context, bw *bitWriter, atlas *Raster, hdr *codestreamHeader, useModular bool, opts EncodeOptions) error {
+func writePatchRefFrame(ctx context.Context, bw *bitWriter, atlas *Raster, hdr *codestreamHeader, useModular bool, opts EncodeOptions, refSlot uint8) error {
 	refOpts := opts
 	refOpts.Upsampling = 1
 	refOpts.ECUpsampling = nil
@@ -1789,10 +2056,8 @@ func writePatchRefFrame(ctx context.Context, bw *bitWriter, atlas *Raster, hdr *
 	refOpts.PhotonNoiseISO = 0
 	refOpts.NoiseLUT = nil
 	refOpts.UseLFFrame = false
-	rfh := buildFrameHeaderForRaster(atlas, hdr, refOpts, useModular, false, 0, 0, "", BlendingInfo{Mode: BlendReplace}, true, 0, 0, 0)
+	rfh := buildFrameHeaderForRaster(atlas, hdr, refOpts, useModular, false, 0, 0, "", BlendingInfo{Mode: BlendReplace}, true, 0, 0, refSlot)
 	rfh.frameType = FrameReferenceOnly
-	rfh.isLast = false
-	rfh.saveAsReference = 0
 	rfh.saveBeforeCT = true
 	var sections [][]byte
 	var err error
@@ -1806,6 +2071,120 @@ func writePatchRefFrame(ctx context.Context, bw *bitWriter, atlas *Raster, hdr *
 		return err
 	}
 	return writeFrameWithSections(bw, rfh, hdr, sections, false, nil)
+}
+
+// validateRasterForEncode 校验待编码Raster的尺寸、主色通道数及像素平面完整性以防止越界与溢出
+// 入参: r 待校验光栅图像
+// 返回: error 光栅结构非法或平面截断时返回错误
+func validateRasterForEncode(r *Raster) error {
+	if r == nil || r.Width <= 0 || r.Height <= 0 {
+		return formatErr("encoder", "invalid raster dimensions")
+	}
+	if r.ColorChannels != 1 && r.ColorChannels != 3 {
+		return formatErr("encoder", "invalid raster color channel count")
+	}
+	hi, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
+	if hi != 0 || nPixU > uint(int(^uint(0)>>1)) {
+		return formatErr("encoder", "raster dimensions overflow")
+	}
+	nPix := int(nPixU)
+	totalCh := r.ColorChannels + len(r.ExtraChannels)
+	hasFloat := len(r.Planes) >= totalCh
+	if hasFloat {
+		for c := range totalCh {
+			if len(r.Planes[c]) < nPix {
+				hasFloat = false
+				break
+			}
+		}
+	}
+	hasInt := len(r.IntPlanes) >= totalCh
+	if hasInt {
+		for c := range totalCh {
+			if len(r.IntPlanes[c]) < nPix {
+				hasInt = false
+				break
+			}
+		}
+	}
+	if !hasFloat && !hasInt {
+		return formatErr("encoder", "incomplete raster planes")
+	}
+	return nil
+}
+
+// checkCanvasMemoryLimit 使用无溢出64位乘法估算编码画布内存占用并校验Limits.MaxMemoryBytes上限
+// 入参: limits 资源上限配置, w 画布宽度, h 画布高度, totalCh 总通道数, detail 超限错误说明
+// 返回: error 乘法溢出或超出内存上限时返回错误
+func checkCanvasMemoryLimit(limits Limits, w, h, totalCh uint64, detail string) error {
+	hi1, pix := bits.Mul64(w, h)
+	hi2, chPix := bits.Mul64(pix, totalCh)
+	hi3, bytesNeed := bits.Mul64(chPix, 4)
+	if hi1 != 0 || hi2 != 0 || hi3 != 0 {
+		bytesNeed = math.MaxUint64
+	}
+	return checkLimitsMemory(limits, bytesNeed, detail)
+}
+
+// insertOpaqueAlpha 克隆光栅并在指定扩展通道位置插入全不透明Alpha通道（浮点与可选整数平面）
+// 入参: r 源光栅图像, idx 目标扩展通道插入位置, ec Alpha扩展通道元数据, fallbackBD 当ec位深为零时的回退主位深
+// 返回: *Raster 插入Alpha通道后的新光栅副本
+func insertOpaqueAlpha(r *Raster, idx int, ec ExtraChannelInfo, fallbackBD BitDepth) *Raster {
+	cp := r.Clone()
+	if ec.BitDepth.BitsPerSample == 0 {
+		ec.BitDepth = fallbackBD
+		if ec.BitDepth.BitsPerSample == 0 {
+			ec.BitDepth = cp.BitDepth
+		}
+		if ec.BitDepth.BitsPerSample == 0 {
+			ec.BitDepth.BitsPerSample = 8
+		}
+	}
+	if idx < 0 || idx > len(cp.ExtraChannels) {
+		idx = len(cp.ExtraChannels)
+	}
+	nPix := cp.Width * cp.Height
+	ap := make([]float32, nPix)
+	for k := range nPix {
+		ap[k] = 1.0
+	}
+	cp.ExtraChannels = append(cp.ExtraChannels, ExtraChannelInfo{})
+	copy(cp.ExtraChannels[idx+1:], cp.ExtraChannels[idx:])
+	cp.ExtraChannels[idx] = ec
+	pPos := cp.ColorChannels + idx
+	if pPos <= len(cp.Planes) {
+		cp.Planes = append(cp.Planes, nil)
+		copy(cp.Planes[pPos+1:], cp.Planes[pPos:])
+		cp.Planes[pPos] = ap
+	} else {
+		cp.Planes = append(cp.Planes, ap)
+	}
+	if len(cp.IntPlanes) == cp.ColorChannels+len(cp.ExtraChannels)-1 && !ec.BitDepth.FloatSample {
+		ai := make([]int32, nPix)
+		maxVal := floatToModularInt(1.0, ec.BitDepth)
+		for k := range nPix {
+			ai[k] = maxVal
+		}
+		cp.IntPlanes = append(cp.IntPlanes, nil)
+		copy(cp.IntPlanes[pPos+1:], cp.IntPlanes[pPos:])
+		cp.IntPlanes[pPos] = ai
+	}
+	return cp
+}
+
+// hasWideOrFloatBitDepth 判断码流头的主通道或任意扩展通道是否采用浮点或超过30位宽整数位深
+// 入参: hdr 码流头配置
+// 返回: bool 是否存在浮点或超宽整数通道
+func hasWideOrFloatBitDepth(hdr *codestreamHeader) bool {
+	if hdr.bitDepth.FloatSample || hdr.bitDepth.BitsPerSample >= 31 {
+		return true
+	}
+	for _, ec := range hdr.extraChannels {
+		if ec.BitDepth.FloatSample || ec.BitDepth.BitsPerSample >= 31 {
+			return true
+		}
+	}
+	return false
 }
 
 // encodeModularCodestream 将光栅图像按Modular模式编码为完整JXL裸码流
@@ -1824,12 +2203,12 @@ func encodeModularCodestream(ctx context.Context, raster *Raster, opts EncodeOpt
 		}
 	}
 	fh := buildFrameHeaderForRaster(raster, hdr, opts, true, true, 0, 0, "", BlendingInfo{Mode: BlendReplace}, false, 0, 0, 0)
-	atlas, feat, err := buildFeaturesForMainFrame(opts, hdr, fh)
+	atlas, feat, err := buildFeaturesForMainFrame(opts, hdr, fh, 0)
 	if err != nil {
 		return nil, nil, err
 	}
 	if atlas != nil {
-		if err := writePatchRefFrame(ctx, bw, atlas, hdr, true, opts); err != nil {
+		if err := writePatchRefFrame(ctx, bw, atlas, hdr, true, opts, 0); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -1870,12 +2249,12 @@ func encodeVarDCTCodestream(ctx context.Context, raster *Raster, opts EncodeOpti
 	if dcLevel >= 1 && fh.upsampling == 1 && !fh.doYCbCr {
 		fh.flags |= FlagUseLFFrame | FlagSkipAdaptiveLFSmoothing
 	}
-	atlas, feat, err := buildFeaturesForMainFrame(opts, hdr, fh)
+	atlas, feat, err := buildFeaturesForMainFrame(opts, hdr, fh, 0)
 	if err != nil {
 		return nil, nil, err
 	}
 	if atlas != nil {
-		if err := writePatchRefFrame(ctx, bw, atlas, hdr, false, opts); err != nil {
+		if err := writePatchRefFrame(ctx, bw, atlas, hdr, false, opts, 0); err != nil {
 			return nil, nil, err
 		}
 	}

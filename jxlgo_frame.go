@@ -420,9 +420,6 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 			if totalECUp > 8 {
 				return nil, formatErr("frame", "extra channel effective upsampling exceeds 8")
 			}
-			if fh.upsampling > 1 && fh.flags&FlagPatches != 0 && totalECUp != uint64(fh.upsampling) {
-				return nil, formatErr("frame", "extra channel effective upsampling must match colour upsampling when patches are enabled")
-			}
 		}
 	}
 	if fh.encoding == EncodingModular {
@@ -694,6 +691,49 @@ func readPermutation(br *bitReader, ed *entropyDecoder, size, skip int) ([]int, 
 	return perm, nil
 }
 
+// encodePermutationTokens 将置换数组编码为JXL标准Lehmer码熵令牌切片
+// 入参: perm 长度为size的索引置换数组, skip 前缀恒等跳过长度
+// 返回: []entropyToken 对应8上下文熵流的Lehmer码令牌切片
+func encodePermutationTokens(perm []int, skip int) []entropyToken {
+	size := len(perm)
+	if size == 0 || skip < 0 || skip >= size {
+		return []entropyToken{{ctx: uint16(permContext(uint32(size))), val: 0}}
+	}
+	bit := make([]int, size+1)
+	for i := 1; i <= size; i++ {
+		bit[i]++
+		if p := i + (i & -i); p <= size {
+			bit[p] += bit[i]
+		}
+	}
+	lehmer := make([]int, size)
+	for i := range size {
+		v := perm[i]
+		rank := 0
+		for j := v; j > 0; j -= j & -j {
+			rank += bit[j]
+		}
+		lehmer[i] = rank
+		for j := v + 1; j <= size; j += j & -j {
+			bit[j]--
+		}
+	}
+	end := size - skip
+	for end > 0 && lehmer[skip+end-1] == 0 {
+		end--
+	}
+	tokens := make([]entropyToken, 0, end+1)
+	tokens = append(tokens, entropyToken{ctx: uint16(permContext(uint32(size))), val: uint32(end)})
+	for i := skip; i < skip+end; i++ {
+		var prev uint32
+		if i > skip {
+			prev = uint32(lehmer[i-1])
+		}
+		tokens = append(tokens, entropyToken{ctx: uint16(permContext(prev)), val: uint32(lehmer[i])})
+	}
+	return tokens
+}
+
 // readFrameTOC 从位流解析帧TOC目录，包含可选分段置换及各分段字节长度与偏移
 // 入参: br 位流读取器, numSections 期望的分段总数
 // 返回: *frameTOC 解析得到的帧TOC指针, error 格式或越界错误
@@ -712,10 +752,7 @@ func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTO
 	if err != nil {
 		return nil, err
 	}
-	toc := &frameTOC{
-		sizes:   make([]uint32, numSections),
-		offsets: make([]uint64, numSections),
-	}
+	toc := &frameTOC{}
 	var perm []int
 	if permuted {
 		ed, err := newEntropyDecoder(br, 8)
@@ -747,6 +784,8 @@ func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTO
 	}
 	toc.totalLen = sum
 	if permuted {
+		toc.sizes = make([]uint32, numSections)
+		toc.offsets = make([]uint64, numSections)
 		for i := range numSections {
 			p := perm[i]
 			toc.offsets[i] = rawOffsets[p]
@@ -769,35 +808,7 @@ func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTO
 // writePermutation 将索引置换表转换为Lehmer码并前缀熵编码写入位流
 // 入参: bw 位流写入器, perm 索引置换数组
 func writePermutation(bw *bitWriter, perm []int) {
-	n := len(perm)
-	temp := make([]int, n)
-	for i := range n {
-		temp[i] = i
-	}
-	lehmer := make([]int, n)
-	lastNZ := 0
-	for i := range n {
-		target := perm[i]
-		idx := 0
-		for temp[idx] != target {
-			idx++
-		}
-		lehmer[i] = idx
-		if idx != 0 {
-			lastNZ = i + 1
-		}
-		copy(temp[idx:], temp[idx+1:])
-		temp = temp[:len(temp)-1]
-	}
-	tokens := make([]entropyToken, 0, 1+lastNZ)
-	tokens = append(tokens, entropyToken{ctx: uint16(permContext(uint32(n))), val: uint32(lastNZ)})
-	for i := range lastNZ {
-		var prev uint32
-		if i > 0 {
-			prev = uint32(lehmer[i-1])
-		}
-		tokens = append(tokens, entropyToken{ctx: uint16(permContext(prev)), val: uint32(lehmer[i])})
-	}
+	tokens := encodePermutationTokens(perm, 0)
 	encodeEntropyStreamPrefix(bw, 8, tokens, []uint8{0, 1, 2, 3, 4, 5, 6, 7}, nil)
 }
 
@@ -806,9 +817,6 @@ func writePermutation(bw *bitWriter, perm []int) {
 // 返回: []int 逻辑索引到码流位置的置换表, []int 按码流顺序排列的逻辑分段索引
 func buildCenterFirstOrder(numGroups, numLFGroups, numPasses, gxCount, gyCount, centerGX, centerGY int) ([]int, []int) {
 	numSections := 2 + numLFGroups + numGroups*numPasses
-	if numGroups <= 1 {
-		return nil, nil
-	}
 	type gDist struct {
 		g int
 		d int
@@ -864,23 +872,9 @@ func writeFrameTOCWithPerm(bw *bitWriter, sizes []uint32, perm []int) error {
 	if len(perm) == len(sizes) && len(perm) > 1 {
 		bw.writeBool(true)
 		writePermutation(bw, perm)
-		bw.zeroPadToByte()
-		for _, sz := range sizes {
-			if err := bw.writeU32(sz, 0, 10, 1024, 14, 17408, 22, 4211712, 30); err != nil {
-				return err
-			}
-		}
-		bw.zeroPadToByte()
-		return nil
+	} else {
+		bw.writeBool(false)
 	}
-	return writeFrameTOC(bw, sizes)
-}
-
-// writeFrameTOC 写入无置换的顺序帧TOC目录
-// 入参: bw 位流写入器, sizes 各分段字节长度
-// 返回: error 写入长度越界错误
-func writeFrameTOC(bw *bitWriter, sizes []uint32) error {
-	bw.writeBool(false)
 	bw.zeroPadToByte()
 	for _, sz := range sizes {
 		if err := bw.writeU32(sz, 0, 10, 1024, 14, 17408, 22, 4211712, 30); err != nil {
@@ -889,6 +883,13 @@ func writeFrameTOC(bw *bitWriter, sizes []uint32) error {
 	}
 	bw.zeroPadToByte()
 	return nil
+}
+
+// writeFrameTOC 写入无置换的顺序帧TOC目录
+// 入参: bw 位流写入器, sizes 各分段字节长度
+// 返回: error 写入长度越界错误
+func writeFrameTOC(bw *bitWriter, sizes []uint32) error {
+	return writeFrameTOCWithPerm(bw, sizes, nil)
 }
 
 // toInfo 将内部帧头结构转换为公开的FrameInfo摘要副本
@@ -914,6 +915,12 @@ func (fh *frameHeader) toInfo() FrameInfo {
 		Name:           fh.name,
 		Blend:          fh.blendingInfo,
 		ECBlend:        append([]BlendingInfo(nil), fh.ecBlendingInfo...),
-		Passes:         fh.passes,
+		Passes: PassesInfo{
+			NumPasses:  fh.passes.NumPasses,
+			NumDS:      fh.passes.NumDS,
+			Shift:      append([]uint8(nil), fh.passes.Shift...),
+			Downsample: append([]uint32(nil), fh.passes.Downsample...),
+			LastPass:   append([]uint32(nil), fh.passes.LastPass...),
+		},
 	}
 }

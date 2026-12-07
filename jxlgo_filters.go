@@ -150,12 +150,8 @@ func applyGaborish(planes [][]float32, w, h int, rf RestorationFilter) {
 		nCh = 1
 	}
 	for c := range nCh {
-		wcIdx := c
-		if nCh == 1 {
-			wcIdx = 1
-		}
-		w1 := float64(rf.GabWeights[wcIdx][0])
-		w2 := float64(rf.GabWeights[wcIdx][1])
+		w1 := float64(rf.GabWeights[c][0])
+		w2 := float64(rf.GabWeights[c][1])
 		denom := 1.0 + 4.0*w1 + 4.0*w2
 		if math.Abs(denom) < 1e-6 {
 			continue
@@ -213,11 +209,7 @@ func applyEPF(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool,
 		if !isVarDCT {
 			return modSigma
 		}
-		idx := (y>>3)*sigmaW + (x >> 3)
-		if idx >= len(sigmaMap) {
-			return 0
-		}
-		return float64(sigmaMap[idx])
+		return float64(sigmaMap[(y>>3)*sigmaW+(x>>3)])
 	}
 	runStep := func(step int, coords [][2]int) {
 		sm := stepMul[step] * fourOneMinusInvSqrt2
@@ -242,6 +234,7 @@ func applyEPF(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool,
 				for _, k := range coords {
 					kx, ky := k[0], k[1]
 					var dist float64
+					var pi int
 					if step < 2 {
 						for _, cc := range epfCrossCoords {
 							ax := mirrorCoord(x+cc[0], w)
@@ -258,32 +251,32 @@ func applyEPF(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool,
 									math.Abs(float64(planes[2][ia])-float64(planes[2][ib]))*scale[2]
 							}
 						}
+						px := mirrorCoord(x+kx, w)
+						py := mirrorCoord(y+ky, h)
+						pi = py*w + px
 					} else {
 						bx := mirrorCoord(x+kx, w)
 						by := mirrorCoord(y+ky, h)
 						ia := rowOff + x
-						ib := by*w + bx
+						pi = by*w + bx
 						if nCh == 1 {
-							dist = math.Abs(float64(planes[0][ia])-float64(planes[0][ib])) * (scale[0] + scale[1] + scale[2])
+							dist = math.Abs(float64(planes[0][ia])-float64(planes[0][pi])) * (scale[0] + scale[1] + scale[2])
 						} else {
-							dist = math.Abs(float64(planes[0][ia])-float64(planes[0][ib]))*scale[0] +
-								math.Abs(float64(planes[1][ia])-float64(planes[1][ib]))*scale[1] +
-								math.Abs(float64(planes[2][ia])-float64(planes[2][ib]))*scale[2]
+							dist = math.Abs(float64(planes[0][ia])-float64(planes[0][pi]))*scale[0] +
+								math.Abs(float64(planes[1][ia])-float64(planes[1][pi]))*scale[1] +
+								math.Abs(float64(planes[2][ia])-float64(planes[2][pi]))*scale[2]
 						}
 					}
 					wt := 1.0 - dist*invSigma
-					if wt <= 0 {
+					if !(wt > 0) {
 						continue
 					}
 					sumW += wt
-					px := mirrorCoord(x+kx, w)
-					py := mirrorCoord(y+ky, h)
-					pi := py*w + px
 					for c := range nCh {
 						sumC[c] += float64(planes[c][pi]) * wt
 					}
 				}
-				if sumW <= 0 {
+				if !(sumW > 0) {
 					for c := range nCh {
 						out[c][rowOff+x] = planes[c][rowOff+x]
 					}

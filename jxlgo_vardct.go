@@ -856,9 +856,9 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*d
 			}
 			mi := &modularImage{
 				channels: []modularChannel{
-					{w: cols, h: rows},
-					{w: cols, h: rows},
-					{w: cols, h: rows},
+					{w: rows, h: cols},
+					{w: rows, h: cols},
+					{w: rows, h: cols},
 				},
 				wp:       defaultWPParams(),
 				bitDepth: 8,
@@ -876,11 +876,23 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*d
 					return nil, formatErr("vardct", "dequant matrix modular data truncated")
 				}
 				mat := make([]float64, cols*rows)
-				for i := range mat {
-					if src[i] <= 0 {
-						return nil, formatErr("vardct", "non-positive raw dequant matrix entry")
+				if rows == cols {
+					for i := range mat {
+						if src[i] <= 0 {
+							return nil, formatErr("vardct", "non-positive raw dequant matrix entry")
+						}
+						mat[i] = float64(src[i]) * float64(denom)
 					}
-					mat[i] = float64(src[i]) * float64(denom)
+				} else {
+					for y := range rows {
+						for x := range cols {
+							v := src[x*rows+y]
+							if v <= 0 {
+								return nil, formatErr("vardct", "non-positive raw dequant matrix entry")
+							}
+							mat[y*cols+x] = float64(v) * float64(denom)
+						}
+					}
 				}
 				dm.mats[idx][c] = mat
 				if idx == 0 && len(src) == 64 {
@@ -1340,13 +1352,7 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 	}
 	chanOrder := [3]int{1, 0, 2}
 	for by := range gbh {
-		if by0+by >= vd.blocksH {
-			break
-		}
 		for bx := range gbw {
-			if bx0+bx >= vd.blocksW {
-				break
-			}
 			meta := vd.blockMeta[(by0+by)*vd.blocksW+(bx0+bx)]
 			if !meta.isStart {
 				continue
@@ -1364,9 +1370,6 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 				cby := by >> vs
 				gcx := (bx0 + bx) >> hs
 				gcy := (by0 + by) >> vs
-				if gcx >= vd.lfBlocksW[c] || gcy >= vd.lfBlocksH[c] {
-					continue
-				}
 				var qdc [3]int32
 				if !useLF {
 					for cc := range 3 {
@@ -1387,9 +1390,6 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 				} else {
 					predNZ = (nzGrid[c][(cby-1)*nw+cbx] + nzGrid[c][cby*nw+cbx-1] + 1) >> 1
 				}
-				if predNZ > 64 {
-					predNZ = 64
-				}
 				var nzCtx int
 				if predNZ < 8 {
 					nzCtx = bCtx + nbBlockCtx*predNZ
@@ -1407,9 +1407,7 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 				avgNZ := (nz + numBlocks - 1) / numBlocks
 				for dy := range info.coveredY {
 					for dx := range info.coveredX {
-						if cby+dy < len(nzGrid[c])/nw && cbx+dx < nw {
-							nzGrid[c][(cby+dy)*nw+(cbx+dx)] = avgNZ
-						}
+						nzGrid[c][(cby+dy)*nw+(cbx+dx)] = avgNZ
 					}
 				}
 				if nz == 0 {
@@ -1489,7 +1487,6 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 	}
 	oim := hdr.opsinMatrix
 	rf := fh.restoration
-	useBias := true
 	err := runWorkers(ctx, workers, numGroups, func(_ context.Context, g int) error {
 		gx := g % gxCount
 		gy := g / gxCount
@@ -1521,14 +1518,8 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 					meta.hfMul = 1
 				}
 				if rf.EPFIters > 0 {
-					sh := vd.sharpness[gi]
-					if sh < 0 {
-						sh = 0
-					} else if sh > 7 {
-						sh = 7
-					}
 					mulVal := invGS / float64(meta.hfMul)
-					vd.sigmaMap[gi] = float32(mulVal * float64(rf.EPFQuantMul) * float64(rf.EPFSharpLUT[sh]))
+					vd.sigmaMap[gi] = float32(mulVal * float64(rf.EPFQuantMul) * float64(rf.EPFSharpLUT[vd.sharpness[gi]]))
 				}
 				if !meta.isStart {
 					continue
@@ -1571,12 +1562,10 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 									continue
 								}
 								qf := float64(qv)
-								if useBias {
-									if qv == 1 || qv == -1 {
-										qf *= qb
-									} else {
-										qf -= qbn / qf
-									}
+								if qv == 1 || qv == -1 {
+									qf *= qb
+								} else {
+									qf -= qbn / qf
 								}
 								dc[pos] = qf * mulC * dqMat[pos]
 							}

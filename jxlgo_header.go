@@ -20,7 +20,7 @@ import (
 	"unicode/utf8"
 )
 
-// defaultOpsinInverseMatrix、defaultUp2Weights、defaultUp4Weights、defaultUp8Weights保存规范默认的Opsin逆矩阵与2倍、4倍、8倍不可分离上采样核权重表
+// defaultOpsinInverseMatrix、defaultUp2Weights、defaultUp4Weights、defaultUp8Weights、nearestUp2Weights、nearestUp4Weights与nearestUp8Weights保存默认Opsin逆矩阵及标准与最近邻2倍、4倍、8倍上采样核权重表
 var (
 	defaultOpsinInverseMatrix = OpsinInverseMatrix{
 		Matrix: [9]float32{
@@ -158,8 +158,6 @@ func (h *codestreamHeader) orientedSize() (int, int) {
 // 返回: uint64 推算得到的图像宽度
 func aspectRatioWidth(height, ratio uint32) uint64 {
 	switch ratio {
-	case 1:
-		return uint64(height)
 	case 2:
 		return (uint64(height) * 6) / 5
 	case 3:
@@ -221,9 +219,6 @@ func readSizeHeader(br *bitReader) (uint32, uint32, error) {
 		if err != nil {
 			return 0, 0, err
 		}
-	}
-	if width == 0 || height == 0 || width > (1<<30) || height > (1<<30) {
-		return 0, 0, formatErr("header", "invalid image dimension")
 	}
 	return width, height, nil
 }
@@ -296,9 +291,6 @@ func readPreviewHeader(br *bitReader) (PreviewHeader, error) {
 		if err != nil {
 			return PreviewHeader{}, err
 		}
-	}
-	if width == 0 || height == 0 {
-		return PreviewHeader{}, formatErr("header", "zero preview dimension")
 	}
 	return PreviewHeader{Width: width, Height: height}, nil
 }
@@ -519,6 +511,13 @@ func readExtraChannelInfo(br *bitReader) (ExtraChannelInfo, error) {
 // 入参: bw 位流写入器, ec 扩展通道描述信息
 // 返回: error 写入越界错误
 func writeExtraChannelInfo(bw *bitWriter, ec ExtraChannelInfo) error {
+	tVal := uint32(ec.Type)
+	if tVal == uint32(ExtraChannelNonOptional) || (tVal >= 7 && tVal <= 14) || tVal > 16 {
+		return unsupportedErr("header", "unsupported extra channel type")
+	}
+	if !utf8.ValidString(ec.Name) {
+		return formatErr("header", "extra channel name is not valid UTF-8")
+	}
 	if ec.BitDepth.BitsPerSample == 0 {
 		ec.BitDepth.BitsPerSample = 8
 	}
@@ -583,8 +582,12 @@ func readCustomXY(br *bitReader) (XYChromaticity, error) {
 
 // writeCustomXY 将自定义CIE xy色度坐标按1e-6精度定点化后写入位流
 // 入参: bw 位流写入器, xy 色度坐标
-// 返回: error 写入越界错误
+// 返回: error 坐标非法或写入越界错误
 func writeCustomXY(bw *bitWriter, xy XYChromaticity) error {
+	if math.IsNaN(xy.X) || math.IsInf(xy.X, 0) || math.IsNaN(xy.Y) || math.IsInf(xy.Y, 0) ||
+		xy.X < -2.0 || xy.X > 2.0 || xy.Y < -2.0 || xy.Y > 2.0 {
+		return formatErr("header", "custom chromaticity out of range")
+	}
 	ux := packSigned(int32(math.Round(xy.X * 1e6)))
 	uy := packSigned(int32(math.Round(xy.Y * 1e6)))
 	if err := bw.writeU32(ux, 0, 19, 524288, 19, 1048576, 20, 2097152, 21); err != nil {
@@ -718,8 +721,13 @@ func readColorEncoding(br *bitReader) (ColorEncoding, error) {
 
 // writeColorEncoding 将色彩编码配置按默认省略或完整枚举形式写入位流
 // 入参: bw 位流写入器, ce 色彩编码配置
-// 返回: error 写入越界错误
+// 返回: error 枚举非法或写入越界错误
 func writeColorEncoding(bw *bitWriter, ce ColorEncoding) error {
+	switch ce.ColorSpace {
+	case ColorSpaceRGB, ColorSpaceGray, ColorSpaceXYB, ColorSpaceUnknown:
+	default:
+		return formatErrf("header", "invalid colour space %d", ce.ColorSpace)
+	}
 	if ce.WhitePoint == 0 {
 		ce.WhitePoint = WhitePointD65
 	}
@@ -728,6 +736,34 @@ func writeColorEncoding(bw *bitWriter, ce ColorEncoding) error {
 	}
 	if ce.TransferFunction == 0 && !ce.HaveGamma {
 		ce.TransferFunction = TransferSRGB
+	}
+	if !ce.WantICC {
+		switch ce.RenderingIntent {
+		case IntentPerceptual, IntentRelative, IntentSaturation, IntentAbsolute:
+		default:
+			return formatErrf("header", "invalid rendering intent %d", ce.RenderingIntent)
+		}
+		if ce.ColorSpace != ColorSpaceXYB {
+			switch ce.WhitePoint {
+			case WhitePointD65, WhitePointCustom, WhitePointE, WhitePointDCI:
+			default:
+				return formatErrf("header", "invalid white point %d", ce.WhitePoint)
+			}
+			if ce.ColorSpace != ColorSpaceGray {
+				switch ce.Primaries {
+				case PrimariesSRGB, PrimariesCustom, PrimariesBT2100, PrimariesP3:
+				default:
+					return formatErrf("header", "invalid primaries %d", ce.Primaries)
+				}
+			}
+			if !ce.HaveGamma {
+				switch ce.TransferFunction {
+				case Transfer709, TransferUnknown, TransferLinear, TransferSRGB, TransferPQ, TransferDCI, TransferHLG:
+				default:
+					return formatErrf("header", "invalid transfer function %d", ce.TransferFunction)
+				}
+			}
+		}
 	}
 	isDefault := !ce.WantICC &&
 		ce.ColorSpace == ColorSpaceRGB &&
@@ -829,19 +865,28 @@ func readToneMapping(br *bitReader) (ToneMapping, error) {
 
 // writeToneMapping 将色调映射配置写入位流，全为默认值时仅写入单比特标志
 // 入参: bw 位流写入器, tm 色调映射配置
-func writeToneMapping(bw *bitWriter, tm ToneMapping) {
+// 返回: error 色调映射参数非法时返回错误
+func writeToneMapping(bw *bitWriter, tm ToneMapping) error {
 	if tm.IntensityTarget == 0 {
 		tm.IntensityTarget = 255.0
+	}
+	if math.IsNaN(float64(tm.IntensityTarget)) || math.IsInf(float64(tm.IntensityTarget), 0) ||
+		math.IsNaN(float64(tm.MinNits)) || math.IsInf(float64(tm.MinNits), 0) ||
+		math.IsNaN(float64(tm.LinearBelow)) || math.IsInf(float64(tm.LinearBelow), 0) ||
+		tm.IntensityTarget <= 0 || tm.MinNits < 0 || tm.MinNits > tm.IntensityTarget ||
+		tm.LinearBelow < 0 || (tm.RelativeToMax && tm.LinearBelow > 1.0) {
+		return formatErr("header", "invalid tone mapping parameters")
 	}
 	isDefault := tm.IntensityTarget == 255.0 && tm.MinNits == 0 && !tm.RelativeToMax && tm.LinearBelow == 0
 	bw.writeBool(isDefault)
 	if isDefault {
-		return
+		return nil
 	}
 	bw.writeF16(tm.IntensityTarget)
 	bw.writeF16(tm.MinNits)
 	bw.writeBool(tm.RelativeToMax)
 	bw.writeF16(tm.LinearBelow)
+	return nil
 }
 
 // readOpsinInverseMatrix 从位流解析XYB Opsin逆矩阵、Opsin偏置与量化偏置参数
@@ -1140,6 +1185,9 @@ func writeCodestreamHeader(bw *bitWriter, hdr *codestreamHeader) error {
 	if !allDefault {
 		bw.writeBool(extraFields)
 		if extraFields {
+			if ori > OrientationRotate90CCW {
+				return formatErrf("header", "invalid orientation %d", ori)
+			}
 			bw.writeBits(uint64(ori-1), 3)
 			bw.writeBool(hdr.haveIntrSize)
 			if hdr.haveIntrSize {
@@ -1177,7 +1225,9 @@ func writeCodestreamHeader(bw *bitWriter, hdr *codestreamHeader) error {
 			return err
 		}
 		if extraFields {
-			writeToneMapping(bw, tm)
+			if err := writeToneMapping(bw, tm); err != nil {
+				return err
+			}
 		}
 		bw.writeU64(0)
 	}
@@ -1205,6 +1255,16 @@ func writeCodestreamHeader(bw *bitWriter, hdr *codestreamHeader) error {
 	bw.writeBool(defaultTransform)
 	if !defaultTransform {
 		if hdr.xybEncoded {
+			var m mat3
+			for i := range 9 {
+				if math.IsNaN(float64(om.Matrix[i])) || math.IsInf(float64(om.Matrix[i]), 0) {
+					return formatErr("header", "invalid opsin inverse matrix")
+				}
+				m[i] = float64(om.Matrix[i])
+			}
+			if _, ok := mat3Inv(m); !ok {
+				return formatErr("header", "singular opsin inverse matrix")
+			}
 			writeOpsinInverseMatrix(bw, om)
 		}
 		var cwMask uint64

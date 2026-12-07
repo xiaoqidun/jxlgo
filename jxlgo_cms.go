@@ -36,11 +36,10 @@ const (
 // iccD50WhiteXYZ 保存ICC标准D50白点CIE XYZ参考坐标
 var iccD50WhiteXYZ = [3]float64{0.96420288, 1.0, 0.82490540}
 
-// iccD65WhiteXYZ 保存CIE D65标准白点XYZ参考坐标
-var iccD65WhiteXYZ = [3]float64{0.95047, 1.0, 1.08883}
-
-// builtinCMS 实现支持ICC v2/v4 CLUT（mft1/mft2/mAB/mBA）与Matrix-TRC的内置色彩管理系统
-type builtinCMS struct{}
+// builtinCMS 实现支持ICC v2/v4四面体CLUT、Matrix-TRC与可选黑点补偿的内置色彩管理系统
+type builtinCMS struct {
+	bpc bool
+}
 
 // iccLUTPipeline 表示解析后的单个ICC A2B或B2A多维查找表变换管线
 type iccLUTPipeline struct {
@@ -58,39 +57,68 @@ type iccLUTPipeline struct {
 	clutData  []float64
 }
 
-// iccProfileParsed 表示解析后的完整ICC配置文件（支持Matrix-TRC、CLUT、白点与色度适配）
+// iccProfileParsed 表示解析后的完整ICC配置文件（支持Matrix-TRC、CLUT、白点、黑点与色度适配）
 type iccProfileParsed struct {
-	colorSpace string
-	intent     RenderingIntent
-	hasWtpt    bool
-	wtpt       [3]float64
-	hasChad    bool
-	chad       mat3
-	mtrc       *iccMatrixTRC
-	a2b        [3]*iccLUTPipeline
-	b2a        [3]*iccLUTPipeline
+	version     uint8
+	colorSpace  string
+	intent      RenderingIntent
+	hasWtpt     bool
+	wtpt        [3]float64
+	hasBkpt     bool
+	bkpt        [3]float64
+	hasChad     bool
+	chad        mat3
+	mtrc        *iccMatrixTRC
+	rgbToXYZD50 mat3
+	a2b         [3]*iccLUTPipeline
+	b2a         [3]*iccLUTPipeline
 }
 
-// NewBuiltinCMS 创建内置纯Go ICC v2/v4色彩管理系统，支持Matrix-TRC、mft1/mft2与mAB/mBA多维CLUT及CMYK/Lab转换
+// NewBuiltinCMS 创建内置纯Go ICC v2/v4色彩管理系统，支持Matrix-TRC、mft1/mft2与mAB/mBA四面体CLUT及CMYK/Lab转换
 // 返回: ColorManagementSystem 内置色彩管理系统实例
 func NewBuiltinCMS() ColorManagementSystem {
 	return builtinCMS{}
 }
 
+// NewBuiltinCMSWithBPC 创建启用Adobe黑点补偿（BPC）的内置纯Go ICC v2/v4色彩管理系统
+// 返回: ColorManagementSystem 启用黑点补偿的内置色彩管理系统实例
+func NewBuiltinCMSWithBPC() ColorManagementSystem {
+	return builtinCMS{bpc: true}
+}
+
 // Transform 将输入像素平面从源色彩编码或ICC配置经CIE XYZ D50连接空间转换至目标色彩编码或ICC配置
 // 入参: srcCE 源色彩编码, srcICC 源ICC配置字节, dstCE 目标色彩编码, dstICC 目标ICC配置字节, planes 输入通道平面切片, numColor 源主色通道数
 // 返回: [][]float32 转换后的通道平面切片, bool 是否成功完成色彩转换
-func (builtinCMS) Transform(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncoding, dstICC []byte, planes [][]float32, numColor int) ([][]float32, bool) {
-	if len(planes) < numColor || numColor < 1 || len(planes[0]) == 0 {
+func (b builtinCMS) Transform(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncoding, dstICC []byte, planes [][]float32, numColor int) ([][]float32, bool) {
+	return b.transformWithContext(srcCE, srcICC, dstCE, dstICC, planes, numColor, 255.0, 255.0, defaultOpsinInverseMatrix)
+}
+
+// transformWithContext 按指定亮度标尺与Opsin矩阵执行内置CMS转换并自动应用相对意图黑点补偿
+// 入参: srcCE 源色彩编码, srcICC 源ICC配置字节, dstCE 目标色彩编码, dstICC 目标ICC配置字节, planes 输入通道平面切片, numColor 源主色通道数, srcNits 源峰值亮度, dstNits 目标峰值亮度, oim XYB Opsin逆矩阵
+// 返回: [][]float32 转换后的通道平面切片, bool 是否成功完成色彩转换
+func (b builtinCMS) transformWithContext(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncoding, dstICC []byte, planes [][]float32, numColor int, srcNits, dstNits float32, oim OpsinInverseMatrix) ([][]float32, bool) {
+	if (numColor != 1 && numColor != 3 && numColor != 4) || len(planes) < numColor || len(planes[0]) == 0 {
 		return nil, false
 	}
 	n := len(planes[0])
+	for c := range numColor {
+		if len(planes[c]) < n {
+			return nil, false
+		}
+	}
 	var srcProf *iccProfileParsed
 	if len(srcICC) > 0 {
 		srcProf = parseFullICCProfile(srcICC)
 		if srcProf == nil {
 			return nil, false
 		}
+	}
+	if srcProf != nil && srcProf.colorSpace == "CMYK" {
+		if len(planes) < 4 || len(planes[3]) < n {
+			return nil, false
+		}
+	} else if numColor == 4 {
+		return nil, false
 	}
 	var dstProf *iccProfileParsed
 	if len(dstICC) > 0 {
@@ -111,9 +139,20 @@ func (builtinCMS) Transform(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncod
 			return nil, false
 		}
 	} else {
-		if !enumPlanesToXYZD50(srcCE, planes, numColor, xyzX, xyzY, xyzZ) {
+		if !enumPlanesToXYZD50(srcCE, planes, numColor, intent, srcNits, oim, xyzX, xyzY, xyzZ) {
 			return nil, false
 		}
+	}
+	if b.bpc && intent == IntentRelative && (srcProf != nil || dstProf != nil) {
+		srcBP := 0.0
+		if srcProf != nil {
+			srcBP = srcProf.blackPointY(intent)
+		}
+		dstBP := 0.0
+		if dstProf != nil {
+			dstBP = dstProf.blackPointY(intent)
+		}
+		applyBPCXYZD50(xyzX, xyzY, xyzZ, srcBP, dstBP)
 	}
 	var outColor [][]float32
 	if dstProf != nil {
@@ -124,25 +163,29 @@ func (builtinCMS) Transform(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncod
 		}
 	} else {
 		var ok bool
-		outColor, ok = enumPlanesFromXYZD50(dstCE, xyzX, xyzY, xyzZ)
+		outColor, ok = enumPlanesFromXYZD50(dstCE, intent, dstNits, xyzX, xyzY, xyzZ)
 		if !ok {
 			return nil, false
 		}
 	}
-	numExtra := len(planes) - numColor
+	extraStart := numColor
+	if numColor == 3 && srcProf != nil && srcProf.colorSpace == "CMYK" && dstProf != nil && dstProf.colorSpace == "CMYK" && len(outColor) == 4 && len(planes) > 3 {
+		extraStart = 4
+	}
+	numExtra := len(planes) - extraStart
 	outPlanes := make([][]float32, len(outColor)+numExtra)
 	copy(outPlanes, outColor)
 	for e := range numExtra {
-		outPlanes[len(outColor)+e] = append([]float32(nil), planes[numColor+e]...)
+		outPlanes[len(outColor)+e] = append([]float32(nil), planes[extraStart+e]...)
 	}
 	return outPlanes, true
 }
 
-// parseFullICCProfile 解析完整ICC v2/v4配置文件中的色空签名、白点、色度适配、Matrix-TRC及全部A2B/B2A CLUT标签
+// parseFullICCProfile 解析完整ICC v2/v4配置文件中的版本、色空签名、白点、黑点、色度适配、Matrix-TRC及全部A2B/B2A CLUT标签
 // 入参: raw 原始ICC配置文件字节切片
 // 返回: *iccProfileParsed 解析后的ICC配置对象，格式非法或缺少有效变换时返回nil
 func parseFullICCProfile(raw []byte) *iccProfileParsed {
-	if len(raw) < 132 {
+	if len(raw) < 132 || string(raw[36:40]) != "acsp" {
 		return nil
 	}
 	cs := string(raw[16:20])
@@ -161,19 +204,21 @@ func parseFullICCProfile(raw []byte) *iccProfileParsed {
 		return nil
 	}
 	prof := &iccProfileParsed{
+		version:    raw[8],
 		colorSpace: cs,
 		intent:     RenderingIntent(binary.BigEndian.Uint32(raw[64:68]) & 3),
 	}
 	tags := make(map[string][]byte, tagCount)
+	rawLen := uint64(len(raw))
 	for i := range tagCount {
 		base := 132 + i*12
 		sig := string(raw[base : base+4])
-		off := int(binary.BigEndian.Uint32(raw[base+4 : base+8]))
-		sz := int(binary.BigEndian.Uint32(raw[base+8 : base+12]))
-		if off < 128 || sz <= 0 || off+sz > len(raw) {
+		off := uint64(binary.BigEndian.Uint32(raw[base+4 : base+8]))
+		sz := uint64(binary.BigEndian.Uint32(raw[base+8 : base+12]))
+		if off < 128 || sz == 0 || off > rawLen || sz > rawLen-off {
 			continue
 		}
-		tags[sig] = raw[off : off+sz]
+		tags[sig] = raw[int(off):int(off+sz)]
 	}
 	if wt, ok := tags["wtpt"]; ok && len(wt) >= 20 && string(wt[:4]) == "XYZ " {
 		prof.hasWtpt = true
@@ -181,6 +226,14 @@ func parseFullICCProfile(raw []byte) *iccProfileParsed {
 			s15Fixed16(wt[8:12]),
 			s15Fixed16(wt[12:16]),
 			s15Fixed16(wt[16:20]),
+		}
+	}
+	if bk, ok := tags["bkpt"]; ok && len(bk) >= 20 && string(bk[:4]) == "XYZ " {
+		prof.hasBkpt = true
+		prof.bkpt = [3]float64{
+			s15Fixed16(bk[8:12]),
+			s15Fixed16(bk[12:16]),
+			s15Fixed16(bk[16:20]),
 		}
 	}
 	if ch, ok := tags["chad"]; ok && len(ch) >= 44 && string(ch[:4]) == "sf32" {
@@ -206,34 +259,33 @@ func parseFullICCProfile(raw []byte) *iccProfileParsed {
 			}
 		}
 	}
-	prof.mtrc = parseICCMatrixTRCBasic(tags, cs, pcs)
+	prof.mtrc, prof.rgbToXYZD50 = parseICCMatrixTRCBasic(tags, cs, pcs)
 	if !hasLUT && prof.mtrc == nil {
 		return nil
 	}
 	return prof
 }
 
-// parseICCMatrixTRCBasic 从已索引的ICC标签表解析RGB或灰度Matrix-TRC模型（不排斥同时含CLUT的配置）
+// parseICCMatrixTRCBasic 从已索引的ICC标签表解析RGB或灰度Matrix-TRC模型及原始D50转换矩阵
 // 入参: tags ICC标签签名与载荷映射表, cs 设备色彩空间签名, pcs 连接空间编码
-// 返回: *iccMatrixTRC 解析后的Matrix-TRC模型，不支持时返回nil
-func parseICCMatrixTRCBasic(tags map[string][]byte, cs string, pcs uint8) *iccMatrixTRC {
+// 返回: *iccMatrixTRC 解析后的Matrix-TRC模型, mat3 原始RGB到XYZ D50矩阵
+func parseICCMatrixTRCBasic(tags map[string][]byte, cs string, pcs uint8) (*iccMatrixTRC, mat3) {
 	if cs == "GRAY" {
 		kTRC, ok := tags["kTRC"]
 		if !ok {
-			return nil
+			return nil, mat3{}
 		}
 		c, ok := parseICCCurveTag(kTRC)
 		if !ok {
-			return nil
+			return nil, mat3{}
 		}
 		return &iccMatrixTRC{
-			isGray:    true,
-			iccToSRGB: mat3{1, 0, 0, 0, 1, 0, 0, 0, 1},
-			trc:       [3]iccCurve{c, c, c},
-		}
+			isGray: true,
+			trc:    [3]iccCurve{c, c, c},
+		}, mat3{}
 	}
 	if cs != "RGB " || pcs != iccPCSXYZ {
-		return nil
+		return nil, mat3{}
 	}
 	rXYZ, ok1 := tags["rXYZ"]
 	gXYZ, ok2 := tags["gXYZ"]
@@ -242,38 +294,29 @@ func parseICCMatrixTRCBasic(tags map[string][]byte, cs string, pcs uint8) *iccMa
 	gTRC, ok5 := tags["gTRC"]
 	bTRC, ok6 := tags["bTRC"]
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
-		return nil
+		return nil, mat3{}
 	}
 	if len(rXYZ) < 20 || len(gXYZ) < 20 || len(bXYZ) < 20 {
-		return nil
+		return nil, mat3{}
 	}
 	if string(rXYZ[:4]) != "XYZ " || string(gXYZ[:4]) != "XYZ " || string(bXYZ[:4]) != "XYZ " {
-		return nil
+		return nil, mat3{}
 	}
 	c0, ok1 := parseICCCurveTag(rTRC)
 	c1, ok2 := parseICCCurveTag(gTRC)
 	c2, ok3 := parseICCCurveTag(bTRC)
 	if !ok1 || !ok2 || !ok3 {
-		return nil
+		return nil, mat3{}
 	}
 	rgbToXYZD50 := mat3{
 		s15Fixed16(rXYZ[8:12]), s15Fixed16(gXYZ[8:12]), s15Fixed16(bXYZ[8:12]),
 		s15Fixed16(rXYZ[12:16]), s15Fixed16(gXYZ[12:16]), s15Fixed16(bXYZ[12:16]),
 		s15Fixed16(rXYZ[16:20]), s15Fixed16(gXYZ[16:20]), s15Fixed16(bXYZ[16:20]),
 	}
-	adapt := bradfordAdaptXYZ(iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2], iccD65WhiteXYZ[0], iccD65WhiteXYZ[1], iccD65WhiteXYZ[2])
-	srgbToXYZ, ok := rgbToXYZMatrix(defaultColorEncoding(false))
-	if !ok {
-		return nil
-	}
-	xyzToSRGB, ok := mat3Inv(srgbToXYZ)
-	if !ok {
-		return nil
-	}
 	return &iccMatrixTRC{
-		iccToSRGB: mat3Mul(xyzToSRGB, mat3Mul(adapt, rgbToXYZD50)),
+		iccToSRGB: mat3Mul(xyzD50ToSRGBMat, rgbToXYZD50),
 		trc:       [3]iccCurve{c0, c1, c2},
-	}
+	}, rgbToXYZD50
 }
 
 // parseICCLUTTag 解析ICC mft1、mft2、mAB或mBA查找表标签构造通用CLUT管线
@@ -308,7 +351,7 @@ func parseICCMft(data []byte, is16 bool, pcs uint8, inputSpace string, isAToB bo
 	inCh := int(data[8])
 	outCh := int(data[9])
 	gridPts := int(data[10])
-	if inCh < 1 || inCh > 4 || outCh < 1 || outCh > 4 || gridPts < 2 || gridPts > 65 {
+	if inCh < 1 || inCh > 4 || outCh < 1 || outCh > 4 || gridPts < 2 {
 		return nil
 	}
 	var mat mat3
@@ -329,6 +372,9 @@ func parseICCMft(data []byte, is16 bool, pcs uint8, inputSpace string, isAToB bo
 	clutNodes := uint64(1)
 	for range inCh {
 		clutNodes *= uint64(gridPts)
+		if clutNodes > 1<<24 {
+			return nil
+		}
 	}
 	clutSamples := clutNodes * uint64(outCh)
 	if clutSamples > 1<<24 {
@@ -407,42 +453,39 @@ func parseICCMft(data []byte, is16 bool, pcs uint8, inputSpace string, isAToB bo
 // 入参: data 标签完整字节载荷, isAToB 为真时按mAB解析否则按mBA解析, pcs 连接空间编码
 // 返回: *iccLUTPipeline 解析后的查找表管线，非法或超限时返回nil
 func parseICCMAB(data []byte, isAToB bool, pcs uint8) *iccLUTPipeline {
-	if len(data) < 32 {
-		return nil
-	}
 	inCh := int(data[8])
 	outCh := int(data[9])
 	if inCh < 1 || inCh > 4 || outCh < 1 || outCh > 4 {
 		return nil
 	}
-	offB := int(binary.BigEndian.Uint32(data[12:16]))
-	offMat := int(binary.BigEndian.Uint32(data[16:20]))
-	offM := int(binary.BigEndian.Uint32(data[20:24]))
-	offCLUT := int(binary.BigEndian.Uint32(data[24:28]))
-	offA := int(binary.BigEndian.Uint32(data[28:32]))
-	parseCurves := func(off, count int) ([]iccCurve, bool) {
+	dataLen := uint64(len(data))
+	offB := uint64(binary.BigEndian.Uint32(data[12:16]))
+	offMat := uint64(binary.BigEndian.Uint32(data[16:20]))
+	offM := uint64(binary.BigEndian.Uint32(data[20:24]))
+	offCLUT := uint64(binary.BigEndian.Uint32(data[24:28]))
+	offA := uint64(binary.BigEndian.Uint32(data[28:32]))
+	if offB == 0 || (inCh != outCh && offCLUT == 0) {
+		return nil
+	}
+	parseCurves := func(off uint64, count int) ([]iccCurve, bool) {
 		if off == 0 {
 			return nil, true
 		}
-		if off < 32 || off >= len(data) {
+		if off < 32 || off >= dataLen {
 			return nil, false
 		}
 		cs := make([]iccCurve, count)
 		pos := off
 		for i := range count {
-			if pos+12 > len(data) {
+			if pos > dataLen || dataLen-pos < 12 {
 				return nil, false
 			}
-			c, ok := parseICCCurveTag(data[pos:])
+			c, step, ok := parseICCCurveSubtag(data[int(pos):])
 			if !ok {
 				return nil, false
 			}
 			cs[i] = c
-			step := iccCurveTagByteLen(data[pos:])
-			if step <= 0 || pos+step > len(data) {
-				return nil, false
-			}
-			pos += (step + 3) &^ 3
+			pos += (uint64(step) + 3) &^ 3
 		}
 		return cs, true
 	}
@@ -468,43 +511,47 @@ func parseICCMAB(data []byte, isAToB bool, pcs uint8) *iccLUTPipeline {
 	var mat mat3
 	var matOff [3]float64
 	if offMat != 0 {
-		if offMat < 32 || offMat+48 > len(data) {
+		if offMat < 32 || offMat > dataLen || dataLen-offMat < 48 {
 			return nil
 		}
 		hasMat = true
+		om := int(offMat)
 		for i := range 9 {
-			mat[i] = s15Fixed16(data[offMat+i*4 : offMat+4+i*4])
+			mat[i] = s15Fixed16(data[om+i*4 : om+4+i*4])
 		}
 		for i := range 3 {
-			matOff[i] = s15Fixed16(data[offMat+36+i*4 : offMat+40+i*4])
+			matOff[i] = s15Fixed16(data[om+36+i*4 : om+40+i*4])
 		}
 	}
 	var grid [4]int
 	var clut []float64
-	var prec int
 	if offCLUT != 0 {
-		if offCLUT < 32 || offCLUT+20 > len(data) {
+		if offCLUT < 32 || offCLUT > dataLen || dataLen-offCLUT < 20 {
 			return nil
 		}
-		prec = int(data[offCLUT+16])
+		oc := int(offCLUT)
+		prec := int(data[oc+16])
 		if prec != 1 && prec != 2 {
 			return nil
 		}
 		nodes := uint64(1)
 		for d := range inCh {
-			g := int(data[offCLUT+d])
-			if g < 2 || g > 65 {
+			g := int(data[oc+d])
+			if g < 2 {
 				return nil
 			}
 			grid[d] = g
 			nodes *= uint64(g)
+			if nodes > 1<<24 {
+				return nil
+			}
 		}
 		samples := nodes * uint64(outCh)
-		if samples > 1<<24 || uint64(offCLUT+20)+samples*uint64(prec) > uint64(len(data)) {
+		if samples > 1<<24 || dataLen-(offCLUT+20) < samples*uint64(prec) {
 			return nil
 		}
 		clut = make([]float64, samples)
-		pos := offCLUT + 20
+		pos := oc + 20
 		for i := range clut {
 			if prec == 2 {
 				clut[i] = float64(binary.BigEndian.Uint16(data[pos:pos+2])) / 65535.0
@@ -539,39 +586,31 @@ func parseICCMAB(data []byte, isAToB bool, pcs uint8) *iccLUTPipeline {
 	}
 }
 
-// iccCurveTagByteLen 计算单个curv或para曲线子标签占用的实际字节长度
+// parseICCCurveSubtag 解析ICC mAB或mBA内嵌的curv或para曲线子标签并返回实际占用字节数
 // 入参: data 从曲线子标签起始位置开始的字节切片
-// 返回: int 曲线子标签字节长度，格式非法时返回0
-func iccCurveTagByteLen(data []byte) int {
-	if len(data) < 12 {
-		return 0
+// 返回: iccCurve 解析后的曲线结构, int 子标签占用字节长度, bool 标签是否合法可解析
+func parseICCCurveSubtag(data []byte) (iccCurve, int, bool) {
+	c, ok := parseICCCurveTag(data)
+	if !ok {
+		return iccCurve{}, 0, false
 	}
 	switch string(data[:4]) {
 	case "curv":
 		cnt := int(binary.BigEndian.Uint32(data[8:12]))
-		if cnt < 0 || cnt > 65536 {
-			return 0
-		}
-		return 12 + cnt*2
-	case "para":
-		ft := binary.BigEndian.Uint16(data[8:10])
-		paramCounts := [5]int{1, 3, 4, 5, 7}
-		if int(ft) >= len(paramCounts) {
-			return 0
-		}
-		return 12 + paramCounts[ft]*4
+		return c, 12 + cnt*2, true
 	default:
-		return 0
+		paramCounts := [5]int{1, 3, 4, 5, 7}
+		return c, 12 + paramCounts[c.funcType]*4, true
 	}
 }
 
-// evalCLUT 对多维查找表执行1至4维线性插值并输出目标通道数组
+// evalCLUT 对多维查找表执行插值，3维CLUT采用高精度四面体插值，其余维度采用多线性插值
 // 入参: in 归一化[0,1]输入通道向量
 // 返回: [4]float64 插值后的输出通道向量
 func (p *iccLUTPipeline) evalCLUT(in [4]float64) [4]float64 {
 	var out [4]float64
-	if len(p.clutData) == 0 {
-		return in
+	if p.inCh == 3 {
+		return p.evalCLUT3DTetrahedral(in)
 	}
 	var idx0, idx1 [4]int
 	var frac [4]float64
@@ -619,6 +658,63 @@ func (p *iccLUTPipeline) evalCLUT(in [4]float64) [4]float64 {
 	return out
 }
 
+// evalCLUT3DTetrahedral 对3维ICC查找表执行标准6四面体剖分插值以提升灰轴与边界精度
+// 入参: in 归一化[0,1]三维输入向量
+// 返回: [4]float64 四面体插值结果
+func (p *iccLUTPipeline) evalCLUT3DTetrahedral(in [4]float64) [4]float64 {
+	var out [4]float64
+	g0, g1, g2 := p.grid[0], p.grid[1], p.grid[2]
+	x0 := clamp01(in[0]) * float64(g0-1)
+	x1 := clamp01(in[1]) * float64(g1-1)
+	x2 := clamp01(in[2]) * float64(g2-1)
+	i0 := min(int(math.Floor(x0)), g0-1)
+	i1 := min(int(math.Floor(x1)), g1-1)
+	i2 := min(int(math.Floor(x2)), g2-1)
+	j0 := min(i0+1, g0-1)
+	j1 := min(i1+1, g1-1)
+	j2 := min(i2+1, g2-1)
+	fx := x0 - float64(i0)
+	fy := x1 - float64(i1)
+	fz := x2 - float64(i2)
+	s2 := p.outCh
+	s1 := g2 * s2
+	s0 := g1 * s1
+	base := i0*s0 + i1*s1 + i2*s2
+	dx := (j0 - i0) * s0
+	dy := (j1 - i1) * s1
+	dz := (j2 - i2) * s2
+	var o1, o2 int
+	var w0, w1, w2, w3 float64
+	if fx >= fy {
+		if fy >= fz {
+			w0, w1, w2, w3 = 1-fx, fx-fy, fy-fz, fz
+			o1, o2 = dx, dx+dy
+		} else if fx >= fz {
+			w0, w1, w2, w3 = 1-fx, fx-fz, fz-fy, fy
+			o1, o2 = dx, dx+dz
+		} else {
+			w0, w1, w2, w3 = 1-fz, fz-fx, fx-fy, fy
+			o1, o2 = dz, dx+dz
+		}
+	} else {
+		if fz > fy {
+			w0, w1, w2, w3 = 1-fz, fz-fy, fy-fx, fx
+			o1, o2 = dz, dy+dz
+		} else if fz > fx {
+			w0, w1, w2, w3 = 1-fy, fy-fz, fz-fx, fx
+			o1, o2 = dy, dy+dz
+		} else {
+			w0, w1, w2, w3 = 1-fy, fy-fx, fx-fz, fz
+			o1, o2 = dy, dx+dy
+		}
+	}
+	o3 := dx + dy + dz
+	for c := range p.outCh {
+		out[c] = p.clutData[base+c]*w0 + p.clutData[base+o1+c]*w1 + p.clutData[base+o2+c]*w2 + p.clutData[base+o3+c]*w3
+	}
+	return out
+}
+
 // eval 对单个像素向量执行完整的ICC CLUT查找表管线变换
 // 入参: in 归一化输入通道向量
 // 返回: [4]float64 归一化输出通道向量
@@ -628,6 +724,7 @@ func (p *iccLUTPipeline) eval(in [4]float64) [4]float64 {
 	case iccLUTMft1, iccLUTMft2:
 		if p.hasMat {
 			v[0], v[1], v[2] = mat3Vec(p.mat, v[0], v[1], v[2])
+			v[0], v[1], v[2] = clamp01(v[0]), clamp01(v[1]), clamp01(v[2])
 		}
 		for c := range p.inCh {
 			v[c] = p.inCurves[c].toLinear(v[c])
@@ -639,7 +736,7 @@ func (p *iccLUTPipeline) eval(in [4]float64) [4]float64 {
 	case iccLUTMAB:
 		if len(p.inCurves) == p.inCh {
 			for c := range p.inCh {
-				v[c] = p.inCurves[c].toLinear(v[c])
+				v[c] = p.inCurves[c].toLinear(clamp01(v[c]))
 			}
 		}
 		if len(p.clutData) > 0 {
@@ -647,31 +744,31 @@ func (p *iccLUTPipeline) eval(in [4]float64) [4]float64 {
 		}
 		if len(p.mCurves) == p.outCh {
 			for c := range p.outCh {
-				v[c] = p.mCurves[c].toLinear(v[c])
+				v[c] = p.mCurves[c].toLinear(clamp01(v[c]))
 			}
 		}
 		if p.hasMat && p.outCh >= 3 {
 			x, y, z := mat3Vec(p.mat, v[0], v[1], v[2])
-			v[0], v[1], v[2] = x+p.matOff[0], y+p.matOff[1], z+p.matOff[2]
+			v[0], v[1], v[2] = clamp01(x+p.matOff[0]), clamp01(y+p.matOff[1]), clamp01(z+p.matOff[2])
 		}
 		if len(p.outCurves) == p.outCh {
 			for c := range p.outCh {
-				v[c] = p.outCurves[c].toLinear(v[c])
+				v[c] = p.outCurves[c].toLinear(clamp01(v[c]))
 			}
 		}
 	case iccLUTMBA:
 		if len(p.inCurves) == p.inCh {
 			for c := range p.inCh {
-				v[c] = p.inCurves[c].toLinear(v[c])
+				v[c] = p.inCurves[c].toLinear(clamp01(v[c]))
 			}
 		}
 		if p.hasMat && p.inCh >= 3 {
 			x, y, z := mat3Vec(p.mat, v[0], v[1], v[2])
-			v[0], v[1], v[2] = x+p.matOff[0], y+p.matOff[1], z+p.matOff[2]
+			v[0], v[1], v[2] = clamp01(x+p.matOff[0]), clamp01(y+p.matOff[1]), clamp01(z+p.matOff[2])
 		}
 		if len(p.mCurves) == p.inCh {
 			for c := range p.inCh {
-				v[c] = p.mCurves[c].toLinear(v[c])
+				v[c] = p.mCurves[c].toLinear(clamp01(v[c]))
 			}
 		}
 		if len(p.clutData) > 0 {
@@ -679,17 +776,17 @@ func (p *iccLUTPipeline) eval(in [4]float64) [4]float64 {
 		}
 		if len(p.outCurves) == p.outCh {
 			for c := range p.outCh {
-				v[c] = p.outCurves[c].toLinear(v[c])
+				v[c] = p.outCurves[c].toLinear(clamp01(v[c]))
 			}
 		}
 	}
 	return v
 }
 
-// pickA2B 按渲染意图选择最匹配的A2B查找表并按ICC规范回退至A2B0
-// 入参: intent 目标渲染意图
-// 返回: *iccLUTPipeline 选中的A2B管线，不存在时返回nil
-func (p *iccProfileParsed) pickA2B(intent RenderingIntent) *iccLUTPipeline {
+// pickICCLUT 按渲染意图从3槽LUT表中选择最匹配管线并按0至2顺序回退至首个可用表
+// 入参: tbls 感知、相对色度与饱和度3个槽位的LUT管线数组, intent 目标渲染意图
+// 返回: *iccLUTPipeline 选中的LUT管线，全部为空时返回nil
+func pickICCLUT(tbls [3]*iccLUTPipeline, intent RenderingIntent) *iccLUTPipeline {
 	idx := 0
 	switch intent {
 	case IntentRelative, IntentAbsolute:
@@ -697,37 +794,37 @@ func (p *iccProfileParsed) pickA2B(intent RenderingIntent) *iccLUTPipeline {
 	case IntentSaturation:
 		idx = 2
 	}
-	if p.a2b[idx] != nil {
-		return p.a2b[idx]
+	if tbls[idx] != nil {
+		return tbls[idx]
 	}
 	for i := range 3 {
-		if p.a2b[i] != nil {
-			return p.a2b[i]
+		if tbls[i] != nil {
+			return tbls[i]
 		}
 	}
 	return nil
 }
 
-// pickB2A 按渲染意图选择最匹配的B2A查找表并按ICC规范回退至B2A0
-// 入参: intent 目标渲染意图
-// 返回: *iccLUTPipeline 选中的B2A管线，不存在时返回nil
-func (p *iccProfileParsed) pickB2A(intent RenderingIntent) *iccLUTPipeline {
-	idx := 0
-	switch intent {
-	case IntentRelative, IntentAbsolute:
-		idx = 1
-	case IntentSaturation:
-		idx = 2
+// blackPointY 估算ICC配置在相对色度意图下的D50 PCS黑点亮度Y用于Adobe黑点补偿
+// 入参: intent 渲染意图
+// 返回: float64 归一化黑点亮度Y（位于[0,0.5]区间）
+func (p *iccProfileParsed) blackPointY(intent RenderingIntent) float64 {
+	if p.hasBkpt && p.bkpt[1] >= 0 && p.bkpt[1] < 0.5 {
+		return p.bkpt[1]
 	}
-	if p.b2a[idx] != nil {
-		return p.b2a[idx]
-	}
-	for i := range 3 {
-		if p.b2a[i] != nil {
-			return p.b2a[i]
+	lut := pickICCLUT(p.a2b, intent)
+	if lut != nil && lut.outCh == 3 {
+		var blackIn [4]float64
+		if p.colorSpace == "CMYK" {
+			blackIn = [4]float64{1, 1, 1, 1}
+		}
+		out := lut.eval(blackIn)
+		_, y, _ := iccPCSToXYZD50(out, lut.pcs, lut.kind)
+		if y > 0 && y < 0.5 {
+			return y
 		}
 	}
-	return nil
+	return 0
 }
 
 // toXYZD50 将源ICC设备像素平面转换至CIE XYZ D50连接空间
@@ -735,8 +832,11 @@ func (p *iccProfileParsed) pickB2A(intent RenderingIntent) *iccLUTPipeline {
 // 返回: bool 是否成功完成转换
 func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent RenderingIntent, xyzX, xyzY, xyzZ []float64) bool {
 	n := len(xyzX)
-	lut := p.pickA2B(intent)
+	lut := pickICCLUT(p.a2b, intent)
 	if lut != nil {
+		if lut.outCh != 3 {
+			return false
+		}
 		if p.colorSpace == "CMYK" {
 			if len(planes) < 4 || lut.inCh != 4 {
 				return false
@@ -778,17 +878,11 @@ func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent Ren
 		p.applyAbsIntentSrc(intent, xyzX, xyzY, xyzZ)
 		return true
 	}
-	srgbToXYZ, ok := rgbToXYZMatrix(defaultColorEncoding(false))
-	if !ok {
-		return false
-	}
-	adaptD65ToD50 := bradfordAdaptXYZ(iccD65WhiteXYZ[0], iccD65WhiteXYZ[1], iccD65WhiteXYZ[2], iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2])
-	toXYZD50Mat := mat3Mul(adaptD65ToD50, mat3Mul(srgbToXYZ, p.mtrc.iccToSRGB))
 	for i := range n {
 		lr := p.mtrc.trc[0].toLinear(float64(planes[0][i]))
 		lg := p.mtrc.trc[1].toLinear(float64(planes[1][i]))
 		lb := p.mtrc.trc[2].toLinear(float64(planes[2][i]))
-		xyzX[i], xyzY[i], xyzZ[i] = mat3Vec(toXYZD50Mat, lr, lg, lb)
+		xyzX[i], xyzY[i], xyzZ[i] = mat3Vec(p.rgbToXYZD50, lr, lg, lb)
 	}
 	p.applyAbsIntentSrc(intent, xyzX, xyzY, xyzZ)
 	return true
@@ -800,7 +894,7 @@ func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent Ren
 func (p *iccProfileParsed) fromXYZD50(xyzX, xyzY, xyzZ []float64, intent RenderingIntent) ([][]float32, bool) {
 	n := len(xyzX)
 	p.applyAbsIntentDst(intent, xyzX, xyzY, xyzZ)
-	lut := p.pickB2A(intent)
+	lut := pickICCLUT(p.b2a, intent)
 	if lut != nil && lut.inCh == 3 {
 		outCh := lut.outCh
 		if p.colorSpace == "CMYK" && outCh == 4 {
@@ -842,13 +936,7 @@ func (p *iccProfileParsed) fromXYZD50(xyzX, xyzY, xyzZ []float64, intent Renderi
 		}
 		return [][]float32{out}, true
 	}
-	srgbToXYZ, ok := rgbToXYZMatrix(defaultColorEncoding(false))
-	if !ok {
-		return nil, false
-	}
-	adaptD65ToD50 := bradfordAdaptXYZ(iccD65WhiteXYZ[0], iccD65WhiteXYZ[1], iccD65WhiteXYZ[2], iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2])
-	toXYZD50Mat := mat3Mul(adaptD65ToD50, mat3Mul(srgbToXYZ, p.mtrc.iccToSRGB))
-	fromXYZD50Mat, ok := mat3Inv(toXYZD50Mat)
+	fromXYZD50Mat, ok := mat3Inv(p.rgbToXYZD50)
 	if !ok {
 		return nil, false
 	}
@@ -864,15 +952,14 @@ func (p *iccProfileParsed) fromXYZD50(xyzX, xyzY, xyzZ []float64, intent Renderi
 	return [][]float32{r, g, b}, true
 }
 
-// mediaWhiteXYZ 计算绝对色度意图所需的实际媒体白点XYZ，若v4白点已适配为D50则经chad逆矩阵还原
+// mediaWhiteXYZ 计算绝对色度意图所需的实际媒体白点XYZ，v4配置含chad标签时经逆矩阵还原原始白点
 // 返回: [3]float64 媒体白点CIE XYZ坐标, bool 是否存在有效媒体白点
 func (p *iccProfileParsed) mediaWhiteXYZ() ([3]float64, bool) {
 	if !p.hasWtpt || p.wtpt[0] <= 1e-6 || p.wtpt[1] <= 1e-6 || p.wtpt[2] <= 1e-6 {
 		return [3]float64{}, false
 	}
 	mw := p.wtpt
-	nearD50 := math.Abs(mw[0]-iccD50WhiteXYZ[0]) < 1e-3 && math.Abs(mw[1]-iccD50WhiteXYZ[1]) < 1e-3 && math.Abs(mw[2]-iccD50WhiteXYZ[2]) < 1e-3
-	if nearD50 && p.hasChad {
+	if p.version >= 4 && p.hasChad {
 		if invChad, ok := mat3Inv(p.chad); ok {
 			x, y, z := mat3Vec(invChad, mw[0], mw[1], mw[2])
 			if x > 1e-6 && y > 1e-6 && z > 1e-6 {
@@ -920,6 +1007,24 @@ func (p *iccProfileParsed) applyAbsIntentDst(intent RenderingIntent, xyzX, xyzY,
 		xyzX[i] *= sx
 		xyzY[i] *= sy
 		xyzZ[i] *= sz
+	}
+}
+
+// applyBPCXYZD50 按Adobe黑点补偿算法在D50 PCS空间内将源黑点线性映射至目标黑点同时保持白点不变
+// 入参: xyzX X分量切片, xyzY Y分量切片, xyzZ Z分量切片, srcBP 源黑点亮度Y, dstBP 目标黑点亮度Y
+func applyBPCXYZD50(xyzX, xyzY, xyzZ []float64, srcBP, dstBP float64) {
+	if math.Abs(srcBP-dstBP) < 1e-6 || srcBP >= 0.5 || dstBP >= 0.5 {
+		return
+	}
+	scale := (1.0 - dstBP) / (1.0 - srcBP)
+	off := dstBP - srcBP*scale
+	offX := off * iccD50WhiteXYZ[0]
+	offY := off * iccD50WhiteXYZ[1]
+	offZ := off * iccD50WhiteXYZ[2]
+	for i := range xyzX {
+		xyzX[i] = xyzX[i]*scale + offX
+		xyzY[i] = xyzY[i]*scale + offY
+		xyzZ[i] = xyzZ[i]*scale + offZ
 	}
 }
 
@@ -1003,10 +1108,10 @@ func xyzD50ToCIELab(x, y, z float64) (float64, float64, float64) {
 	return 116.0*fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)
 }
 
-// enumPlanesToXYZD50 将枚举ColorEncoding像素平面经EOTF与色度适配转换至CIE XYZ D50
-// 入参: ce 源枚举色彩编码, planes 输入通道平面切片, numColor 源主色通道数, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量
+// enumPlanesToXYZD50 将枚举ColorEncoding像素平面经EOTF与色度适配转换至CIE XYZ D50（绝对意图下输出绝对XYZ）
+// 入参: ce 源枚举色彩编码, planes 输入通道平面切片, numColor 源主色通道数, intent 渲染意图, srcNits 源峰值亮度, oim XYB Opsin逆矩阵, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量
 // 返回: bool 是否成功完成转换
-func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, xyzX, xyzY, xyzZ []float64) bool {
+func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, intent RenderingIntent, srcNits float32, oim OpsinInverseMatrix, xyzX, xyzY, xyzZ []float64) bool {
 	n := len(xyzX)
 	r := make([]float32, n)
 	g := make([]float32, n)
@@ -1021,18 +1126,26 @@ func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, xyzX
 		copy(b, planes[2])
 	}
 	if ce.ColorSpace == ColorSpaceXYB {
-		xybToLinearSRGB(r, g, b, defaultOpsinInverseMatrix, 255.0)
+		if oim == (OpsinInverseMatrix{}) {
+			oim = defaultOpsinInverseMatrix
+		}
+		xybToLinearSRGB(r, g, b, oim, srcNits)
 		ce = defaultColorEncoding(false)
 		ce.TransferFunction = TransferLinear
 	} else {
-		applyTransferEOTF(r, g, b, ce, 255.0)
+		applyTransferEOTF(r, g, b, ce, srcNits)
 	}
+	wx, wy, wz := xyToXYZ(whitePointXY(ce))
 	if ce.ColorSpace == ColorSpaceGray || numColor == 1 {
+		tx, ty, tz := iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2]
+		if intent == IntentAbsolute {
+			tx, ty, tz = wx, wy, wz
+		}
 		for i := range n {
 			lv := float64(r[i])
-			xyzX[i] = lv * iccD50WhiteXYZ[0]
-			xyzY[i] = lv * iccD50WhiteXYZ[1]
-			xyzZ[i] = lv * iccD50WhiteXYZ[2]
+			xyzX[i] = lv * tx
+			xyzY[i] = lv * ty
+			xyzZ[i] = lv * tz
 		}
 		return true
 	}
@@ -1040,9 +1153,11 @@ func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, xyzX
 	if !ok {
 		return false
 	}
-	wx, wy, wz := xyToXYZ(whitePointXY(ce))
-	adapt := bradfordAdaptXYZ(wx, wy, wz, iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2])
-	m := mat3Mul(adapt, rgbXYZ)
+	m := rgbXYZ
+	if intent != IntentAbsolute {
+		adapt := bradfordAdaptXYZ(wx, wy, wz, iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2])
+		m = mat3Mul(adapt, rgbXYZ)
+	}
 	for i := range n {
 		xyzX[i], xyzY[i], xyzZ[i] = mat3Vec(m, float64(r[i]), float64(g[i]), float64(b[i]))
 	}
@@ -1050,25 +1165,29 @@ func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, xyzX
 }
 
 // enumPlanesFromXYZD50 将CIE XYZ D50坐标经色度适配与OETF转换至枚举ColorEncoding像素平面
-// 入参: ce 目标枚举色彩编码, xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量
+// 入参: ce 目标枚举色彩编码, intent 渲染意图, dstNits 目标峰值亮度, xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量
 // 返回: [][]float32 转换后的目标色彩通道平面, bool 是否成功完成转换
-func enumPlanesFromXYZD50(ce ColorEncoding, xyzX, xyzY, xyzZ []float64) ([][]float32, bool) {
+func enumPlanesFromXYZD50(ce ColorEncoding, intent RenderingIntent, dstNits float32, xyzX, xyzY, xyzZ []float64) ([][]float32, bool) {
 	n := len(xyzX)
 	if ce.ColorSpace == ColorSpaceGray {
 		g := make([]float32, n)
 		for i := range n {
 			g[i] = float32(xyzY[i])
 		}
-		applyTransferOETF(g, nil, nil, ce, 255.0)
+		applyTransferOETF(g, nil, nil, ce, dstNits)
 		return [][]float32{g}, true
 	}
 	rgbXYZ, ok := rgbToXYZMatrix(ce)
 	if !ok {
 		return nil, false
 	}
-	wx, wy, wz := xyToXYZ(whitePointXY(ce))
-	adapt := bradfordAdaptXYZ(wx, wy, wz, iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2])
-	fromD50, ok := mat3Inv(mat3Mul(adapt, rgbXYZ))
+	m := rgbXYZ
+	if intent != IntentAbsolute {
+		wx, wy, wz := xyToXYZ(whitePointXY(ce))
+		adapt := bradfordAdaptXYZ(wx, wy, wz, iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2])
+		m = mat3Mul(adapt, rgbXYZ)
+	}
+	fromMat, ok := mat3Inv(m)
 	if !ok {
 		return nil, false
 	}
@@ -1076,9 +1195,9 @@ func enumPlanesFromXYZD50(ce ColorEncoding, xyzX, xyzY, xyzZ []float64) ([][]flo
 	g := make([]float32, n)
 	b := make([]float32, n)
 	for i := range n {
-		lr, lg, lb := mat3Vec(fromD50, xyzX[i], xyzY[i], xyzZ[i])
+		lr, lg, lb := mat3Vec(fromMat, xyzX[i], xyzY[i], xyzZ[i])
 		r[i], g[i], b[i] = float32(lr), float32(lg), float32(lb)
 	}
-	applyTransferOETF(r, g, b, ce, 255.0)
+	applyTransferOETF(r, g, b, ce, dstNits)
 	return [][]float32{r, g, b}, true
 }

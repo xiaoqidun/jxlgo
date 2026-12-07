@@ -134,16 +134,14 @@ func iccUnshuffle(b []byte, width int) {
 	}
 	tmp := make([]byte, n)
 	height := (n + width - 1) / width
-	rem := n % width
-	pos := 0
-	for row := range width {
-		rowLen := height
-		if rem != 0 && row >= rem {
-			rowLen = height - 1
-		}
-		for col := range rowLen {
-			tmp[col*width+row] = b[pos]
-			pos++
+	s := 0
+	j := 0
+	for i := range n {
+		tmp[i] = b[j]
+		j += height
+		if j >= n {
+			s++
+			j = s
 		}
 	}
 	copy(b, tmp)
@@ -154,16 +152,19 @@ func iccUnshuffle(b []byte, width int) {
 // 返回: []byte 重排后的字节切片
 func iccShuffle(src []byte, width int) []byte {
 	n := len(src)
+	if width <= 1 || n <= 1 {
+		return append([]byte(nil), src...)
+	}
 	out := make([]byte, n)
-	pos := 0
-	for row := range width {
-		rowLen := n / width
-		if row < n%width {
-			rowLen++
-		}
-		for col := range rowLen {
-			out[pos] = src[col*width+row]
-			pos++
+	height := (n + width - 1) / width
+	s := 0
+	j := 0
+	for i := range n {
+		out[j] = src[i]
+		j += height
+		if j >= n {
+			s++
+			j = s
 		}
 	}
 	return out
@@ -190,6 +191,9 @@ func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
 	enc := make([]byte, 0, min(encSize, 65536))
 	var b1, b2 byte
 	checkedPreamble := false
+	var outSize uint64
+	var cmdSize uint64
+	var preambleEnd int
 	for i := uint64(0); i < encSize; i++ {
 		ctx := iccContext(int(i), b1, b2)
 		v, err := ed.readUint(br, ctx)
@@ -205,45 +209,34 @@ func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
 		b1 = b
 		if !checkedPreamble && (len(enc) == 20 || i+1 == encSize) {
 			checkedPreamble = true
-			outSz, _, perr := readVarint(enc)
+			outSz, n1, perr := readVarint(enc)
 			if perr != nil || outSz == 0 || outSz > maxICCSize || outSz+65536 < encSize {
 				return nil, formatErr("icc", "invalid ICC preamble size")
+			}
+			cmdSz, n2, perr2 := readVarint(enc[n1:])
+			if perr2 != nil || cmdSz > encSize-uint64(n1+n2) {
+				return nil, formatErr("icc", "invalid ICC command stream size")
 			}
 			if err := checkLimitsMemory(limits, outSz, "decoded ICC profile"); err != nil {
 				return nil, err
 			}
+			outSize = outSz
+			cmdSize = cmdSz
+			preambleEnd = n1 + n2
 		}
 	}
 	if err := ed.finish(br); err != nil {
 		return nil, err
 	}
-	return unpackICCStream(enc, limits)
+	cmds := enc[preambleEnd : preambleEnd+int(cmdSize)]
+	data := enc[preambleEnd+int(cmdSize):]
+	return unpackICCStream(outSize, cmds, data)
 }
 
-// unpackICCStream 解析已熵解码的ICC命令流与数据流并重建原始ICC配置文件
-// 入参: enc 熵解码后的ICC压缩流, limits 资源上限配置
-// 返回: []byte 重建后的ICC配置文件字节, error 命令非法、数据截断或内存超限时返回错误
-func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
-	outSize64, n1, err := readVarint(enc)
-	if err != nil {
-		return nil, formatErr("icc", "invalid ICC output size")
-	}
-	if outSize64 == 0 || outSize64 > maxICCSize {
-		return nil, formatErr("icc", "invalid ICC output size")
-	}
-	if err := checkLimitsMemory(limits, outSize64, "decoded ICC profile"); err != nil {
-		return nil, err
-	}
-	cmdSize64, n2, err := readVarint(enc[n1:])
-	if err != nil {
-		return nil, formatErr("icc", "invalid ICC command size")
-	}
-	pos := n1 + n2
-	if cmdSize64 > uint64(len(enc)-pos) {
-		return nil, formatErr("icc", "ICC command stream exceeds encoded stream")
-	}
-	cmds := enc[pos : pos+int(cmdSize64)]
-	data := enc[pos+int(cmdSize64):]
+// unpackICCStream 解析已校验的ICC命令流与数据流并重建原始ICC配置文件
+// 入参: outSize64 目标ICC配置文件字节总数, cmds ICC命令流切片, data ICC数据流切片
+// 返回: []byte 重建后的ICC配置文件字节, error 命令非法或数据截断时返回错误
+func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 	cmdPos := 0
 	dataPos := 0
 	outSize := int(outSize64)
@@ -263,99 +256,100 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 		}
 		return out, nil
 	}
-	if cmdPos < len(cmds) {
-		v, n, err := readVarint(cmds[cmdPos:])
-		if err != nil {
-			return nil, formatErr("icc", "invalid ICC tag count")
+	if len(cmds) == 0 {
+		return nil, formatErr("icc", "empty ICC command stream")
+	}
+	v, n, err := readVarint(cmds[cmdPos:])
+	if err != nil {
+		return nil, formatErr("icc", "invalid ICC tag count")
+	}
+	cmdPos += n
+	if v != 0 {
+		numTags := v - 1
+		if outSize < 132 || numTags > 0xffffffff || numTags > uint64(outSize-132)/12 {
+			return nil, formatErr("icc", "ICC tag count exceeds output_size")
 		}
-		cmdPos += n
-		if v != 0 {
-			numTags := v - 1
-			if outSize < 132 || numTags > 0xffffffff || numTags > uint64(outSize-132)/12 {
-				return nil, formatErr("icc", "ICC tag count exceeds output_size")
+		out = binary.BigEndian.AppendUint32(out, uint32(numTags))
+		prevTagStart := numTags*12 + 128
+		prevTagSize := uint64(0)
+		emitted := uint64(0)
+		for cmdPos < len(cmds) {
+			cmd := cmds[cmdPos]
+			cmdPos++
+			tagcode := cmd & 63
+			if tagcode == 0 {
+				break
 			}
-			out = binary.BigEndian.AppendUint32(out, uint32(numTags))
-			prevTagStart := numTags*12 + 128
-			prevTagSize := uint64(0)
-			emitted := uint64(0)
-			for cmdPos < len(cmds) {
-				cmd := cmds[cmdPos]
-				cmdPos++
-				tagcode := cmd & 63
-				if tagcode == 0 {
-					break
+			var tag [4]byte
+			switch {
+			case tagcode == 1:
+				if dataPos+4 > len(data) {
+					return nil, formatErr("icc", "truncated custom ICC tag")
 				}
-				var tag [4]byte
-				switch {
-				case tagcode == 1:
-					if dataPos+4 > len(data) {
-						return nil, formatErr("icc", "truncated custom ICC tag")
-					}
-					copy(tag[:], data[dataPos:dataPos+4])
-					dataPos += 4
-				case tagcode == 2:
-					tag = [4]byte{'r', 'T', 'R', 'C'}
-				case tagcode == 3:
-					tag = [4]byte{'r', 'X', 'Y', 'Z'}
-				case tagcode >= 4 && tagcode < 21:
-					copy(tag[:], iccTagStrings[tagcode-4])
-				default:
-					return nil, formatErr("icc", "invalid ICC tagcode")
+				copy(tag[:], data[dataPos:dataPos+4])
+				dataPos += 4
+			case tagcode == 2:
+				tag = [4]byte{'r', 'T', 'R', 'C'}
+			case tagcode == 3:
+				tag = [4]byte{'r', 'X', 'Y', 'Z'}
+			case tagcode >= 4 && tagcode < 21:
+				copy(tag[:], iccTagStrings[tagcode-4])
+			default:
+				return nil, formatErr("icc", "invalid ICC tagcode")
+			}
+			tagStart := prevTagStart + prevTagSize
+			if cmd&64 != 0 {
+				ts, n, err := readVarint(cmds[cmdPos:])
+				if err != nil {
+					return nil, formatErr("icc", "invalid ICC tagstart")
 				}
-				tagStart := prevTagStart + prevTagSize
-				if cmd&64 != 0 {
-					ts, n, err := readVarint(cmds[cmdPos:])
-					if err != nil {
-						return nil, formatErr("icc", "invalid ICC tagstart")
-					}
-					cmdPos += n
-					tagStart = ts
+				cmdPos += n
+				tagStart = ts
+			}
+			tagSize := prevTagSize
+			tagStr := string(tag[:])
+			if tagStr == "rXYZ" || tagStr == "gXYZ" || tagStr == "bXYZ" || tagStr == "kXYZ" || tagStr == "wtpt" || tagStr == "bkpt" || tagStr == "lumi" {
+				tagSize = 20
+			}
+			if cmd&128 != 0 {
+				ts, n, err := readVarint(cmds[cmdPos:])
+				if err != nil {
+					return nil, formatErr("icc", "invalid ICC tagsize")
 				}
-				tagSize := prevTagSize
-				tagStr := string(tag[:])
-				if tagStr == "rXYZ" || tagStr == "gXYZ" || tagStr == "bXYZ" || tagStr == "kXYZ" || tagStr == "wtpt" || tagStr == "bkpt" || tagStr == "lumi" {
-					tagSize = 20
-				}
-				if cmd&128 != 0 {
-					ts, n, err := readVarint(cmds[cmdPos:])
-					if err != nil {
-						return nil, formatErr("icc", "invalid ICC tagsize")
-					}
-					cmdPos += n
-					tagSize = ts
-				}
-				if tagStart > 0xffffffff || tagSize > 0xffffffff {
-					return nil, formatErr("icc", "ICC tag offset or size overflows uint32")
-				}
-				prevTagStart = tagStart
-				prevTagSize = tagSize
-				out = append(out, tag[:]...)
+				cmdPos += n
+				tagSize = ts
+			}
+			if tagStart > 0xffffffff || tagSize > 0xffffffff {
+				return nil, formatErr("icc", "ICC tag offset or size overflows uint32")
+			}
+			prevTagStart = tagStart
+			prevTagSize = tagSize
+			out = append(out, tag[:]...)
+			out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
+			out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+			emitted++
+			if tagcode == 2 {
+				out = append(out, 'g', 'T', 'R', 'C')
 				out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
 				out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
-				emitted++
-				if tagcode == 2 {
-					out = append(out, 'g', 'T', 'R', 'C')
-					out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
-					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
-					out = append(out, 'b', 'T', 'R', 'C')
-					out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
-					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
-					emitted += 2
-				} else if tagcode == 3 {
-					if tagSize > (0xffffffff-tagStart)/2 {
-						return nil, formatErr("icc", "ICC XYZ tag offsets overflow uint32")
-					}
-					out = append(out, 'g', 'X', 'Y', 'Z')
-					out = binary.BigEndian.AppendUint32(out, uint32(tagStart+tagSize))
-					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
-					out = append(out, 'b', 'X', 'Y', 'Z')
-					out = binary.BigEndian.AppendUint32(out, uint32(tagStart+2*tagSize))
-					out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
-					emitted += 2
+				out = append(out, 'b', 'T', 'R', 'C')
+				out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
+				out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+				emitted += 2
+			} else if tagcode == 3 {
+				if tagSize > (0xffffffff-tagStart)/2 {
+					return nil, formatErr("icc", "ICC XYZ tag offsets overflow uint32")
 				}
-				if len(out) > outSize || emitted > numTags {
-					return nil, formatErr("icc", "ICC tag list exceeds output_size")
-				}
+				out = append(out, 'g', 'X', 'Y', 'Z')
+				out = binary.BigEndian.AppendUint32(out, uint32(tagStart+tagSize))
+				out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+				out = append(out, 'b', 'X', 'Y', 'Z')
+				out = binary.BigEndian.AppendUint32(out, uint32(tagStart+2*tagSize))
+				out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
+				emitted += 2
+			}
+			if len(out) > outSize || emitted > numTags {
+				return nil, formatErr("icc", "ICC tag list exceeds output_size")
 			}
 		}
 	}
@@ -399,7 +393,7 @@ func unpackICCStream(enc []byte, limits Limits) ([]byte, error) {
 			cmdPos++
 			width := int(flags&3) + 1
 			order := int(flags&12) >> 2
-			if width == 3 || order == 3 {
+			if flags >= 32 || width == 3 || order == 3 {
 				return nil, formatErr("icc", "invalid ICC predict width or order")
 			}
 			strideU := uint64(width)
@@ -515,7 +509,7 @@ func findICCTypeCmd(b []byte) (byte, bool) {
 // 入参: bw 比特流写入器, icc 原始ICC配置文件字节
 // 返回: error 熵编码失败时返回错误
 func encodeICCProfile(bw *bitWriter, icc []byte) error {
-	if len(icc) == 0 || uint64(len(icc)) > 0xffffffff {
+	if len(icc) == 0 || uint64(len(icc)) > maxICCSize {
 		return formatErr("icc", "invalid ICC profile size")
 	}
 	outSize := uint64(len(icc))
