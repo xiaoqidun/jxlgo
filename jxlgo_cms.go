@@ -95,10 +95,10 @@ func NewBuiltinCMSWithBPC() ColorManagementSystem {
 // 入参: srcCE 源色彩编码, srcICC 源ICC配置字节, dstCE 目标色彩编码, dstICC 目标ICC配置字节, planes 输入通道平面切片, numColor 源主色通道数
 // 返回: [][]float32 转换后的通道平面切片, bool 是否成功完成色彩转换
 func (b builtinCMS) Transform(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncoding, dstICC []byte, planes [][]float32, numColor int) ([][]float32, bool) {
-	return b.transformWithContext(srcCE, srcICC, dstCE, dstICC, planes, numColor, 255.0, 255.0, defaultOpsinInverseMatrix)
+	return b.transformWithContext(srcCE, srcICC, dstCE, dstICC, planes, numColor, 0, 0, defaultOpsinInverseMatrix)
 }
 
-// transformWithContext 按指定亮度标尺与Opsin矩阵执行内置CMS转换并自动应用相对意图黑点补偿
+// transformWithContext 按指定亮度标尺与Opsin矩阵执行内置CMS转换并自动应用非绝对意图黑点补偿
 // 入参: srcCE 源色彩编码, srcICC 源ICC配置字节, dstCE 目标色彩编码, dstICC 目标ICC配置字节, planes 输入通道平面切片, numColor 源主色通道数, srcNits 源峰值亮度, dstNits 目标峰值亮度, oim XYB Opsin逆矩阵
 // 返回: [][]float32 转换后的通道平面切片, bool 是否成功完成色彩转换
 func (b builtinCMS) transformWithContext(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncoding, dstICC []byte, planes [][]float32, numColor int, srcNits, dstNits float32, oim OpsinInverseMatrix) ([][]float32, bool) {
@@ -131,6 +131,30 @@ func (b builtinCMS) transformWithContext(srcCE ColorEncoding, srcICC []byte, dst
 		if dstProf == nil {
 			return nil, false
 		}
+	}
+	resolveDefaultNits := func(prof *iccProfileParsed, ce ColorEncoding) float32 {
+		if prof != nil && prof.hasCICP {
+			switch prof.cicpCE.TransferFunction {
+			case TransferHLG:
+				return 1000.0
+			case TransferPQ:
+				return 10000.0
+			}
+			return 255.0
+		}
+		if isHDRTransfer(ce) {
+			if ce.TransferFunction == TransferPQ {
+				return 10000.0
+			}
+			return 1000.0
+		}
+		return 255.0
+	}
+	if srcNits <= 0 {
+		srcNits = resolveDefaultNits(srcProf, srcCE)
+	}
+	if dstNits <= 0 {
+		dstNits = resolveDefaultNits(dstProf, dstCE)
 	}
 	intent := dstCE.RenderingIntent
 	evalDeviceLink := func(linkProf *iccProfileParsed) ([][]float32, bool) {
@@ -233,7 +257,7 @@ func (b builtinCMS) transformWithContext(srcCE ColorEncoding, srcICC []byte, dst
 			return nil, false
 		}
 	}
-	if b.bpc && intent == IntentRelative && (srcProf != nil || dstProf != nil) {
+	if b.bpc && intent != IntentAbsolute && (srcProf != nil || dstProf != nil) {
 		srcBP := 0.0
 		if srcProf != nil {
 			srcBP = srcProf.blackPointY(intent)
@@ -253,7 +277,7 @@ func (b builtinCMS) transformWithContext(srcCE ColorEncoding, srcICC []byte, dst
 		}
 	} else {
 		var ok bool
-		outColor, ok = enumPlanesFromXYZD50(dstCE, intent, dstNits, xyzX, xyzY, xyzZ)
+		outColor, ok = enumPlanesFromXYZD50(dstCE, intent, dstNits, oim, xyzX, xyzY, xyzZ)
 		if !ok {
 			return nil, false
 		}
@@ -367,7 +391,7 @@ func parseFullICCProfile(raw []byte) *iccProfileParsed {
 		}
 	}
 	prof.mtrc, prof.rgbToXYZD50 = parseICCMatrixTRCBasic(tags, cs, pcs)
-	if !hasLUT && prof.mtrc == nil {
+	if !hasLUT && prof.mtrc == nil && !prof.hasCICP {
 		return nil
 	}
 	return prof
@@ -891,7 +915,7 @@ func (p *iccLUTPipeline) eval(in [4]float64) [4]float64 {
 	return v
 }
 
-// pickICCLUT 按渲染意图从3槽LUT表中选择最匹配管线并按0至2顺序回退至首个可用表
+// pickICCLUT 按渲染意图从3槽LUT表中选择最匹配管线并在缺失时按ICC.1:2022回退至0号槽表
 // 入参: tbls 感知、相对色度与饱和度3个槽位的LUT管线数组, intent 目标渲染意图
 // 返回: *iccLUTPipeline 选中的LUT管线，全部为空时返回nil
 func pickICCLUT(tbls [3]*iccLUTPipeline, intent RenderingIntent) *iccLUTPipeline {
@@ -905,10 +929,8 @@ func pickICCLUT(tbls [3]*iccLUTPipeline, intent RenderingIntent) *iccLUTPipeline
 	if tbls[idx] != nil {
 		return tbls[idx]
 	}
-	for i := range 3 {
-		if tbls[i] != nil {
-			return tbls[i]
-		}
+	if tbls[0] != nil {
+		return tbls[0]
 	}
 	return nil
 }
@@ -950,17 +972,28 @@ func parseCICPColorEncoding(prim, tf byte, intent RenderingIntent) (ColorEncodin
 	return ce, true
 }
 
-// blackPointY 估算ICC配置在相对色度意图下的D50 PCS黑点亮度Y用于Adobe黑点补偿
+// blackPointY 按指定渲染意图估算ICC配置的D50 PCS黑点亮度Y用于Adobe黑点补偿
 // 入参: intent 渲染意图
 // 返回: float64 归一化黑点亮度Y（位于[0,0.5]区间）
 func (p *iccProfileParsed) blackPointY(intent RenderingIntent) float64 {
+	if p.hasCICP && isHDRTransfer(p.cicpCE) {
+		return 0
+	}
 	a2b := pickICCLUT(p.a2b, intent)
+	if (intent == IntentRelative || intent == IntentAbsolute) && p.a2b[1] == nil && p.mtrc != nil {
+		a2b = nil
+	}
 	if a2b != nil && a2b.outCh == 3 {
 		b2a := pickICCLUT(p.b2a, intent)
+		if (intent == IntentRelative || intent == IntentAbsolute) && p.b2a[1] == nil && p.mtrc != nil {
+			b2a = nil
+		}
 		if b2a != nil && b2a.inCh == 3 && b2a.outCh == a2b.inCh {
+			var xs [26]float64
+			var ys [26]float64
 			minY := 1.0
-			for step := range 5 {
-				lStar := float64(step) * 5.0
+			for step := range 26 {
+				lStar := float64(step) * 2.0
 				lx := (lStar + 16.0) / 116.0
 				yRef := lx * lx * lx
 				if lStar <= 8.0 {
@@ -970,8 +1003,28 @@ func (p *iccProfileParsed) blackPointY(intent RenderingIntent) float64 {
 				dev := b2a.eval(pcsIn)
 				pcsOut := a2b.eval(dev)
 				_, y, _ := iccPCSToXYZD50(pcsOut, a2b.pcs, a2b.kind)
+				xs[step] = yRef
+				ys[step] = y
 				if y >= 0 && y < minY {
 					minY = y
+				}
+			}
+			var s0, s1, s2, sy0, sy1 float64
+			for step := 5; step < 26; step++ {
+				if ys[step] > minY+1e-4 && ys[step] < 0.5 {
+					x := xs[step]
+					y := ys[step]
+					s0 += 1.0
+					s1 += x
+					s2 += x * x
+					sy0 += y
+					sy1 += x * y
+				}
+			}
+			if det := s0*s2 - s1*s1; s0 >= 3 && math.Abs(det) > 1e-12 {
+				intercept := (s2*sy0 - s1*sy1) / det
+				if intercept >= 0 && intercept < minY {
+					minY = intercept
 				}
 			}
 			if minY < 0.5 {
@@ -1018,8 +1071,8 @@ func (p *iccProfileParsed) blackPointY(intent RenderingIntent) float64 {
 // 入参: planes 输入通道平面切片, numColor 源主色通道数, intent 渲染意图, srcNits 源峰值亮度, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量
 // 返回: bool 是否成功完成转换
 func (p *iccProfileParsed) toXYZD50WithNits(planes [][]float32, numColor int, intent RenderingIntent, srcNits float32, xyzX, xyzY, xyzZ []float64) bool {
-	if p.hasCICP && numColor == 3 && isHDRTransfer(p.cicpCE) {
-		return enumPlanesToXYZD50(p.cicpCE, planes, 3, intent, srcNits, defaultOpsinInverseMatrix, xyzX, xyzY, xyzZ)
+	if p.hasCICP && (numColor == 3 || numColor == 1) && (isHDRTransfer(p.cicpCE) || (p.mtrc == nil && pickICCLUT(p.a2b, intent) == nil)) {
+		return enumPlanesToXYZD50(p.cicpCE, planes, numColor, intent, srcNits, defaultOpsinInverseMatrix, xyzX, xyzY, xyzZ)
 	}
 	return p.toXYZD50(planes, numColor, intent, xyzX, xyzY, xyzZ)
 }
@@ -1028,8 +1081,8 @@ func (p *iccProfileParsed) toXYZD50WithNits(planes [][]float32, numColor int, in
 // 入参: xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量, intent 渲染意图, dstNits 目标峰值亮度
 // 返回: [][]float32 目标设备色彩通道平面, bool 是否成功完成转换
 func (p *iccProfileParsed) fromXYZD50WithNits(xyzX, xyzY, xyzZ []float64, intent RenderingIntent, dstNits float32) ([][]float32, bool) {
-	if p.hasCICP && isHDRTransfer(p.cicpCE) {
-		return enumPlanesFromXYZD50(p.cicpCE, intent, dstNits, xyzX, xyzY, xyzZ)
+	if p.hasCICP && (isHDRTransfer(p.cicpCE) || (p.mtrc == nil && pickICCLUT(p.b2a, intent) == nil)) {
+		return enumPlanesFromXYZD50(p.cicpCE, intent, dstNits, defaultOpsinInverseMatrix, xyzX, xyzY, xyzZ)
 	}
 	return p.fromXYZD50(xyzX, xyzY, xyzZ, intent)
 }
@@ -1040,6 +1093,9 @@ func (p *iccProfileParsed) fromXYZD50WithNits(xyzX, xyzY, xyzZ []float64, intent
 func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent RenderingIntent, xyzX, xyzY, xyzZ []float64) bool {
 	n := len(xyzX)
 	lut := pickICCLUT(p.a2b, intent)
+	if (intent == IntentRelative || intent == IntentAbsolute) && p.a2b[1] == nil && p.mtrc != nil {
+		lut = nil
+	}
 	if lut != nil {
 		if lut.outCh != 3 {
 			return false
@@ -1075,7 +1131,7 @@ func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent Ren
 	if p.mtrc == nil {
 		return false
 	}
-	if p.mtrc.isGray || numColor == 1 {
+	if p.mtrc.isGray {
 		for i := range n {
 			lv := p.mtrc.trc[0].toLinear(float64(planes[0][i]))
 			xyzX[i] = lv * iccD50WhiteXYZ[0]
@@ -1085,10 +1141,13 @@ func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent Ren
 		p.applyAbsIntentSrc(intent, xyzX, xyzY, xyzZ)
 		return true
 	}
+	p0 := planes[0]
+	p1 := planes[min(1, numColor-1)]
+	p2 := planes[min(2, numColor-1)]
 	for i := range n {
-		lr := p.mtrc.trc[0].toLinear(float64(planes[0][i]))
-		lg := p.mtrc.trc[1].toLinear(float64(planes[1][i]))
-		lb := p.mtrc.trc[2].toLinear(float64(planes[2][i]))
+		lr := p.mtrc.trc[0].toLinear(float64(p0[i]))
+		lg := p.mtrc.trc[1].toLinear(float64(p1[i]))
+		lb := p.mtrc.trc[2].toLinear(float64(p2[i]))
 		xyzX[i], xyzY[i], xyzZ[i] = mat3Vec(p.rgbToXYZD50, lr, lg, lb)
 	}
 	p.applyAbsIntentSrc(intent, xyzX, xyzY, xyzZ)
@@ -1102,6 +1161,9 @@ func (p *iccProfileParsed) fromXYZD50(xyzX, xyzY, xyzZ []float64, intent Renderi
 	n := len(xyzX)
 	p.applyAbsIntentDst(intent, xyzX, xyzY, xyzZ)
 	lut := pickICCLUT(p.b2a, intent)
+	if (intent == IntentRelative || intent == IntentAbsolute) && p.b2a[1] == nil && p.mtrc != nil {
+		lut = nil
+	}
 	if lut != nil && lut.inCh == 3 {
 		outCh := lut.outCh
 		if p.colorSpace == "CMYK" && outCh == 4 {
@@ -1174,13 +1236,15 @@ func (p *iccProfileParsed) applyAbsIntentSrc(intent RenderingIntent, xyzX, xyzY,
 	if intent != IntentAbsolute {
 		return
 	}
-	if p.version >= 4 && (p.profileClass == "mntr" || p.profileClass == "spac") && p.hasChad {
+	if p.version >= 4 && (p.profileClass == "mntr" || p.profileClass == "spac" || p.profileClass == "scnr" || p.profileClass == "prtr") && p.hasChad {
 		if invChad, ok := mat3Inv(p.chad); ok {
 			sx, sy, sz := 1.0, 1.0, 1.0
-			if mw, hasMW := p.mediaWhiteXYZ(); hasMW {
-				sx = mw[0] / iccD50WhiteXYZ[0]
-				sy = mw[1] / iccD50WhiteXYZ[1]
-				sz = mw[2] / iccD50WhiteXYZ[2]
+			if p.profileClass != "mntr" {
+				if mw, hasMW := p.mediaWhiteXYZ(); hasMW {
+					sx = mw[0] / iccD50WhiteXYZ[0]
+					sy = mw[1] / iccD50WhiteXYZ[1]
+					sz = mw[2] / iccD50WhiteXYZ[2]
+				}
 			}
 			for i := range xyzX {
 				x, y, z := mat3Vec(invChad, xyzX[i]*sx, xyzY[i]*sy, xyzZ[i]*sz)
@@ -1209,13 +1273,15 @@ func (p *iccProfileParsed) applyAbsIntentDst(intent RenderingIntent, xyzX, xyzY,
 	if intent != IntentAbsolute {
 		return
 	}
-	if p.version >= 4 && (p.profileClass == "mntr" || p.profileClass == "spac") && p.hasChad {
+	if p.version >= 4 && (p.profileClass == "mntr" || p.profileClass == "spac" || p.profileClass == "scnr" || p.profileClass == "prtr") && p.hasChad {
 		if _, ok := mat3Inv(p.chad); ok {
 			sx, sy, sz := 1.0, 1.0, 1.0
-			if mw, hasMW := p.mediaWhiteXYZ(); hasMW {
-				sx = iccD50WhiteXYZ[0] / mw[0]
-				sy = iccD50WhiteXYZ[1] / mw[1]
-				sz = iccD50WhiteXYZ[2] / mw[2]
+			if p.profileClass != "mntr" {
+				if mw, hasMW := p.mediaWhiteXYZ(); hasMW {
+					sx = iccD50WhiteXYZ[0] / mw[0]
+					sy = iccD50WhiteXYZ[1] / mw[1]
+					sz = iccD50WhiteXYZ[2] / mw[2]
+				}
 			}
 			for i := range xyzX {
 				x, y, z := mat3Vec(p.chad, xyzX[i], xyzY[i], xyzZ[i])
@@ -1373,6 +1439,7 @@ func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, inte
 		if oim == (OpsinInverseMatrix{}) {
 			oim = defaultOpsinInverseMatrix
 		}
+		unscaleXYBPlanes(r, g, b)
 		xybToLinearSRGB(r, g, b, oim, srcNits)
 		ce = defaultColorEncoding(false)
 		ce.TransferFunction = TransferLinear
@@ -1409,9 +1476,9 @@ func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, inte
 }
 
 // enumPlanesFromXYZD50 将CIE XYZ D50坐标经色度适配与OETF转换至枚举ColorEncoding像素平面
-// 入参: ce 目标枚举色彩编码, intent 渲染意图, dstNits 目标峰值亮度, xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量
+// 入参: ce 目标枚举色彩编码, intent 渲染意图, dstNits 目标峰值亮度, oim XYB Opsin逆矩阵, xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量
 // 返回: [][]float32 转换后的目标色彩通道平面, bool 是否成功完成转换
-func enumPlanesFromXYZD50(ce ColorEncoding, intent RenderingIntent, dstNits float32, xyzX, xyzY, xyzZ []float64) ([][]float32, bool) {
+func enumPlanesFromXYZD50(ce ColorEncoding, intent RenderingIntent, dstNits float32, oim OpsinInverseMatrix, xyzX, xyzY, xyzZ []float64) ([][]float32, bool) {
 	n := len(xyzX)
 	if ce.ColorSpace == ColorSpaceGray {
 		g := make([]float32, n)
@@ -1420,6 +1487,27 @@ func enumPlanesFromXYZD50(ce ColorEncoding, intent RenderingIntent, dstNits floa
 		}
 		applyTransferOETF(g, nil, nil, ce, dstNits)
 		return [][]float32{g}, true
+	}
+	if ce.ColorSpace == ColorSpaceXYB {
+		toLinMat := xyzD50ToSRGBMat
+		if intent == IntentAbsolute {
+			if invAbs, ok := mat3Inv(srgbToXYZMat); ok {
+				toLinMat = invAbs
+			}
+		}
+		r := make([]float32, n)
+		g := make([]float32, n)
+		b := make([]float32, n)
+		for i := range n {
+			lr, lg, lb := mat3Vec(toLinMat, xyzX[i], xyzY[i], xyzZ[i])
+			r[i], g[i], b[i] = float32(lr), float32(lg), float32(lb)
+		}
+		if oim == (OpsinInverseMatrix{}) {
+			oim = defaultOpsinInverseMatrix
+		}
+		xp, yp, bp := linearSRGBToXYB(r, g, b, oim, dstNits)
+		scaleXYBPlanes(xp, yp, bp)
+		return [][]float32{xp, yp, bp}, true
 	}
 	rgbXYZ, ok := rgbToXYZMatrix(ce)
 	if !ok {

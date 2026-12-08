@@ -589,7 +589,7 @@ func applyTransformMeta(mi *modularImage, tr *modularTransform) error {
 			res := make([]modularChannel, p.numC)
 			for c := begin; c <= end; c++ {
 				ch := &mi.channels[c]
-				if (p.horizontal && ch.hshift >= 30) || (!p.horizontal && ch.vshift >= 30) {
+				if (p.horizontal && ch.hshift > 30) || (!p.horizontal && ch.vshift > 30) {
 					return formatErr("modular", "squeeze shift exceeds 30")
 				}
 				w, h := ch.w, ch.h
@@ -1377,7 +1377,7 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 	for c := range tr.numC {
 		d := make([]int32, w*h)
 		var wst *wpState
-		if tr.dPred == 6 {
+		if tr.dPred == 6 && nbDel > 0 {
 			wst = newWPState(mi.wp, w)
 		}
 		palRow := paletteCh.data[c*paletteCh.w : (c+1)*paletteCh.w]
@@ -1423,20 +1423,20 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 						val <<= bps - 8
 					}
 				}
-				var wv, nv, nwv, nev, nnv, neev, wwv int64
-				var wpPred int64
 				if isDelta || wst != nil {
-					wv, nv, nwv, nev, nnv, neev, wwv = modNeighbors(d, w, x, y)
+					wv, nv, nwv, nev, nnv, neev, wwv := modNeighbors(d, w, x, y)
+					var wpPred int64
 					if wst != nil {
 						wpPred, _ = wst.predict(x, y, wv, nv, nwv, nev, nnv)
 					}
+					if isDelta {
+						val += modPredict(tr.dPred, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
+					}
 				}
-				if isDelta {
-					val += modPredict(tr.dPred, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
-				}
-				d[rowOff+x] = int32(val)
+				iv := int32(val)
+				d[rowOff+x] = iv
 				if wst != nil {
-					wst.update(x, val)
+					wst.update(x, int64(iv))
 				}
 			}
 		}

@@ -230,7 +230,14 @@ func writeSizeHeader(bw *bitWriter, width, height uint32) error {
 	if width == 0 || height == 0 {
 		return formatErr("header", "zero image dimension")
 	}
-	div8 := height%8 == 0 && height <= 256 && (width%8 == 0 && width <= 256)
+	ratio := uint32(0)
+	for r := uint32(1); r <= 7; r++ {
+		if aspectRatioWidth(height, r) == uint64(width) {
+			ratio = r
+			break
+		}
+	}
+	div8 := height%8 == 0 && height <= 256 && (ratio != 0 || (width%8 == 0 && width <= 256))
 	bw.writeBool(div8)
 	if div8 {
 		bw.writeBits(uint64(height/8-1), 5)
@@ -239,7 +246,10 @@ func writeSizeHeader(bw *bitWriter, width, height uint32) error {
 			return err
 		}
 	}
-	bw.writeBits(0, 3)
+	bw.writeBits(uint64(ratio), 3)
+	if ratio != 0 {
+		return nil
+	}
 	if div8 {
 		bw.writeBits(uint64(width/8-1), 5)
 		return nil
@@ -288,7 +298,7 @@ func readPreviewHeader(br *bitReader) (PreviewHeader, error) {
 			return PreviewHeader{}, err
 		}
 	}
-	if width == 0 || height == 0 || width > 4096 || height > 4096 {
+	if width == 0 || height == 0 {
 		return PreviewHeader{}, formatErr("header", "invalid preview dimensions")
 	}
 	return PreviewHeader{Width: width, Height: height}, nil
@@ -298,17 +308,17 @@ func readPreviewHeader(br *bitReader) (PreviewHeader, error) {
 // 入参: bw 位流写入器, p 预览尺寸头
 // 返回: error 尺寸非法或写入越界错误
 func writePreviewHeader(bw *bitWriter, p PreviewHeader) error {
-	if p.Width == 0 || p.Height == 0 || p.Width > 4096 || p.Height > 4096 {
+	if p.Width == 0 || p.Height == 0 {
 		return formatErr("header", "invalid preview dimensions")
 	}
 	ratio := uint64(0)
 	for r := uint32(1); r <= 7; r++ {
-		if uint32(aspectRatioWidth(p.Height, r)) == p.Width {
+		if aspectRatioWidth(p.Height, r) == uint64(p.Width) {
 			ratio = uint64(r)
 			break
 		}
 	}
-	canDiv8 := p.Height%8 == 0 && (ratio != 0 || p.Width%8 == 0)
+	canDiv8 := p.Height%8 == 0 && p.Height <= 4352 && (ratio != 0 || (p.Width%8 == 0 && p.Width <= 4352))
 	bw.writeBool(canDiv8)
 	if canDiv8 {
 		if err := bw.writeU32(p.Height/8, 16, 0, 32, 0, 1, 5, 33, 9); err != nil {
@@ -573,6 +583,9 @@ func writeExtraChannelInfo(bw *bitWriter, ec ExtraChannelInfo) error {
 	}
 	if ec.Type == ExtraChannelSpotColor {
 		for i := range 4 {
+			if err := validateF16(ec.SpotColor[i]); err != nil {
+				return formatErr("header", "invalid spot color parameter")
+			}
 			bw.writeF16(ec.SpotColor[i])
 		}
 	}
@@ -898,10 +911,16 @@ func writeToneMapping(bw *bitWriter, tm ToneMapping) error {
 	if tm.IntensityTarget == 0 {
 		tm.IntensityTarget = 255.0
 	}
-	if math.IsNaN(float64(tm.IntensityTarget)) || math.IsInf(float64(tm.IntensityTarget), 0) ||
-		math.IsNaN(float64(tm.MinNits)) || math.IsInf(float64(tm.MinNits), 0) ||
-		math.IsNaN(float64(tm.LinearBelow)) || math.IsInf(float64(tm.LinearBelow), 0) ||
-		tm.IntensityTarget <= 0 || tm.MinNits < 0 || tm.MinNits > tm.IntensityTarget ||
+	if err := validateF16(tm.IntensityTarget); err != nil {
+		return formatErr("header", "invalid tone mapping parameters")
+	}
+	if err := validateF16(tm.MinNits); err != nil {
+		return formatErr("header", "invalid tone mapping parameters")
+	}
+	if err := validateF16(tm.LinearBelow); err != nil {
+		return formatErr("header", "invalid tone mapping parameters")
+	}
+	if tm.IntensityTarget <= 0 || f16ToF32(f32ToF16(tm.IntensityTarget)) <= 0 || tm.MinNits < 0 || tm.MinNits > tm.IntensityTarget ||
 		tm.LinearBelow < 0 || (tm.RelativeToMax && tm.LinearBelow > 1.0) {
 		return formatErr("header", "invalid tone mapping parameters")
 	}
@@ -1039,6 +1058,9 @@ func readCodestreamHeader(br *bitReader, limits Limits) (*codestreamHeader, erro
 				if err != nil {
 					return nil, err
 				}
+				if uint64(hdr.intrWidth) > 1<<30 || uint64(hdr.intrHeight) > 1<<30 || uint64(hdr.intrWidth)*uint64(hdr.intrHeight) > 1<<40 {
+					return nil, formatErr("header", "intrinsic dimensions exceed Level 10 limits")
+				}
 			}
 			hdr.havePreview, err = br.readBool()
 			if err != nil {
@@ -1156,14 +1178,58 @@ func readCodestreamHeader(br *bitReader, limits Limits) (*codestreamHeader, erro
 	return hdr, nil
 }
 
+// roundtripOpsinMatrixF16 将自定义Opsin逆矩阵及其偏置参数按JXL半精度F16舍入以保证编解码一致
+// 入参: om 原始Opsin逆矩阵参数
+// 返回: OpsinInverseMatrix 经F16往返舍入后的Opsin逆矩阵参数
+func roundtripOpsinMatrixF16(om OpsinInverseMatrix) OpsinInverseMatrix {
+	if om == (OpsinInverseMatrix{}) || om == defaultOpsinInverseMatrix {
+		return defaultOpsinInverseMatrix
+	}
+	for i := range 9 {
+		om.Matrix[i] = f16ToF32(f32ToF16(om.Matrix[i]))
+	}
+	for i := range 3 {
+		om.OpsinBias[i] = f16ToF32(f32ToF16(om.OpsinBias[i]))
+		om.QuantBias[i] = f16ToF32(f32ToF16(om.QuantBias[i]))
+	}
+	om.QuantBiasNumerator = f16ToF32(f32ToF16(om.QuantBiasNumerator))
+	return om
+}
+
 // writeOpsinInverseMatrix 将Opsin逆矩阵参数以半精度浮点格式写入位流
 // 入参: bw 位流写入器, om Opsin逆矩阵参数
-func writeOpsinInverseMatrix(bw *bitWriter, om OpsinInverseMatrix) {
+// 返回: error 含非法或越界半精度参数时返回错误
+func writeOpsinInverseMatrix(bw *bitWriter, om OpsinInverseMatrix) error {
 	isDefault := om == defaultOpsinInverseMatrix
-	bw.writeBool(isDefault)
 	if isDefault {
-		return
+		bw.writeBool(true)
+		return nil
 	}
+	for i := range 9 {
+		if err := validateF16(om.Matrix[i]); err != nil {
+			return formatErr("header", "invalid opsin inverse matrix")
+		}
+	}
+	for i := range 3 {
+		if err := validateF16(om.OpsinBias[i]); err != nil {
+			return formatErr("header", "invalid opsin bias")
+		}
+		if err := validateF16(om.QuantBias[i]); err != nil {
+			return formatErr("header", "invalid quant bias")
+		}
+	}
+	if err := validateF16(om.QuantBiasNumerator); err != nil {
+		return formatErr("header", "invalid quant bias numerator")
+	}
+	omRT := roundtripOpsinMatrixF16(om)
+	var m mat3
+	for i := range 9 {
+		m[i] = float64(omRT.Matrix[i])
+	}
+	if _, ok := mat3Inv(m); !ok {
+		return formatErr("header", "singular opsin inverse matrix")
+	}
+	bw.writeBool(false)
 	for i := range 9 {
 		bw.writeF16(om.Matrix[i])
 	}
@@ -1174,6 +1240,7 @@ func writeOpsinInverseMatrix(bw *bitWriter, om OpsinInverseMatrix) {
 		bw.writeF16(om.QuantBias[i])
 	}
 	bw.writeF16(om.QuantBiasNumerator)
+	return nil
 }
 
 // writeCodestreamHeader 将JXL码流签名、图像元数据、自定义变换矩阵及ICC配置写入位流
@@ -1246,6 +1313,9 @@ func writeCodestreamHeader(bw *bitWriter, hdr *codestreamHeader) error {
 			return err
 		}
 		bw.writeBool(hdr.modular16Bit)
+		if len(hdr.extraChannels) > 256 {
+			return formatErr("header", "too many extra channels")
+		}
 		if err := bw.writeU32(uint32(len(hdr.extraChannels)), 0, 0, 1, 0, 2, 4, 1, 12); err != nil {
 			return err
 		}
@@ -1289,17 +1359,9 @@ func writeCodestreamHeader(bw *bitWriter, hdr *codestreamHeader) error {
 	bw.writeBool(defaultTransform)
 	if !defaultTransform {
 		if hdr.xybEncoded {
-			var m mat3
-			for i := range 9 {
-				if math.IsNaN(float64(om.Matrix[i])) || math.IsInf(float64(om.Matrix[i]), 0) {
-					return formatErr("header", "invalid opsin inverse matrix")
-				}
-				m[i] = float64(om.Matrix[i])
+			if err := writeOpsinInverseMatrix(bw, om); err != nil {
+				return err
 			}
-			if _, ok := mat3Inv(m); !ok {
-				return formatErr("header", "singular opsin inverse matrix")
-			}
-			writeOpsinInverseMatrix(bw, om)
 		}
 		var cwMask uint64
 		if customUp2 {
@@ -1314,16 +1376,25 @@ func writeCodestreamHeader(bw *bitWriter, hdr *codestreamHeader) error {
 		bw.writeBits(cwMask, 3)
 		if customUp2 {
 			for i := range 15 {
+				if err := validateF16(up2[i]); err != nil {
+					return formatErr("header", "invalid up2 weight")
+				}
 				bw.writeF16(up2[i])
 			}
 		}
 		if customUp4 {
 			for i := range 55 {
+				if err := validateF16(up4[i]); err != nil {
+					return formatErr("header", "invalid up4 weight")
+				}
 				bw.writeF16(up4[i])
 			}
 		}
 		if customUp8 {
 			for i := range 210 {
+				if err := validateF16(up8[i]); err != nil {
+					return formatErr("header", "invalid up8 weight")
+				}
 				bw.writeF16(up8[i])
 			}
 		}

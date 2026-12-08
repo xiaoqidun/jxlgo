@@ -64,9 +64,14 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 	if opts != nil {
 		o = *opts
 	}
-	hdr, err := readCodestreamHeaderStreaming(ctx, r, o.Limits)
+	hdr, level, err := readCodestreamHeaderWithLevelStreaming(ctx, r, o.Limits)
 	if err != nil {
 		return image.Config{}, err
+	}
+	if o.StrictLevel {
+		if err := validateStrictCodestreamLevel(hdr, level); err != nil {
+			return image.Config{}, err
+		}
 	}
 	return configFromHeader(hdr, o), nil
 }

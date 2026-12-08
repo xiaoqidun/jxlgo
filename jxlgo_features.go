@@ -219,7 +219,7 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, frameW, frameH int, lim
 		maxRefPatches = 1 << 24
 	}
 	maxTotalPositions := maxRefPatches * 4
-	maxBlendingInfos := maxRefPatches * 4
+	maxBlendingInfos := maxTotalPositions * 4
 	if uint64(numPatches) > maxRefPatches {
 		return nil, formatErr("patches", "patch reference count exceeds limit")
 	}
@@ -486,7 +486,15 @@ func renderPatchesPadded(planes [][]float32, numColor, w, h, paddedW, paddedH in
 						cMode, swap := patchBlendMode(pb.mode)
 						var oa, na float64
 						var premul bool
-						if cMode == BlendBlend || cMode == BlendMulAdd {
+						if !hasAlpha {
+							if cMode == BlendBlend {
+								cMode = BlendReplace
+								swap = false
+							} else if cMode == BlendMulAdd {
+								cMode = BlendAdd
+								swap = false
+							}
+						} else if cMode == BlendBlend || cMode == BlendMulAdd {
 							ac := int(pb.alphaChannel)
 							if ac < numExtra {
 								oa = oldAlphas[ac]
@@ -501,7 +509,7 @@ func renderPatchesPadded(planes [][]float32, numColor, w, h, paddedW, paddedH in
 						}
 						os := float64(planes[ch][di])
 						ns := float64(rb.planes[rch][si])
-						isA := (cMode == BlendBlend || cMode == BlendMulAdd) && int(pb.alphaChannel) == cIdx-1
+						isA := hasAlpha && (cMode == BlendBlend || cMode == BlendMulAdd) && int(pb.alphaChannel) == cIdx-1
 						if swap {
 							planes[ch][di] = float32(blendSample(cMode, ns, os, na, oa, premul, isA, pb.clamp))
 						} else {
@@ -517,8 +525,10 @@ func renderPatchesPadded(planes [][]float32, numColor, w, h, paddedW, paddedH in
 						if !hasAlpha {
 							if cMode == BlendBlend {
 								cMode = BlendReplace
+								swap = false
 							} else if cMode == BlendMulAdd {
 								cMode = BlendAdd
+								swap = false
 							}
 						} else if cMode == BlendBlend || cMode == BlendMulAdd {
 							if ac < numExtra {
@@ -537,7 +547,7 @@ func renderPatchesPadded(planes [][]float32, numColor, w, h, paddedW, paddedH in
 							}
 							os := float64(planes[cc][di])
 							ns := float64(rb.planes[srcC][si])
-							if swap && cMode != BlendReplace {
+							if swap {
 								planes[cc][di] = float32(blendSample(cMode, ns, os, na, oa, premul, false, pb0.clamp))
 							} else {
 								planes[cc][di] = float32(blendSample(cMode, os, ns, oa, na, premul, false, pb0.clamp))
@@ -826,6 +836,7 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 		if !(totalArc > 0) {
 			continue
 		}
+		isGray := len(planes) == 1
 		for i, smp := range samples {
 			if math.IsNaN(smp.x) || math.IsNaN(smp.y) || math.IsInf(smp.x, 0) || math.IsInf(smp.y, 0) {
 				continue
@@ -838,9 +849,13 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 				continue
 			}
 			vx := continuousIDCT32(sp.dctX, tVal)
-			vy := continuousIDCT32(sp.dctY, tVal)
-			vb := continuousIDCT32(sp.dctB, tVal)
-			maxMag := max(math.Abs(vx), max(math.Abs(vy), math.Abs(vb)))
+			var vy, vb float64
+			maxMag := math.Abs(vx)
+			if !isGray {
+				vy = continuousIDCT32(sp.dctY, tVal)
+				vb = continuousIDCT32(sp.dctB, tVal)
+				maxMag = max(maxMag, max(math.Abs(vy), math.Abs(vb)))
+			}
 			if maxMag*smp.len*absSigma < 1e-7 {
 				continue
 			}
@@ -872,8 +887,10 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 					f := math.Erf((d*0.5+sqrtOneEighth)*invSigma) - math.Erf((d*0.5-sqrtOneEighth)*invSigma)
 					wgt := scale * f * f
 					planes[0][rowOff+x] += float32(vx * wgt)
-					planes[1][rowOff+x] += float32(vy * wgt)
-					planes[2][rowOff+x] += float32(vb * wgt)
+					if !isGray {
+						planes[1][rowOff+x] += float32(vy * wgt)
+						planes[2][rowOff+x] += float32(vb * wgt)
+					}
 				}
 			}
 		}
@@ -910,7 +927,7 @@ func encodeNoiseParams(bw *bitWriter, np noiseParams) {
 	}
 }
 
-// noiseLUTFromISO 按libjxl全画幅35mm物理光子散粒噪声模型与i/6归一化控制点生成8点噪声强度查找表
+// noiseLUTFromISO 按libjxl全画幅35mm物理光子散粒噪声模型生成8点噪声强度查找表
 // 入参: iso 等效ISO感光度值, w 图像宽度, h 图像高度
 // 返回: [8]float32 噪声强度查找表
 func noiseLUTFromISO(iso float32, w, h int) [8]float32 {
@@ -922,21 +939,27 @@ func noiseLUTFromISO(iso float32, w, h int) [8]float32 {
 		w, h = 1920, 1080
 	}
 	const (
-		sensorAreaUm2 = 36000.0 * 24000.0
-		quantumEff    = 0.5
+		sensorLongUm  = 36000.0
+		sensorShortUm = 24000.0
+		photonsPerUm2 = 21000.0
 		readNoise     = 1.0
 		opsBias       = 0.0037930732552754493
-		lapGain       = 0.22 * math.Sqrt2 * 1.13
+		lapDivGain    = 0.22 * 2.0 * 1.131370849898476
 	)
-	pixelArea := sensorAreaUm2 / float64(uint64(w)*uint64(h))
-	photonsPerFullWell := max(1.0, pixelArea*quantumEff*10000.0/float64(iso))
+	longDim := float64(max(w, h))
+	shortDim := float64(min(w, h))
+	pitchUm := min(sensorLongUm/longDim, sensorShortUm/shortDim)
+	pixelArea := pitchUm * pitchUm
+	photonsPerFullWell := max(1.0, pixelArea*photonsPerUm2/float64(iso))
+	cbBias := math.Cbrt(opsBias)
 	for i := range 8 {
-		yNorm := float64(i) / 6.0
-		yLin := yNorm * yNorm * yNorm
+		y := float64(i) / 3.0
+		v := y + cbBias
+		yLin := max(0.0, v*v*v-opsBias)
 		varPhotons := yLin*photonsPerFullWell + readNoise*readNoise
 		sigmaLin := math.Sqrt(varPhotons) / photonsPerFullWell
-		dXYB := (1.0 / 3.0) * math.Pow(yLin+opsBias, -2.0/3.0)
-		sigma := sigmaLin * dXYB * lapGain
+		dXYB := 1.0 / (3.0 * v * v)
+		sigma := (sigmaLin * dXYB) / lapDivGain
 		if sigma > 0.999 {
 			sigma = 0.999
 		}
@@ -1244,11 +1267,12 @@ func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFram
 			}
 			idx := rowOff + x
 			if isGray {
-				inV := float64(planes[0][idx]) * 3.0
-				sv := lutLookup(inV)
-				nr := c1*filt[0]*sv + c2*filt[2]*sv
-				ng := c1*filt[1]*sv + c2*filt[2]*sv
-				planes[0][idx] += float32(nr + ng)
+				v := float64(planes[0][idx])
+				sr := lutLookup(v * 6.0)
+				sg := lutLookup(0)
+				nr := c1*filt[0]*sr + c2*filt[2]*sr
+				ng := c1*filt[1]*sg + c2*filt[2]*sg
+				planes[0][idx] += float32(baseCorrX*(nr+ng) + nr - ng)
 			} else {
 				xv := float64(planes[0][idx])
 				yv := float64(planes[1][idx])
@@ -1344,20 +1368,6 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 		return framePlanes, nil
 	}
 	out := make([][]float32, totalCh)
-	refAlphaAt := func(src uint8, ac, x, y int) float64 {
-		rb := refs[src]
-		if rb == nil || x < 0 || y < 0 || x >= rb.width || y >= rb.height {
-			return 0
-		}
-		rNumColor := rb.numColor
-		if rNumColor <= 0 {
-			rNumColor = numColor
-		}
-		if rNumColor+ac >= len(rb.planes) {
-			return 0
-		}
-		return float64(rb.planes[rNumColor+ac][y*rb.width+x])
-	}
 	for c := range totalCh {
 		out[c] = make([]float32, imgW*imgH)
 		var bi BlendingInfo
@@ -1412,58 +1422,110 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 			break
 		}
 	}
-	newAlphas := make([]float64, numExtra)
+	refAlphaPlane := func(src uint8, ac int) ([]float32, int) {
+		rb := refs[src]
+		if rb == nil || ac < 0 {
+			return nil, 0
+		}
+		rNumColor := rb.numColor
+		if rNumColor <= 0 {
+			rNumColor = numColor
+		}
+		ch := rNumColor + ac
+		if ch >= len(rb.planes) || len(rb.planes[ch]) < endY*rb.width {
+			return nil, 0
+		}
+		return rb.planes[ch], rb.width
+	}
+	type chBlendPrep struct {
+		mode      BlendMode
+		clamp     bool
+		needAlpha bool
+		premul    bool
+		isA       bool
+		bgAPlane  []float32
+		bgAStride int
+		newAPlane []float32
+	}
+	ecPreps := make([]chBlendPrep, numExtra)
+	for e := range numExtra {
+		ebi := fh.ecBlendingInfo[e]
+		em := ebi.Mode
+		var p chBlendPrep
+		p.clamp = ebi.Clamp
+		if !hasAlpha {
+			if em == BlendBlend {
+				em = BlendReplace
+			} else if em == BlendMulAdd {
+				em = BlendAdd
+			}
+		} else if em == BlendBlend || em == BlendMulAdd {
+			ac := int(ebi.AlphaChannel)
+			p.needAlpha = true
+			p.premul = hdr.extraChannels[ac].AlphaAssociated
+			p.isA = ac == e
+			p.bgAPlane, p.bgAStride = refAlphaPlane(ebi.Source, ac)
+			p.newAPlane = framePlanes[numColor+ac]
+		}
+		p.mode = em
+		ecPreps[e] = p
+	}
+	cbi := fh.blendingInfo
+	var cPrep chBlendPrep
+	cPrep.clamp = cbi.Clamp
+	cm := cbi.Mode
+	if !hasAlpha {
+		if cm == BlendBlend {
+			cm = BlendReplace
+		} else if cm == BlendMulAdd {
+			cm = BlendAdd
+		}
+	} else if cm == BlendBlend || cm == BlendMulAdd {
+		ac := int(cbi.AlphaChannel)
+		cPrep.needAlpha = true
+		cPrep.premul = hdr.extraChannels[ac].AlphaAssociated
+		cPrep.bgAPlane, cPrep.bgAStride = refAlphaPlane(cbi.Source, ac)
+		cPrep.newAPlane = framePlanes[numColor+ac]
+	}
+	cPrep.mode = cm
 	for y := startY; y < endY; y++ {
 		sy := y - y0
+		dstRow := y * imgW
+		srcRow := sy * fw
+		cBgRow := y * cPrep.bgAStride
 		for x := startX; x < endX; x++ {
 			sx := x - x0
-			di := y*imgW + x
-			si := sy*fw + sx
+			di := dstRow + x
+			si := srcRow + sx
 			for e := range numExtra {
-				newAlphas[e] = float64(framePlanes[numColor+e][si])
-			}
-			for e := range numExtra {
-				ebi := fh.ecBlendingInfo[e]
-				eMode := ebi.Mode
+				p := &ecPreps[e]
 				ch := numColor + e
 				var eOldA, eNewA float64
-				var ePremul bool
-				isA := false
-				if eMode == BlendBlend || eMode == BlendMulAdd {
-					ac := int(ebi.AlphaChannel)
-					eOldA = refAlphaAt(ebi.Source, ac, x, y)
-					eNewA = newAlphas[ac]
-					ePremul = hdr.extraChannels[ac].AlphaAssociated
-					isA = ac == e
+				if p.needAlpha {
+					if p.bgAPlane != nil {
+						eOldA = float64(p.bgAPlane[y*p.bgAStride+x])
+					}
+					eNewA = float64(p.newAPlane[si])
 				}
-				out[ch][di] = float32(blendSample(eMode, float64(out[ch][di]), float64(framePlanes[ch][si]), eOldA, eNewA, ePremul, isA, ebi.Clamp))
+				out[ch][di] = float32(blendSample(p.mode, float64(out[ch][di]), float64(framePlanes[ch][si]), eOldA, eNewA, p.premul, p.isA, p.clamp))
 			}
-			cbi := fh.blendingInfo
-			cMode := cbi.Mode
 			var cOldA, cNewA float64
-			var cPremul bool
-			cAC := int(cbi.AlphaChannel)
-			if !hasAlpha {
-				if cMode == BlendBlend {
-					cMode = BlendReplace
-				} else if cMode == BlendMulAdd {
-					cMode = BlendAdd
+			if cPrep.needAlpha {
+				if cPrep.bgAPlane != nil {
+					cOldA = float64(cPrep.bgAPlane[cBgRow+x])
 				}
-			} else if cMode == BlendBlend || cMode == BlendMulAdd {
-				cOldA = refAlphaAt(cbi.Source, cAC, x, y)
-				cNewA = newAlphas[cAC]
-				cPremul = hdr.extraChannels[cAC].AlphaAssociated
+				cNewA = float64(cPrep.newAPlane[si])
 			}
 			for cc := range numColor {
-				out[cc][di] = float32(blendSample(cMode, float64(out[cc][di]), float64(framePlanes[cc][si]), cOldA, cNewA, cPremul, false, cbi.Clamp))
+				out[cc][di] = float32(blendSample(cPrep.mode, float64(out[cc][di]), float64(framePlanes[cc][si]), cOldA, cNewA, cPrep.premul, false, cPrep.clamp))
 			}
 		}
 	}
 	return out, nil
 }
 
-// renderSpotColors 按扩展通道中的专色定义与不透明度将专色转换至当前色彩空间并叠加混合到主画布
-// 入参: planes 画布通道平面切片, hdr 码流头配置, isLinear 当前主色平面是否已处于线性光空间
+// renderSpotColors 按ISO/IEC 18181-1与libjxl规则将扩展通道中的专色按不透明度叠加混合到主画布
+// 入参: planes 画布通道平面切片, hdr 码流头配置, isLinear 当前主色平面是否处于未转ICC的线性光空间
 func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) {
 	numColor := hdr.colorChannels()
 	if len(planes) < numColor {
@@ -1471,69 +1533,42 @@ func renderSpotColors(planes [][]float32, hdr *codestreamHeader, isLinear bool) 
 	}
 	n := len(planes[0])
 	ce := hdr.colorEncoding
-	mTarget, needMat := linearSRGBToTargetMatrix(ce)
 	it := hdr.toneMapping.IntensityTarget
 	if it <= 0 {
 		it = 255.0
 	}
-	var spotMTRC *iccMatrixTRC
-	if !isLinear && ce.WantICC && len(hdr.iccProfile) > 0 {
-		spotMTRC = parseICCMatrixTRC(hdr.iccProfile)
-	}
+	isXYB := !isLinear && !ce.WantICC && ce.ColorSpace == ColorSpaceXYB && numColor == 3
 	for e, ec := range hdr.extraChannels {
 		if ec.Type != ExtraChannelSpotColor || numColor+e >= len(planes) {
 			continue
 		}
 		sPlane := planes[numColor+e]
+		sol := float64(ec.SpotColor[3])
+		if sol == 0 {
+			continue
+		}
 		sr := float64(ec.SpotColor[0])
 		sg := float64(ec.SpotColor[1])
 		sb := float64(ec.SpotColor[2])
-		sol := float64(ec.SpotColor[3])
+		if isLinear {
+			sr = srgbToLinear(sr)
+			sg = srgbToLinear(sg)
+			sb = srgbToLinear(sb)
+		} else if isXYB {
+			lr := []float32{float32(srgbToLinear(sr))}
+			lg := []float32{float32(srgbToLinear(sg))}
+			lb := []float32{float32(srgbToLinear(sb))}
+			xp, yp, bp := linearSRGBToXYB(lr, lg, lb, hdr.opsinMatrix, it)
+			scaleXYBPlanes(xp, yp, bp)
+			sr, sg, sb = float64(xp[0]), float64(yp[0]), float64(bp[0])
+		}
 		if numColor == 1 {
 			sy := 0.21263900587151036*sr + 0.71516867876775593*sg + 0.07219231536073371*sb
-			if !isLinear {
-				if spotMTRC != nil {
-					sy = spotMTRC.trc[0].fromLinear(sy)
-				} else {
-					sp := []float32{float32(sy)}
-					oetfCE := ce
-					if oetfCE.WantICC {
-						oetfCE = defaultColorEncoding(true)
-					}
-					applyTransferOETF(sp, nil, nil, oetfCE, it)
-					sy = float64(sp[0])
-				}
-			}
 			for i := range n {
 				mix := float64(sPlane[i]) * sol
 				planes[0][i] = float32(mix*sy + (1.0-mix)*float64(planes[0][i]))
 			}
 			continue
-		}
-		if spotMTRC == nil && needMat {
-			sr, sg, sb = mat3Vec(mTarget, sr, sg, sb)
-		}
-		if !isLinear {
-			if spotMTRC != nil {
-				if !spotMTRC.isGray {
-					if invM, ok := mat3Inv(spotMTRC.iccToSRGB); ok {
-						sr, sg, sb = mat3Vec(invM, sr, sg, sb)
-					}
-				}
-				sr = spotMTRC.trc[0].fromLinear(sr)
-				sg = spotMTRC.trc[1].fromLinear(sg)
-				sb = spotMTRC.trc[2].fromLinear(sb)
-			} else {
-				pr := []float32{float32(sr)}
-				pg := []float32{float32(sg)}
-				pb := []float32{float32(sb)}
-				oetfCE := ce
-				if oetfCE.WantICC {
-					oetfCE = defaultColorEncoding(false)
-				}
-				applyTransferOETF(pr, pg, pb, oetfCE, it)
-				sr, sg, sb = float64(pr[0]), float64(pg[0]), float64(pb[0])
-			}
 		}
 		for i := range n {
 			mix := float64(sPlane[i]) * sol

@@ -130,12 +130,23 @@ func (br *bitReader) readBits(n int) (uint64, error) {
 			br.refill()
 		}
 		if br.bits < n {
+			br.overrun += n - br.bits
+			br.buf = 0
+			br.bits = 0
 			return 0, formatErr("bitstream", "unexpected end of bitstream")
 		}
 		v := br.buf & ((uint64(1) << n) - 1)
 		br.buf >>= n
 		br.bits -= n
 		return v, nil
+	}
+	remBits := uint64(br.bits) + uint64(len(br.data)-br.bytePos)*8
+	if remBits < uint64(n) {
+		br.overrun += n - int(remBits)
+		br.bytePos = len(br.data)
+		br.buf = 0
+		br.bits = 0
+		return 0, formatErr("bitstream", "unexpected end of bitstream")
 	}
 	lo, err := br.readBits(32)
 	if err != nil {
@@ -460,6 +471,17 @@ func f32ToF16Bits(v float32, ieee bool) uint16 {
 	return sign | (hExp << 10) | hMant
 }
 
+// validateF16 校验单精度浮点值是否位于JXL半精度浮点可表示的有限值范围内（[-65504,65504]）
+// 入参: v 待校验的单精度浮点值
+// 返回: error 为NaN、无穷大或超出半精度范围时返回错误
+func validateF16(v float32) error {
+	fv := float64(v)
+	if math.IsNaN(fv) || math.IsInf(fv, 0) || math.Abs(fv) > 65504.0 {
+		return formatErr("bitstream", "F16 value out of finite range")
+	}
+	return nil
+}
+
 // unpackSigned 将JXL ZigZag编码的无符号整数还原为有符号32位整数
 // 入参: v 无符号ZigZag编码值
 // 返回: int32 还原后的有符号整数
@@ -526,6 +548,9 @@ func (bw *bitWriter) writeBool(v bool) {
 func (bw *bitWriter) writeU32(val uint32, c0, b0, c1, b1, c2, b2, c3, b3 uint32) error {
 	cs := [4]uint32{c0, c1, c2, c3}
 	bs := [4]uint32{b0, b1, b2, b3}
+	bestIdx := -1
+	bestBits := uint32(64)
+	var bestDiff uint64
 	for i := range 4 {
 		c := cs[i]
 		b := bs[i]
@@ -538,12 +563,17 @@ func (bw *bitWriter) writeU32(val uint32, c0, b0, c1, b1, c2, b2, c3, b3 uint32)
 		}
 		if val >= c {
 			diff := uint64(val - c)
-			if diff < (uint64(1) << b) {
-				bw.writeBits(uint64(i), 2)
-				bw.writeBits(diff, int(b))
-				return nil
+			if diff < (uint64(1)<<b) && b < bestBits {
+				bestIdx = i
+				bestBits = b
+				bestDiff = diff
 			}
 		}
+	}
+	if bestIdx >= 0 {
+		bw.writeBits(uint64(bestIdx), 2)
+		bw.writeBits(bestDiff, int(bestBits))
+		return nil
 	}
 	return formatErrf("bitstream", "value %d does not fit U32 distribution", val)
 }

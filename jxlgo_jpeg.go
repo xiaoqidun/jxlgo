@@ -1143,7 +1143,7 @@ func parseJBRD(raw []byte, limits Limits) (*jbrdData, error) {
 					return nil, formatErr("jbrd", "missing huffman sentinel symbol 256")
 				}
 			} else {
-				if v >= 256 || seen[v] || (!hc.isAC && v >= 12) {
+				if v >= 256 || seen[v] {
 					return nil, formatErr("jbrd", "invalid or duplicate huffman symbol")
 				}
 				seen[v] = true
@@ -1648,21 +1648,31 @@ func jpegEncodeAmp(v int32, cat int) uint32 {
 }
 
 // decodeCodestreamForJPEG 解码JXL码流中的VarDCT帧量化系数以供JPEG无损重建
-// 入参: ctx 控制取消的Context, data 帧起始处起的码流字节, hdr 已解析的码流头, opts 解码选项
+// 入参: ctx 控制取消的Context, data 帧起始处起的码流字节, hdr 已解析的码流头, level 容器声明的JXL档次（5或10）, opts 解码选项
 // 返回: *frameHeader 解析出的主帧头, *vardctFrameData 保留量化系数的VarDCT帧数据, error 解码错误
-func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHeader, opts DecodeOptions) (*frameHeader, *vardctFrameData, error) {
+func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHeader, level uint8, opts DecodeOptions) (*frameHeader, *vardctFrameData, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	lvl := level
+	if lvl == 0 {
+		lvl = 5
+	}
 	br := newBitReader(data)
 	if hdr.havePreview {
-		if _, err := skipPreviewFrame(br, hdr, DecodeOptions{Limits: opts.Limits}); err != nil {
+		if _, err := skipPreviewFrame(br, hdr, lvl, DecodeOptions{Limits: opts.Limits, StrictLevel: opts.StrictLevel}); err != nil {
 			return nil, nil, err
 		}
 	}
 	fh, err := readFrameHeader(br, hdr, false)
 	if err != nil {
 		return nil, nil, err
+	}
+	if opts.StrictLevel {
+		var invisPix uint64
+		if err := validateStrictFrameLevel(hdr, fh, lvl, &invisPix); err != nil {
+			return nil, nil, err
+		}
 	}
 	if fh.encoding != EncodingVarDCT || hdr.xybEncoded {
 		return nil, nil, formatErr("jbrd", "JPEG reconstruction requires non-XYB VarDCT frame")
@@ -1779,8 +1789,11 @@ func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHe
 	if !vd.dequant.hasRaw {
 		return nil, nil, formatErr("jbrd", "missing RAW dequantization matrices")
 	}
-	if vd.quantizer.globalScale != 65536 {
-		return nil, nil, formatErr("jbrd", "JPEG reconstruction requires unit global quant scale")
+	if vd.quantizer.globalScale != 65536 || vd.quantizer.quantLF != 1 || vd.lfExtraPrec != 0 {
+		return nil, nil, formatErr("jbrd", "JPEG reconstruction requires unit quantizer and zero LF precision shift")
+	}
+	if fh.xQMScale != 2 || fh.bQMScale != 2 {
+		return nil, nil, formatErr("jbrd", "JPEG reconstruction requires unit QM scales")
 	}
 	for _, meta := range vd.blockMeta {
 		if meta.isStart && (meta.dctType != dct8x8 || meta.hfMul != 1) {
@@ -1841,7 +1854,7 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 	if err != nil {
 		return nil, err
 	}
-	fh, vd, err := decodeCodestreamForJPEG(ctx, pc.codestream[framesStart:], hdr, opts)
+	fh, vd, err := decodeCodestreamForJPEG(ctx, pc.codestream[framesStart:], hdr, pc.level, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1893,7 +1906,7 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 			return nil, err
 		}
 		blks := make([][64]int32, bw*bh)
-		useCfL := numComp == 3 && !vd.anySub && (jxlCh == 0 || jxlCh == 2)
+		useCfL := numComp == 3 && (jxlCh == 0 || jxlCh == 2) && vd.chanHShift[jxlCh] == vd.chanHShift[1] && vd.chanVShift[jxlCh] == vd.chanVShift[1]
 		const cflFP = 11
 		const cflRound = int64(1 << (cflFP - 1))
 		qRawY := vd.dequant.rawMats[1]
@@ -3077,8 +3090,8 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 				if sum > 256 || off+sum > len(segBody) {
 					return nil, formatErr("jpeg", "invalid or truncated DHT symbols")
 				}
-				if hc.counts[lastNZ] >= 255 {
-					return nil, formatErr("jpeg", "DHT symbol count exceeds jbrd limit")
+				if hc.counts[lastNZ] >= 255 && lastNZ == 16 {
+					return nil, unsupportedErr("jpeg", "DHT symbol count exceeds jbrd limit")
 				}
 				vals := append([]uint8(nil), segBody[off:off+sum]...)
 				off += sum
@@ -3087,12 +3100,13 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 					if seenSym[v] {
 						return nil, formatErr("jpeg", "duplicate DHT huffman symbol")
 					}
-					if tc == 0 && v >= 12 {
-						return nil, formatErr("jpeg", "invalid DC DHT huffman symbol")
-					}
 					seenSym[v] = true
 				}
-				hc.counts[lastNZ]++
+				if hc.counts[lastNZ] >= 255 {
+					hc.counts[lastNZ+1]++
+				} else {
+					hc.counts[lastNZ]++
+				}
 				hc.values = make([]uint32, sum+1)
 				for i, v := range vals {
 					hc.values[i] = uint32(v)
@@ -3129,7 +3143,7 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			jd.appData = append(jd.appData, fullApp)
 			if m == 0xE0 && len(segBody) >= 5 && string(segBody[:5]) == "JFIF\x00" {
 				pj.hasAPP0 = true
-			} else if m == 0xEE && len(segBody) == 12 && string(segBody[:5]) == "Adobe" {
+			} else if m == 0xEE && len(segBody) >= 12 && string(segBody[:5]) == "Adobe" {
 				pj.hasAdobeAPP14 = true
 				pj.adobeTransform = segBody[11]
 			} else if m == 0xE2 && len(segBody) >= 14 && string(segBody[:12]) == "ICC_PROFILE\x00" {
@@ -3636,6 +3650,9 @@ func decodeJPEGScan(
 								} else {
 									newVal = m1
 								}
+								if newVal < -1023 || newVal > 1023 {
+									return sm, nil, 0, formatErr("jpeg", "progressive AC coefficient out of range")
+								}
 								emittedNZ = true
 								trailingZRL = 0
 							} else if r != 15 {
@@ -3660,6 +3677,9 @@ func decodeJPEGScan(
 											blk[p] += p1
 										} else {
 											blk[p] += m1
+										}
+										if blk[p] < -1023 || blk[p] > 1023 {
+											return sm, nil, 0, formatErr("jpeg", "progressive AC coefficient out of range")
 										}
 									}
 								} else {
@@ -3698,6 +3718,9 @@ func decodeJPEGScan(
 										blk[p] += p1
 									} else {
 										blk[p] += m1
+									}
+									if blk[p] < -1023 || blk[p] > 1023 {
+										return sm, nil, 0, formatErr("jpeg", "progressive AC coefficient out of range")
 									}
 								}
 							}

@@ -39,6 +39,20 @@ type Raster struct {
 	IntPlanes          [][]int32
 }
 
+// packGrayPrep 保存PackTo将RGB转换为灰度时循环外预计算的色彩与亮度权重参数
+type packGrayPrep struct {
+	wr              float64
+	wg              float64
+	wb              float64
+	intensityTarget float32
+	xybScale        float64
+	xybBias         [3]float64
+	xybCB           [3]float64
+	xybLW           [3]float64
+	mtrc            *iccMatrixTRC
+	mtrcLW          [3]float64
+}
+
 // NewRaster 按指定宽高、色彩通道数和扩展通道信息分配浮点像素平面
 // 入参: width 图像宽度, height 图像高度, colorChannels 主色彩通道数（1或3）, extra 扩展通道信息列表
 // 返回: *Raster 新分配的光栅对象, error 尺寸或通道数非法时返回错误
@@ -143,6 +157,9 @@ func (r *Raster) Image() image.Image {
 	blackIdx := r.BlackIndex()
 	highDepth := r.BitDepth.FloatSample || r.BitDepth.BitsPerSample > 8
 	if alphaIdx >= 0 && (r.ExtraChannels[alphaIdx].BitDepth.FloatSample || r.ExtraChannels[alphaIdx].BitDepth.BitsPerSample > 8) {
+		highDepth = true
+	}
+	if blackIdx >= 0 && (r.ExtraChannels[blackIdx].BitDepth.FloatSample || r.ExtraChannels[blackIdx].BitDepth.BitsPerSample > 8) {
 		highDepth = true
 	}
 	if r.ColorChannels == 3 && blackIdx >= 0 && len(planes) > 3+blackIdx {
@@ -1111,6 +1128,11 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 		}
 	}
 	wr, wg, wb := hlgLumaWeights(r.ColorEncoding)
+	var grayPrep packGrayPrep
+	if r.ColorChannels >= 3 && (dst.Format.Layout == PixelGray || dst.Format.Layout == PixelGrayAlpha) {
+		grayPrep = initPackGrayPrep(r.ColorEncoding, r.ICCProfile, r.ToneMapping.IntensityTarget, wr, wg, wb, r.OpsinInverseMatrix)
+	}
+	isFloatDst := dst.Format.SampleType == SampleFloat16 || dst.Format.SampleType == SampleFloat32
 	hasDstAlpha := dst.Format.Layout == PixelGrayAlpha || dst.Format.Layout == PixelRGBA ||
 		dst.Format.Layout == PixelBGRA || dst.Format.Layout == PixelARGB || dst.Format.Layout == PixelABGR
 	wantPremul := hasDstAlpha && dst.Format.Premultiplied
@@ -1147,10 +1169,17 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 					}
 				}
 				if kP != nil {
-					cVal = float32(1.0 - clamp01(ur))
-					mVal = float32(1.0 - clamp01(ug))
-					yVal = float32(1.0 - clamp01(ub))
-					kVal = float32(1.0 - clamp01(uk))
+					if isFloatDst {
+						cVal = float32(1.0 - ur)
+						mVal = float32(1.0 - ug)
+						yVal = float32(1.0 - ub)
+						kVal = float32(1.0 - uk)
+					} else {
+						cVal = float32(1.0 - clamp01(ur))
+						mVal = float32(1.0 - clamp01(ug))
+						yVal = float32(1.0 - clamp01(ub))
+						kVal = float32(1.0 - clamp01(uk))
+					}
 				} else {
 					rc, gc, bc := clamp01(ur), clamp01(ug), clamp01(ub)
 					k := 1.0 - max(rc, max(gc, bc))
@@ -1223,13 +1252,13 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 			case PixelGray:
 				lv := rv
 				if r.ColorChannels >= 3 {
-					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, r.ToneMapping.IntensityTarget, wr, wg, wb)
+					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, &grayPrep)
 				}
 				writeSample(dst.Data[off:], lv)
 			case PixelGrayAlpha:
 				lv := rv
 				if r.ColorChannels >= 3 {
-					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, r.ToneMapping.IntensityTarget, wr, wg, wb)
+					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, &grayPrep)
 					if wantPremul {
 						lv *= float32(clamp01(float64(av)))
 					}
@@ -1658,11 +1687,11 @@ func (r *Raster) SetExtraChannelFromBuffer(info ExtraChannelInfo, src *PixelBuff
 		if len(r.Planes) < existingCh {
 			return -1, formatErr("raster", "missing existing raster planes")
 		}
-		r.Planes = r.Planes[:existingCh]
 	}
+	r.Planes = r.Planes[:existingCh]
 	fp := make([]float32, nPix)
 	var ip []int32
-	if len(r.IntPlanes) >= existingCh && !info.BitDepth.FloatSample {
+	if len(r.IntPlanes) > 0 && !info.BitDepth.FloatSample {
 		ip = make([]int32, nPix)
 	}
 	directU8 := !info.BitDepth.FloatSample && info.BitDepth.BitsPerSample == 8 && src.Format.SampleType == SampleUint8
@@ -1702,11 +1731,13 @@ func (r *Raster) SetExtraChannelFromBuffer(info ExtraChannelInfo, src *PixelBuff
 	r.ExtraChannels = append(r.ExtraChannels, info)
 	r.Planes = append(r.Planes, fp)
 	if len(r.IntPlanes) > 0 {
-		if ip == nil {
-			r.IntPlanes = nil
-		} else {
-			r.IntPlanes = append(r.IntPlanes[:existingCh], ip)
+		if len(r.IntPlanes) > existingCh {
+			r.IntPlanes = r.IntPlanes[:existingCh]
 		}
+		for len(r.IntPlanes) < existingCh {
+			r.IntPlanes = append(r.IntPlanes, nil)
+		}
+		r.IntPlanes = append(r.IntPlanes, ip)
 	}
 	return idx, nil
 }
@@ -1734,14 +1765,29 @@ func (r *Raster) ApplyOrientation(ori Orientation) error {
 	if ori >= OrientationTranspose {
 		dstW, dstH = srcH, srcW
 	}
+	planeDims := func(idx, planeLen int) (int, int, bool) {
+		if planeLen >= nPix {
+			return srcW, srcH, true
+		}
+		if idx >= r.ColorChannels && idx-r.ColorChannels < len(r.ExtraChannels) {
+			if sh := r.ExtraChannels[idx-r.ColorChannels].DimShift; sh > 0 && sh < 30 {
+				pw := int((uint64(srcW) + (1 << sh) - 1) >> sh)
+				ph := int((uint64(srcH) + (1 << sh) - 1) >> sh)
+				if planeLen >= pw*ph {
+					return pw, ph, true
+				}
+			}
+		}
+		return 0, 0, false
+	}
 	for i := range r.Planes {
-		if len(r.Planes[i]) >= nPix {
-			r.Planes[i], _, _ = applyOrientationPlane(r.Planes[i], srcW, srcH, ori)
+		if pw, ph, ok := planeDims(i, len(r.Planes[i])); ok {
+			r.Planes[i], _, _ = applyOrientationPlane(r.Planes[i], pw, ph, ori)
 		}
 	}
 	for i := range r.IntPlanes {
-		if len(r.IntPlanes[i]) >= nPix {
-			r.IntPlanes[i], _, _ = applyOrientationPlane(r.IntPlanes[i], srcW, srcH, ori)
+		if pw, ph, ok := planeDims(i, len(r.IntPlanes[i])); ok {
+			r.IntPlanes[i], _, _ = applyOrientationPlane(r.IntPlanes[i], pw, ph, ori)
 		}
 	}
 	r.Width = dstW
@@ -1986,13 +2032,79 @@ func checkYCbCrBounds(img *image.YCbCr, bounds image.Rectangle) error {
 	return nil
 }
 
-// packRGBToGray 在考虑源色彩传递函数线性化与原色亮度权重下将单像素RGB转换为灰度样本
-// 入参: rv 红色样本值, gv 绿色样本值, bv 蓝色样本值, ce 源色彩编码配置, intensityTarget 峰值亮度（尼特）, wr 红色亮度权重, wg 绿色亮度权重, wb 蓝色亮度权重
-// 返回: float32 转换后的灰度样本值
-func packRGBToGray(rv, gv, bv float32, ce ColorEncoding, intensityTarget float32, wr, wg, wb float64) float32 {
-	if ce.WantICC || ce.ColorSpace == ColorSpaceXYB || ce.ColorSpace == ColorSpaceUnknown {
-		return float32(wr*float64(rv) + wg*float64(gv) + wb*float64(bv))
+// initPackGrayPrep 在像素循环外预计算RGB转灰度所需的XYB解缩放、Opsin逆矩阵亮度权重及ICC Matrix-TRC参数
+// 入参: ce 源色彩编码配置, icc 源ICC配置字节, intensityTarget 峰值亮度（尼特）, wr 红色亮度权重, wg 绿色亮度权重, wb 蓝色亮度权重, oim 可选XYB Opsin逆矩阵
+// 返回: packGrayPrep 预计算完成的热路径灰度转换参数
+func initPackGrayPrep(ce ColorEncoding, icc []byte, intensityTarget float32, wr, wg, wb float64, oim OpsinInverseMatrix) packGrayPrep {
+	p := packGrayPrep{
+		wr:              wr,
+		wg:              wg,
+		wb:              wb,
+		intensityTarget: intensityTarget,
 	}
+	if ce.ColorSpace == ColorSpaceXYB {
+		if oim == (OpsinInverseMatrix{}) {
+			oim = defaultOpsinInverseMatrix
+		}
+		it := float64(intensityTarget)
+		if it <= 0 {
+			it = 255.0
+		}
+		p.xybScale = 255.0 / it
+		for c := range 3 {
+			p.xybBias[c] = float64(oim.OpsinBias[c])
+			p.xybCB[c] = math.Cbrt(p.xybBias[c])
+		}
+		const lrW, lgW, lbW = 0.21263900587151036, 0.71516867876775593, 0.07219231536073371
+		m := oim.Matrix
+		p.xybLW[0] = lrW*float64(m[0]) + lgW*float64(m[3]) + lbW*float64(m[6])
+		p.xybLW[1] = lrW*float64(m[1]) + lgW*float64(m[4]) + lbW*float64(m[7])
+		p.xybLW[2] = lrW*float64(m[2]) + lgW*float64(m[5]) + lbW*float64(m[8])
+	} else if ce.WantICC && len(icc) > 0 {
+		if mtrc := parseICCMatrixTRC(icc); mtrc != nil && !mtrc.isGray {
+			p.mtrc = mtrc
+			const lrW, lgW, lbW = 0.21263900587151036, 0.71516867876775593, 0.07219231536073371
+			m := mtrc.iccToSRGB
+			p.mtrcLW[0] = lrW*m[0] + lgW*m[3] + lbW*m[6]
+			p.mtrcLW[1] = lrW*m[1] + lgW*m[4] + lbW*m[7]
+			p.mtrcLW[2] = lrW*m[2] + lgW*m[5] + lbW*m[8]
+		}
+	}
+	return p
+}
+
+// packRGBToGray 在考虑源色彩传递函数线性化、ICC配置与XYB空间转换下将单像素三通道样本转换为灰度样本
+// 入参: rv 第一通道样本值, gv 第二通道样本值, bv 第三通道样本值, ce 源色彩编码配置, prep 循环外预计算的灰度转换参数
+// 返回: float32 转换后的灰度样本值
+func packRGBToGray(rv, gv, bv float32, ce ColorEncoding, prep *packGrayPrep) float32 {
+	if ce.ColorSpace == ColorSpaceXYB {
+		xv := float64(rv)*invScaledXYBMulX - scaledXYBOffX
+		yv := float64(gv)*invScaledXYBMulY - scaledXYBOffY
+		bVal := float64(bv)*invScaledXYBMulB - scaledXYBOffB + yv
+		g0 := yv + xv - prep.xybCB[0]
+		g1 := yv - xv - prep.xybCB[1]
+		g2 := bVal - prep.xybCB[2]
+		m0 := g0*g0*g0 + prep.xybBias[0]
+		m1 := g1*g1*g1 + prep.xybBias[1]
+		m2 := g2*g2*g2 + prep.xybBias[2]
+		y := (prep.xybLW[0]*m0 + prep.xybLW[1]*m1 + prep.xybLW[2]*m2) * prep.xybScale
+		return float32(linearToSRGB(y))
+	}
+	if ce.WantICC {
+		if prep.mtrc != nil {
+			lr := prep.mtrc.trc[0].toLinear(float64(rv))
+			lg := prep.mtrc.trc[1].toLinear(float64(gv))
+			lb := prep.mtrc.trc[2].toLinear(float64(bv))
+			y := prep.mtrcLW[0]*lr + prep.mtrcLW[1]*lg + prep.mtrcLW[2]*lb
+			return float32(prep.mtrc.trc[0].fromLinear(y))
+		}
+		return float32(prep.wr*float64(rv) + prep.wg*float64(gv) + prep.wb*float64(bv))
+	}
+	if ce.ColorSpace == ColorSpaceUnknown {
+		return float32(prep.wr*float64(rv) + prep.wg*float64(gv) + prep.wb*float64(bv))
+	}
+	wr, wg, wb := prep.wr, prep.wg, prep.wb
+	intensityTarget := prep.intensityTarget
 	if !ce.HaveGamma {
 		switch ce.TransferFunction {
 		case TransferSRGB:

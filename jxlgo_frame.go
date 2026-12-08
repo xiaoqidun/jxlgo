@@ -20,6 +20,9 @@ import (
 	"unicode/utf8"
 )
 
+// maxTOCSections 定义ISO/IEC 18181-1帧TOC允许的最大分段数上限
+const maxTOCSections = 65536
+
 // frameHeader 保存解码后的JXL帧头全部控制字段与派生状态标志
 type frameHeader struct {
 	frameType       FrameType
@@ -411,8 +414,8 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 			if totalECUp < uint64(fh.upsampling) {
 				return nil, formatErr("frame", "extra channel effective upsampling less than colour upsampling")
 			}
-			if totalECUp > 64 {
-				return nil, formatErr("frame", "extra channel effective upsampling exceeds 64")
+			if totalECUp > 8 {
+				return nil, formatErr("frame", "extra channel effective upsampling exceeds 8")
 			}
 		}
 	}
@@ -483,6 +486,9 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 		}
 		if fh.width == 0 || fh.height == 0 {
 			return nil, formatErr("frame", "zero cropped frame dimension")
+		}
+		if uint64(fh.width) > 1<<30 || uint64(fh.height) > 1<<30 || uint64(fh.width)*uint64(fh.height) > 1<<40 {
+			return nil, formatErr("frame", "cropped frame dimensions exceed Level 10 limits")
 		}
 		if (fh.flags&FlagUseLFFrame) != 0 && (fh.x0 != 0 || fh.y0 != 0 || fh.width != imgW || fh.height != imgH) {
 			return nil, formatErr("frame", "use_lf_frame forbids custom crop")
@@ -604,18 +610,28 @@ func (fh *frameHeader) groupDim() int {
 // 返回: int 分组总数, int LF分组总数, int TOC分段总数
 func (fh *frameHeader) groupCounts() (numGroups, numLFGroups, numSections int) {
 	w, h := fh.codedSize()
-	gd := fh.groupDim()
-	gx := (w + gd - 1) / gd
-	gy := (h + gd - 1) / gd
-	numGroups = gx * gy
+	gd := uint64(fh.groupDim())
+	gx := (uint64(w) + gd - 1) / gd
+	gy := (uint64(h) + gd - 1) / gd
+	hiG, ngU := bits.Mul64(gx, gy)
 	lfgd := gd * 8
-	lfx := (w + lfgd - 1) / lfgd
-	lfy := (h + lfgd - 1) / lfgd
-	numLFGroups = lfx * lfy
+	lfx := (uint64(w) + lfgd - 1) / lfgd
+	lfy := (uint64(h) + lfgd - 1) / lfgd
+	hiLF, nlfU := bits.Mul64(lfx, lfy)
+	maxIntU := uint64(int(^uint(0) >> 1))
+	if hiG != 0 || hiLF != 0 || ngU > maxIntU || nlfU > maxIntU {
+		return 0, 0, maxTOCSections + 1
+	}
+	numGroups = int(ngU)
+	numLFGroups = int(nlfU)
 	if numGroups == 1 && fh.passes.NumPasses == 1 {
 		numSections = 1
 	} else {
-		numSections = 2 + numLFGroups + numGroups*int(fh.passes.NumPasses)
+		hiP, gpU := bits.Mul64(ngU, uint64(fh.passes.NumPasses))
+		if hiP != 0 || gpU > maxIntU || nlfU > maxIntU-2 || gpU > maxIntU-2-nlfU {
+			return numGroups, numLFGroups, maxTOCSections + 1
+		}
+		numSections = int(2 + nlfU + gpU)
 	}
 	return numGroups, numLFGroups, numSections
 }
@@ -745,7 +761,7 @@ func readFrameTOC(br *bitReader, numSections int) (*frameTOC, error) {
 // 入参: br 位流读取器, numSections 期望的分段总数, allowPartial 是否允许帧载荷长度小于TOC声明总长
 // 返回: *frameTOC 解析得到的帧TOC指针, error 格式或越界错误
 func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTOC, error) {
-	if numSections <= 0 || numSections > 1<<20 {
+	if numSections <= 0 || numSections > maxTOCSections {
 		return nil, formatErr("toc", "invalid section count")
 	}
 	permuted, err := br.readBool()

@@ -86,7 +86,16 @@ func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *Encode
 	if err != nil {
 		return err
 	}
-	exceedsL5 := (useModular && resolveGroupSizeShift(o) > 1) || o.ProgressiveDC > 2
+	exceedsL5 := (useModular && resolveGroupSizeShift(o) > 1) || (!useModular && o.ProgressiveDC > 2) || len(o.Splines) > 10000
+	if !exceedsL5 && len(o.Splines) > 0 {
+		totalPts := 0
+		for _, sp := range o.Splines {
+			totalPts += len(sp.Points)
+		}
+		if totalPts > 1<<20 {
+			exceedsL5 = true
+		}
+	}
 	return writeEncodedOutput(w, cs, hdr, nil, o, exceedsL5)
 }
 
@@ -189,8 +198,14 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 	if err := checkCanvasMemoryLimit(o.Limits, uint64(canvasW), uint64(canvasH), totalCh, "encoder animation canvas"); err != nil {
 		return err
 	}
-	useModular := shouldUseModular(rasters[0], o)
-	useXYB := shouldUseXYB(rasters[0], o, useModular)
+	useModular := shouldUseModular(rasters[0], frameOpts[0])
+	useXYB := shouldUseXYB(rasters[0], frameOpts[0], useModular)
+	for i := 1; i < len(rasters) && useXYB; i++ {
+		fMod := shouldUseModular(rasters[i], frameOpts[i])
+		if !shouldUseXYB(rasters[i], frameOpts[i], fMod) {
+			useXYB = false
+		}
+	}
 	hdr := buildCodestreamHeaderFromRaster(rasters[0], o, useXYB)
 	hdr.width = uint32(canvasW)
 	hdr.height = uint32(canvasH)
@@ -276,9 +291,13 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 					autoSrc = true
 				}
 			}
-			if bi.Source != 0 && frameSaveRef[i-1] == 0 && (autoSrc || !savedSlot[bi.Source]) {
-				frameSaveRef[i-1] = bi.Source
-				savedSlot[bi.Source] = true
+			if bi.Source != 0 {
+				if frameSaveRef[i-1] == 0 && (autoSrc || !savedSlot[bi.Source]) {
+					frameSaveRef[i-1] = bi.Source
+					savedSlot[bi.Source] = true
+				} else if frameSaveRef[i-1] != bi.Source && !savedSlot[bi.Source] {
+					return bi, formatErrf("encoder", "frame %d blend references unsaved slot %d conflicting with previous frame slot %d", i, bi.Source, frameSaveRef[i-1])
+				}
 			}
 		}
 		return bi, nil
@@ -467,14 +486,8 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			effW *= uint64(up)
 			effH *= uint64(up)
 		}
-		hiPix, framePix := bits.Mul64(effW, effH)
-		if hiPix != 0 || effW > 1<<18 || effH > 1<<18 || framePix > 1<<28 || len(anim.Frames[i].Name) > 1071 {
-			anyExceedsL5 = true
-		}
-		if (frameUseModular && resolveGroupSizeShift(fo) > 1) || fo.ProgressiveDC > 2 {
-			anyExceedsL5 = true
-		}
-		if hdr.haveAnimation && anim.Frames[i].Duration > 0 && frameDurationExceedsLevel5(anim.Frames[i].Duration, hdr.animation) {
+		_, framePix := bits.Mul64(effW, effH)
+		if streamFrameExceedsLevel5(effW, effH, anim.Frames[i].Name, frameUseModular, fo, hdr, anim.Frames[i].Duration) {
 			anyExceedsL5 = true
 		}
 		if anim.Frames[i].Duration == 0 && i < nFrames-1 {
@@ -1468,23 +1481,24 @@ func encodeModularFrameSections(
 	lfy := (h + lfgd - 1) / lfgd
 	numLFGroups := lfx * lfy
 	np := max(1, int(fh.passes.NumPasses))
-	writeModLFDequant := func(targetBW *bitWriter) {
+	writeModLFDequant := func(targetBW *bitWriter) error {
 		if cfg.lfDequant != nil {
-			writeLFChannelDequant(targetBW, *cfg.lfDequant, false)
-			return
+			return writeLFChannelDequant(targetBW, *cfg.lfDequant, false)
 		}
 		if hdr.xybEncoded && fh.encoding == EncodingModular && fh.frameType != FrameLF {
-			writeLFChannelDequant(targetBW, [3]float32{1.0 / 4096.0, 1.0 / 512.0, 1.0 / 512.0}, false)
-			return
+			return writeLFChannelDequant(targetBW, [3]float32{1.0 / 4096.0, 1.0 / 512.0, 1.0 / 512.0}, false)
 		}
 		targetBW.writeBool(true)
+		return nil
 	}
 	if numGroups == 1 && np == 1 {
 		bw := newBitWriter(w * h)
 		if err := writeFrameGlobalFeatures(bw, fh, hdr, feat, 0.0, 1.0); err != nil {
 			return nil, err
 		}
-		writeModLFDequant(bw)
+		if err := writeModLFDequant(bw); err != nil {
+			return nil, err
+		}
 		bw.writeBool(false)
 		if err := encodeModularSubstreamEx(bw, channels, cfg); err != nil {
 			return nil, err
@@ -1665,7 +1679,7 @@ func encodeModularFrameSections(
 				}
 			}
 			repMI := &modularImage{channels: rep.chans, wp: gmi.wp}
-			nonGlobalRoot = buildChannelSubtreeMerged(repMI, len(rep.chans), repPreds, rep.quant, cfg.useWP && !usedPalette, cfg.useMultiLeafMA)
+			nonGlobalRoot = buildChannelSubtreeMerged(repMI, len(rep.chans), repPreds, rep.quant, cfg.useWP && !usedPalette, cfg.useMultiLeafMA && !usedPalette)
 		}
 		var treeRoot *maTreeBuildNode
 		activeGlobal := 0
@@ -1754,7 +1768,9 @@ func encodeModularFrameSections(
 		if err := writeFrameGlobalFeatures(lfgBW, fh, hdr, feat, 0.0, 1.0); err != nil {
 			return nil, err
 		}
-		writeModLFDequant(lfgBW)
+		if err := writeModLFDequant(lfgBW); err != nil {
+			return nil, err
+		}
 		lfgBW.writeBool(true)
 		writeMATree(lfgBW, globalNodes)
 		globalEE, err := buildAndWriteEntropyEncoder(lfgBW, numLeaves, clusters, allStreams, configs, cfg.useANS)
@@ -1794,7 +1810,9 @@ func encodeModularFrameSections(
 	if err := writeFrameGlobalFeatures(lfgBW, fh, hdr, feat, 0.0, 1.0); err != nil {
 		return nil, err
 	}
-	writeModLFDequant(lfgBW)
+	if err := writeModLFDequant(lfgBW); err != nil {
+		return nil, err
+	}
 	lfgBW.writeBool(false)
 	if err := encodeModularChannelsBody(lfgBW, gmi, globalTransforms, globalCount, rootCount, usedPalette, globalSqueeze, cfg); err != nil {
 		return nil, err
@@ -2177,6 +2195,15 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 			}
 		}
 		codedW, codedH := fh.codedSize()
+		ecUpMatch := make([]bool, numExtra)
+		for e := range numExtra {
+			eu := uint32(1)
+			if e < len(fh.ecUpsampling) && fh.ecUpsampling[e] > 0 {
+				eu = fh.ecUpsampling[e]
+			}
+			totalECUp := uint64(eu) << hdr.extraChannels[e].DimShift
+			ecUpMatch[e] = fh.upsampling <= 1 || totalECUp == uint64(fh.upsampling)
+		}
 		for i, ps := range opts.Patches {
 			src := ps.Source
 			xOff, yOff := slots[i].x, slots[i].y
@@ -2266,9 +2293,17 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 						pmode = 2
 					}
 				}
+				if fh.upsampling > 1 && (pmode == 4 || pmode == 6) && int(alphaCh) < numExtra && !ecUpMatch[alphaCh] {
+					return nil, nil, formatErr("patches", "upsampled alpha-blended patch requires matching extra channel upsampling")
+				}
 				blends := make([]patchBlend, numExtra+1)
-				for k := range blends {
-					blends[k] = patchBlend{mode: pmode, alphaChannel: alphaCh, clamp: pl.Clamp}
+				blends[0] = patchBlend{mode: pmode, alphaChannel: alphaCh, clamp: pl.Clamp}
+				for e := range numExtra {
+					if fh.upsampling > 1 && !ecUpMatch[e] {
+						blends[e+1] = patchBlend{mode: 0, alphaChannel: alphaCh}
+					} else {
+						blends[e+1] = patchBlend{mode: pmode, alphaChannel: alphaCh, clamp: pl.Clamp}
+					}
 				}
 				positions[j] = patchPosition{x: int32(pl.X), y: int32(pl.Y), blending: blends}
 			}
@@ -2327,7 +2362,11 @@ func writePatchRefFrame(ctx context.Context, bw *bitWriter, atlas *Raster, hdr *
 	refOpts.Upsampling = 1
 	refOpts.ECUpsampling = nil
 	refOpts.AlreadyDownsampled = false
-	refOpts.ChromaSubsampling = ChromaSubsamplingNone
+	if !hdr.xybEncoded && opts.ChromaSubsampling != ChromaSubsamplingNone {
+		refOpts.ChromaSubsampling = ChromaSubsampling444
+	} else {
+		refOpts.ChromaSubsampling = ChromaSubsamplingNone
+	}
 	refOpts.Progressive = false
 	refOpts.ProgressiveAC = false
 	refOpts.QProgressiveAC = false

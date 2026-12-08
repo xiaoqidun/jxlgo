@@ -133,18 +133,15 @@ func iccUnshuffle(b []byte, width int) {
 		return
 	}
 	tmp := make([]byte, n)
-	base := n / width
-	rem := n % width
+	height := (n + width - 1) / width
+	j, s := 0, 0
 	for i := range n {
-		r := i / width
-		c := i % width
-		var srcIdx int
-		if c < rem {
-			srcIdx = c*(base+1) + r
-		} else {
-			srcIdx = rem*(base+1) + (c-rem)*base + r
+		tmp[i] = b[j]
+		j += height
+		if j >= n {
+			s++
+			j = s
 		}
-		tmp[i] = b[srcIdx]
 	}
 	copy(b, tmp)
 }
@@ -158,18 +155,15 @@ func iccShuffle(src []byte, width int) []byte {
 		return append([]byte(nil), src...)
 	}
 	out := make([]byte, n)
-	base := n / width
-	rem := n % width
+	height := (n + width - 1) / width
+	j, s := 0, 0
 	for i := range n {
-		r := i / width
-		c := i % width
-		var dstIdx int
-		if c < rem {
-			dstIdx = c*(base+1) + r
-		} else {
-			dstIdx = rem*(base+1) + (c-rem)*base + r
+		out[j] = src[i]
+		j += height
+		if j >= n {
+			s++
+			j = s
 		}
-		out[dstIdx] = src[i]
 	}
 	return out
 }
@@ -270,22 +264,19 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 	cmdPos += n
 	if v != 0 {
 		numTags := v - 1
-		if outSize < 132 || numTags > 0xffffffff || numTags > uint64(outSize-132)/12 {
+		if outSize < 132 || numTags > 0xffffffff {
 			return nil, formatErr("icc", "ICC tag count exceeds output_size")
 		}
 		out = binary.BigEndian.AppendUint32(out, uint32(numTags))
 		prevTagStart := numTags*12 + 128
 		prevTagSize := uint64(0)
-		emitted := uint64(0)
-		terminated := false
 		for cmdPos < len(cmds) {
 			cmd := cmds[cmdPos]
 			cmdPos++
-			if cmd == 0 {
-				terminated = true
+			tagcode := cmd & 63
+			if tagcode == 0 {
 				break
 			}
-			tagcode := cmd & 63
 			var tag [4]byte
 			switch {
 			case tagcode == 1:
@@ -333,7 +324,6 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 			out = append(out, tag[:]...)
 			out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
 			out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
-			emitted++
 			if tagcode == 2 {
 				out = append(out, 'g', 'T', 'R', 'C')
 				out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
@@ -341,7 +331,6 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 				out = append(out, 'b', 'T', 'R', 'C')
 				out = binary.BigEndian.AppendUint32(out, uint32(tagStart))
 				out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
-				emitted += 2
 			} else if tagcode == 3 {
 				if tagSize > (0xffffffff-tagStart)/2 {
 					return nil, formatErr("icc", "ICC XYZ tag offsets overflow uint32")
@@ -352,14 +341,10 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 				out = append(out, 'b', 'X', 'Y', 'Z')
 				out = binary.BigEndian.AppendUint32(out, uint32(tagStart+2*tagSize))
 				out = binary.BigEndian.AppendUint32(out, uint32(tagSize))
-				emitted += 2
 			}
-			if len(out) > outSize || emitted > numTags {
+			if len(out) > outSize {
 				return nil, formatErr("icc", "ICC tag list exceeds output_size")
 			}
-		}
-		if !terminated {
-			return nil, formatErr("icc", "unterminated ICC tag list")
 		}
 	}
 	for cmdPos < len(cmds) {
@@ -634,6 +619,19 @@ func encodeICCProfile(bw *bitWriter, icc []byte) error {
 					bestMode = 4
 					bestBuf = p2
 				}
+				p2o1 := make([]byte, n)
+				for i := 0; i < n; i += 2 {
+					prev0 := uint32(binary.BigEndian.Uint16(icc[rawStart+i-2 : rawStart+i]))
+					prev1 := uint32(binary.BigEndian.Uint16(icc[rawStart+i-4 : rawStart+i-2]))
+					pVal := 2*prev0 - prev1
+					p2o1[i] = seg[i] - byte(pVal>>8)
+					p2o1[i+1] = seg[i+1] - byte(pVal)
+				}
+				if sc := scoreBytes(p2o1); sc*100 < bestScore*95 {
+					bestScore = sc
+					bestMode = 6
+					bestBuf = p2o1
+				}
 				if n%4 == 0 {
 					p4 := make([]byte, n)
 					for i := 0; i < n; i += 4 {
@@ -652,6 +650,12 @@ func encodeICCProfile(bw *bitWriter, icc []byte) error {
 				switch bestMode {
 				case 4:
 					cmds = append(cmds, 4, 1)
+					cmds = appendVarint(cmds, uint64(n))
+					data = append(data, iccShuffle(bestBuf, 2)...)
+					rawStart = end
+					return
+				case 6:
+					cmds = append(cmds, 4, 5)
 					cmds = appendVarint(cmds, uint64(n))
 					data = append(data, iccShuffle(bestBuf, 2)...)
 					rawStart = end

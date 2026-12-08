@@ -99,6 +99,11 @@ func DecodeInfo(ctx context.Context, r io.Reader, opts *DecodeOptions) (Info, er
 	if err != nil {
 		return Info{}, err
 	}
+	if o.StrictLevel {
+		if err := validateStrictCodestreamLevel(hdr, pc.level); err != nil {
+			return Info{}, err
+		}
+	}
 	return infoFromHeaderAndContainer(hdr, pc, o), nil
 }
 
@@ -218,11 +223,7 @@ func WrapCodestream(w io.Writer, codestream []byte, boxes []Box, partialSize int
 			postBoxes = append(postBoxes, b)
 		}
 	}
-	hdr, err := readCodestreamHeader(newBitReader(codestream), Limits{})
-	if err != nil {
-		return err
-	}
-	level, err := resolveCodestreamLevel(hdr, reqLevel)
+	level, err := resolveCodestreamLevelFull(codestream, reqLevel)
 	if err != nil {
 		return err
 	}
@@ -625,11 +626,7 @@ func (c *Container) WriteTo(w io.Writer) (int64, error) {
 		return 0, err
 	}
 	outLevel := c.Level
-	hdr, herr := readCodestreamHeader(newBitReader(csHead), Limits{})
-	if herr != nil {
-		return 0, herr
-	}
-	resolved, rerr := resolveCodestreamLevel(hdr, c.Level)
+	resolved, rerr := resolveCodestreamLevelFull(csHead, c.Level)
 	if rerr != nil {
 		return 0, rerr
 	}
@@ -994,7 +991,7 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 			res.rawBrobs = append(res.rawBrobs, rawBrob)
 			switch effType {
 			case [4]byte{'j', 'x', 'l', 'l'}:
-				if res.hasJxll || hasJxlc || hasJxlp || len(effData) != 1 {
+				if boxIdx != 2 || rawSize == 0 || res.hasJxll || hasJxlc || hasJxlp || len(effData) != 1 {
 					return nil, formatErr("container", "invalid jxll box")
 				}
 				if effData[0] != 5 && effData[0] != 10 {
@@ -1156,12 +1153,12 @@ func parseContainer(data []byte, limits Limits, allowPartial bool) (*parsedConta
 	return res, nil
 }
 
-// readCodestreamHeaderStreaming 仅从流中按需读取最小前缀字节并解析JXL码流头，避免读取完整图像载荷
+// readCodestreamHeaderWithLevelStreaming 仅从流中按需读取最小前缀字节并解析JXL码流头与容器声明档次
 // 入参: ctx 取消控制Context, r 输入字节流读取器, limits 输入与资源上限配置
-// 返回: *codestreamHeader 解析得到的码流头, error 读取、取消、超限或格式错误
-func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limits) (*codestreamHeader, error) {
+// 返回: *codestreamHeader 解析得到的码流头, uint8 容器声明的jxll档次（裸码流或省略时为5）, error 读取、取消、超限或格式错误
+func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, limits Limits) (*codestreamHeader, uint8, error) {
 	if r == nil {
-		return nil, formatErr("decoder", "nil reader")
+		return nil, 0, formatErr("decoder", "nil reader")
 	}
 	var totalRead uint64
 	readExact := func(buf []byte) (int, error) {
@@ -1178,7 +1175,7 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 	var sig [12]byte
 	nSig, err := readExact(sig[:])
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return nil, err
+		return nil, 0, err
 	}
 	shouldStopOnParseErr := func(br *bitReader, perr error) bool {
 		if errors.Is(perr, ErrLimit) || errors.Is(perr, ErrUnsupported) {
@@ -1193,31 +1190,41 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 		}
 		return true
 	}
+	parseHeaderAligned := func(br *bitReader) (*codestreamHeader, error) {
+		h, perr := readCodestreamHeader(br, limits)
+		if perr != nil {
+			return nil, perr
+		}
+		if zerr := br.zeroPadToByte(); zerr != nil {
+			return nil, zerr
+		}
+		return h, nil
+	}
 	head := sig[:nSig]
 	if len(head) >= 2 && bytes.Equal(head[:2], jxlCodestreamSig) {
 		cs := append([]byte(nil), head...)
 		chunkSize := 4096
 		for {
 			if cerr := ctx.Err(); cerr != nil {
-				return nil, cerr
+				return nil, 0, cerr
 			}
 			br := newBitReader(cs)
-			hdr, perr := readCodestreamHeader(br, limits)
+			hdr, perr := parseHeaderAligned(br)
 			if perr == nil {
-				return hdr, nil
+				return hdr, 5, nil
 			}
 			if err == io.EOF || err == io.ErrUnexpectedEOF || shouldStopOnParseErr(br, perr) {
-				return nil, perr
+				return nil, 0, perr
 			}
 			chunk := make([]byte, chunkSize)
 			nr, rerr := r.Read(chunk)
 			if nr > 0 {
 				totalRead += uint64(nr)
 				if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
-					return nil, limErr
+					return nil, 0, limErr
 				}
 				if memErr := checkLimitsMemory(limits, uint64(len(cs))+uint64(nr), "streaming header buffer"); memErr != nil {
-					return nil, memErr
+					return nil, 0, memErr
 				}
 				cs = append(cs, chunk[:nr]...)
 				if chunkSize < 256*1024 {
@@ -1227,17 +1234,18 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 			if rerr == io.EOF {
 				err = io.EOF
 				if nr == 0 {
-					return nil, perr
+					return nil, 0, perr
 				}
 			} else if rerr != nil {
-				return nil, rerr
+				return nil, 0, rerr
 			}
 		}
 	}
 	if len(head) < len(jxlContainerSig) || !bytes.Equal(head, jxlContainerSig) {
-		return nil, formatErr("container", "unrecognized JXL signature")
+		return nil, 0, formatErr("container", "unrecognized JXL signature")
 	}
 	boxIdx := 1
+	level := uint8(5)
 	var csBuf []byte
 	var minorVer uint32
 	var hasJxlc bool
@@ -1251,18 +1259,18 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 	chunkSize := 4096
 	for {
 		if cerr := ctx.Err(); cerr != nil {
-			return nil, cerr
+			return nil, 0, cerr
 		}
 		var bh [8]byte
 		_, herr := readExact(bh[:])
 		if herr == io.EOF {
-			return nil, formatErr("container", "container missing codestream box")
+			return nil, 0, formatErr("container", "container missing codestream box")
 		}
 		if herr != nil {
 			if herr == io.ErrUnexpectedEOF {
-				return nil, formatErr("container", "truncated box header")
+				return nil, 0, formatErr("container", "truncated box header")
 			}
-			return nil, herr
+			return nil, 0, herr
 		}
 		rawSize := binary.BigEndian.Uint32(bh[:4])
 		var boxType [4]byte
@@ -1276,44 +1284,44 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 			var eb [8]byte
 			if _, eerr := readExact(eb[:]); eerr != nil {
 				if eerr == io.EOF || eerr == io.ErrUnexpectedEOF {
-					return nil, formatErr("container", "truncated extended box size")
+					return nil, 0, formatErr("container", "truncated extended box size")
 				}
-				return nil, eerr
+				return nil, 0, eerr
 			}
 			extSize := binary.BigEndian.Uint64(eb[:])
 			if extSize < 16 {
-				return nil, formatErr("container", "invalid extended box size")
+				return nil, 0, formatErr("container", "invalid extended box size")
 			}
 			payloadLen = extSize - 16
 		default:
 			if rawSize < 8 {
-				return nil, formatErr("container", "invalid box size")
+				return nil, 0, formatErr("container", "invalid box size")
 			}
 			payloadLen = uint64(rawSize - 8)
 		}
 		if boxIdx == 1 {
 			if boxType != [4]byte{'f', 't', 'y', 'p'} || unbounded || payloadLen < 12 || (payloadLen-8)%4 != 0 {
-				return nil, formatErr("container", "second box must be ftyp")
+				return nil, 0, formatErr("container", "second box must be ftyp")
 			}
 			if memErr := checkLimitsMemory(limits, payloadLen, "streaming ftyp box"); memErr != nil {
-				return nil, memErr
+				return nil, 0, memErr
 			}
 			if payloadLen > 1<<20 {
-				return nil, formatErr("container", "ftyp box exceeds maximum size")
+				return nil, 0, formatErr("container", "ftyp box exceeds maximum size")
 			}
 			ftyp := make([]byte, payloadLen)
 			if _, ferr := readExact(ftyp); ferr != nil {
 				if ferr == io.EOF || ferr == io.ErrUnexpectedEOF {
-					return nil, formatErr("container", "truncated ftyp box")
+					return nil, 0, formatErr("container", "truncated ftyp box")
 				}
-				return nil, ferr
+				return nil, 0, ferr
 			}
 			if !bytes.Equal(ftyp[:4], []byte("jxl ")) {
-				return nil, formatErr("container", "second box must be ftyp")
+				return nil, 0, formatErr("container", "second box must be ftyp")
 			}
 			minorVer = binary.BigEndian.Uint32(ftyp[4:8])
 			if minorVer > 1 {
-				return nil, unsupportedErr("container", "unsupported ftyp minor version")
+				return nil, 0, unsupportedErr("container", "unsupported ftyp minor version")
 			}
 			hasCompat := false
 			for off := 8; off < len(ftyp); off += 4 {
@@ -1323,78 +1331,79 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 				}
 			}
 			if !hasCompat {
-				return nil, formatErr("container", "ftyp box missing jxl compatible brand")
+				return nil, 0, formatErr("container", "ftyp box missing jxl compatible brand")
 			}
 			boxIdx++
 			continue
 		}
 		if boxType == [4]byte{'J', 'X', 'L', ' '} || boxType == [4]byte{'f', 't', 'y', 'p'} {
-			return nil, formatErr("container", "duplicate signature or ftyp box")
+			return nil, 0, formatErr("container", "duplicate signature or ftyp box")
 		}
 		if boxType == [4]byte{'j', 'x', 'l', 'l'} {
-			if hasJxll || hasJxlc || hasJxlp || unbounded || payloadLen != 1 {
-				return nil, formatErr("container", "invalid jxll box")
+			if boxIdx != 2 || hasJxll || hasJxlc || hasJxlp || unbounded || payloadLen != 1 {
+				return nil, 0, formatErr("container", "invalid jxll box")
 			}
 			var lv [1]byte
 			if _, lerr := readExact(lv[:]); lerr != nil {
 				if lerr == io.EOF || lerr == io.ErrUnexpectedEOF {
-					return nil, formatErr("container", "truncated jxll box")
+					return nil, 0, formatErr("container", "truncated jxll box")
 				}
-				return nil, lerr
+				return nil, 0, lerr
 			}
 			if lv[0] != 5 && lv[0] != 10 {
-				return nil, unsupportedErr("container", "unsupported jxll level")
+				return nil, 0, unsupportedErr("container", "unsupported jxll level")
 			}
+			level = lv[0]
 			hasJxll = true
 			boxIdx++
 			continue
 		}
 		if boxType == [4]byte{'b', 'r', 'o', 'b'} {
 			if !unbounded && payloadLen < 4 {
-				return nil, formatErr("container", "truncated brob box")
+				return nil, 0, formatErr("container", "truncated brob box")
 			}
 			var innerType [4]byte
 			if _, berr := readExact(innerType[:]); berr != nil {
 				if berr == io.EOF || berr == io.ErrUnexpectedEOF {
-					return nil, formatErr("container", "truncated brob box")
+					return nil, 0, formatErr("container", "truncated brob box")
 				}
-				return nil, berr
+				return nil, 0, berr
 			}
 			if isForbiddenBrobType(innerType) {
-				return nil, formatErr("container", "forbidden payload box type inside brob")
+				return nil, 0, formatErr("container", "forbidden payload box type inside brob")
 			}
 			if unbounded {
-				return nil, formatErr("container", "container missing codestream box")
+				return nil, 0, formatErr("container", "container missing codestream box")
 			}
 			payloadLen -= 4
 		}
 		if boxType == [4]byte{'j', 'x', 'l', 'c'} || boxType == [4]byte{'j', 'x', 'l', 'p'} {
 			if boxType == [4]byte{'j', 'x', 'l', 'c'} {
 				if hasJxlc || hasJxlp {
-					return nil, formatErr("container", "duplicate or conflicting jxlc box")
+					return nil, 0, formatErr("container", "duplicate or conflicting jxlc box")
 				}
 				hasJxlc = true
 			} else {
 				if hasJxlc || (!unbounded && payloadLen < 4) {
-					return nil, formatErr("container", "invalid jxlp box")
+					return nil, 0, formatErr("container", "invalid jxlp box")
 				}
 				hasJxlp = true
 				var idxBytes [4]byte
 				if _, ierr := readExact(idxBytes[:]); ierr != nil {
 					if ierr == io.EOF || ierr == io.ErrUnexpectedEOF {
-						return nil, formatErr("container", "truncated jxlp index")
+						return nil, 0, formatErr("container", "truncated jxlp index")
 					}
-					return nil, ierr
+					return nil, 0, ierr
 				}
 				idxRaw := binary.BigEndian.Uint32(idxBytes[:])
 				isLast := (idxRaw & 0x80000000) != 0
 				idx := idxRaw & 0x7fffffff
 				if unbounded && !isLast && (minorVer == 0 || !jxlpEnded) {
-					return nil, formatErr("container", "unbounded jxlp box must be terminating")
+					return nil, 0, formatErr("container", "unbounded jxlp box must be terminating")
 				}
 				if minorVer == 0 {
 					if jxlpEnded || idx != expectedJxlpIdx {
-						return nil, formatErr("container", "out-of-order jxlp index")
+						return nil, 0, formatErr("container", "out-of-order jxlp index")
 					}
 					expectedJxlpIdx++
 					if isLast {
@@ -1405,11 +1414,11 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 						jxlpParts = make(map[uint32][]byte)
 					}
 					if _, dup := jxlpParts[idx]; idx < expectedJxlpIdx || dup {
-						return nil, formatErr("container", "duplicate jxlp index")
+						return nil, 0, formatErr("container", "duplicate jxlp index")
 					}
 					if isLast {
 						if jxlpEnded {
-							return nil, formatErr("container", "duplicate terminating jxlp box")
+							return nil, 0, formatErr("container", "duplicate terminating jxlp box")
 						}
 						jxlpEnded = true
 						jxlpLastIdx = idx
@@ -1422,7 +1431,7 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 						}
 						part, perr := readBoundedBoxPayload(r, payloadLen, limits, &totalRead, usedCS, "streaming jxlp part")
 						if perr != nil {
-							return nil, perr
+							return nil, 0, perr
 						}
 						jxlpParts[idx] = part
 						jxlpBuffered += uint64(len(part))
@@ -1433,7 +1442,7 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 						}
 						part, rerr := readUnboundedBoxPayload(r, limits, &totalRead, usedCS, "streaming jxlp part")
 						if rerr != nil {
-							return nil, rerr
+							return nil, 0, rerr
 						}
 						jxlpParts[idx] = part
 						jxlpBuffered += uint64(len(part))
@@ -1450,17 +1459,18 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 					}
 					if len(csBuf) > 0 {
 						br := newBitReader(csBuf)
-						hdr, perr := readCodestreamHeader(br, limits)
+						hdr, perr := parseHeaderAligned(br)
 						if perr == nil {
-							return hdr, nil
+							return hdr, level, nil
 						}
 						if shouldStopOnParseErr(br, perr) {
-							return nil, perr
+							return nil, 0, perr
 						}
 					}
 					if jxlpEnded && expectedJxlpIdx == jxlpLastIdx+1 && len(jxlpParts) == 0 {
 						br := newBitReader(csBuf)
-						return readCodestreamHeader(br, limits)
+						hdr, perr := parseHeaderAligned(br)
+						return hdr, level, perr
 					}
 					boxIdx++
 					continue
@@ -1472,7 +1482,7 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 			rem := payloadLen
 			for unbounded || rem > 0 {
 				if cerr := ctx.Err(); cerr != nil {
-					return nil, cerr
+					return nil, 0, cerr
 				}
 				want := chunkSize
 				if !unbounded && uint64(want) > rem {
@@ -1483,22 +1493,22 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 				if nr > 0 {
 					totalRead += uint64(nr)
 					if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
-						return nil, limErr
+						return nil, 0, limErr
 					}
 					if memErr := checkLimitsMemory(limits, uint64(len(csBuf))+uint64(nr), "streaming header buffer"); memErr != nil {
-						return nil, memErr
+						return nil, 0, memErr
 					}
 					if !unbounded {
 						rem -= uint64(nr)
 					}
 					csBuf = append(csBuf, chunk[:nr]...)
 					br := newBitReader(csBuf)
-					hdr, perr := readCodestreamHeader(br, limits)
+					hdr, perr := parseHeaderAligned(br)
 					if perr == nil {
-						return hdr, nil
+						return hdr, level, nil
 					}
 					if shouldStopOnParseErr(br, perr) {
-						return nil, perr
+						return nil, 0, perr
 					}
 					if chunkSize < 256*1024 {
 						chunkSize *= 2
@@ -1506,37 +1516,38 @@ func readCodestreamHeaderStreaming(ctx context.Context, r io.Reader, limits Limi
 				}
 				if rerr == io.EOF {
 					if !unbounded && rem > 0 {
-						return nil, formatErr("container", "box extends past end of file")
+						return nil, 0, formatErr("container", "box extends past end of file")
 					}
 					break
 				}
 				if rerr != nil {
-					return nil, rerr
+					return nil, 0, rerr
 				}
 			}
 			if hasJxlc || jxlpEnded {
 				br := newBitReader(csBuf)
-				return readCodestreamHeader(br, limits)
+				hdr, perr := parseHeaderAligned(br)
+				return hdr, level, perr
 			}
 			boxIdx++
 			continue
 		}
 		if unbounded {
-			return nil, formatErr("container", "container missing codestream box")
+			return nil, 0, formatErr("container", "container missing codestream box")
 		}
 		if payloadLen > math.MaxInt64 {
-			return nil, formatErr("container", "box extends past end of file")
+			return nil, 0, formatErr("container", "box extends past end of file")
 		}
 		if limits.MaxInputBytes > 0 && payloadLen > limits.MaxInputBytes-totalRead {
-			return nil, limitErr("input", limits.MaxInputBytes, totalRead+payloadLen, "input size exceeds limit")
+			return nil, 0, limitErr("input", limits.MaxInputBytes, totalRead+payloadLen, "input size exceeds limit")
 		}
 		skipped, serr := io.CopyN(io.Discard, r, int64(payloadLen))
 		totalRead += uint64(skipped)
 		if serr != nil {
 			if serr == io.EOF {
-				return nil, formatErr("container", "box extends past end of file")
+				return nil, 0, formatErr("container", "box extends past end of file")
 			}
-			return nil, serr
+			return nil, 0, serr
 		}
 		boxIdx++
 	}
@@ -1572,6 +1583,16 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 		}
 		return true
 	}
+	parseHeaderAligned := func(br *bitReader) (*codestreamHeader, error) {
+		h, perr := readCodestreamHeader(br, limits)
+		if perr != nil {
+			return nil, perr
+		}
+		if zerr := br.zeroPadToByte(); zerr != nil {
+			return nil, zerr
+		}
+		return h, nil
+	}
 	var sig [12]byte
 	nSig, err := readExact(sig[:])
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
@@ -1586,7 +1607,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 				return nil, nil, err
 			}
 			br := newBitReader(cs)
-			hdr, perr := readCodestreamHeader(br, limits)
+			hdr, perr := parseHeaderAligned(br)
 			if perr == nil {
 				return hdr, &parsedContainer{format: FormatCodestream, level: 5}, nil
 			}
@@ -1671,8 +1692,28 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 		usedMem = sum
 		return checkLimitsMemory(limits, usedMem, detail)
 	}
-	recordMetaBox := func(effType [4]byte, effData []byte, compressed bool) error {
+	validateInfoEOF := func() error {
+		if !hasJxlp || opts.AllowPartialFiles {
+			return nil
+		}
+		if !jxlpEnded {
+			return formatErr("container", "missing terminating jxlp box")
+		}
+		if minorVer != 0 {
+			if uint64(expectedJxlpIdx)+uint64(len(jxlpParts)) != uint64(jxlpLastIdx)+1 {
+				return formatErr("container", "non-contiguous jxlp indices")
+			}
+			for i := expectedJxlpIdx; i <= jxlpLastIdx; i++ {
+				if _, ok := jxlpParts[i]; !ok {
+					return formatErr("container", "missing jxlp index")
+				}
+			}
+		}
+		return nil
+	}
+	recordMetaBox := func(effType [4]byte, effData []byte, compressed bool, boxOff int64) error {
 		pc.boxes = append(pc.boxes, Box{Type: effType, Compressed: compressed, Data: effData})
+		pc.boxOffsets = append(pc.boxOffsets, boxOff)
 		switch effType {
 		case [4]byte{'E', 'x', 'i', 'f'}:
 			if len(effData) < 4 {
@@ -1738,6 +1779,10 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			}
 			seenJbrd = true
 			pc.jbrd = effData
+		default:
+			if opts.Warning != nil {
+				opts.Warning(Diagnostic{Offset: boxOff, Message: "unrecognized container box: " + string(effType[:])})
+			}
 		}
 		return nil
 	}
@@ -1747,16 +1792,23 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
+		boxOff := int64(totalRead)
 		var bh [8]byte
 		_, herr := readExact(bh[:])
 		if herr == io.EOF {
 			if hdr != nil {
+				if verr := validateInfoEOF(); verr != nil {
+					return nil, nil, verr
+				}
 				return hdr, pc, nil
 			}
 			return nil, nil, formatErr("container", "container missing codestream box")
 		}
 		if herr != nil {
 			if herr == io.ErrUnexpectedEOF {
+				if hdr != nil && opts.AllowPartialFiles {
+					return hdr, pc, nil
+				}
 				return nil, nil, formatErr("container", "truncated box header")
 			}
 			return nil, nil, herr
@@ -1826,7 +1878,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			return nil, nil, formatErr("container", "duplicate signature or ftyp box")
 		}
 		if boxType == [4]byte{'j', 'x', 'l', 'l'} {
-			if pc.hasJxll || hasJxlc || hasJxlp || unbounded || payloadLen != 1 {
+			if boxIdx != 2 || pc.hasJxll || hasJxlc || hasJxlp || unbounded || payloadLen != 1 {
 				return nil, nil, formatErr("container", "invalid jxll box")
 			}
 			var lv [1]byte
@@ -1842,11 +1894,13 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			pc.hasJxll = true
 			pc.level = lv[0]
 			pc.boxes = append(pc.boxes, Box{Type: boxType, Data: []byte{lv[0]}})
+			pc.boxOffsets = append(pc.boxOffsets, boxOff)
 			boxIdx++
 			continue
 		}
 		if boxType == [4]byte{'j', 'x', 'l', 'c'} || boxType == [4]byte{'j', 'x', 'l', 'p'} {
 			pc.boxes = append(pc.boxes, Box{Type: boxType})
+			pc.boxOffsets = append(pc.boxOffsets, boxOff)
 			if hdr != nil {
 				if boxType == [4]byte{'j', 'x', 'l', 'c'} {
 					return nil, nil, formatErr("container", "duplicate or conflicting jxlc box")
@@ -1895,9 +1949,15 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 					payloadLen -= 4
 				}
 				if unbounded {
+					if verr := validateInfoEOF(); verr != nil {
+						return nil, nil, verr
+					}
 					return hdr, pc, nil
 				}
 				if serr := seekSkip(payloadLen); serr != nil {
+					if opts.AllowPartialFiles && errors.Is(serr, ErrInvalid) {
+						return hdr, pc, nil
+					}
 					return nil, nil, serr
 				}
 				boxIdx++
@@ -1980,10 +2040,15 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 					}
 					if len(csBuf) > 0 {
 						br := newBitReader(csBuf)
-						parsedHdr, perr := readCodestreamHeader(br, limits)
+						parsedHdr, perr := parseHeaderAligned(br)
 						if perr == nil {
 							hdr = parsedHdr
 							if !canSeek || unbounded {
+								if unbounded {
+									if verr := validateInfoEOF(); verr != nil {
+										return nil, nil, verr
+									}
+								}
 								return hdr, pc, nil
 							}
 							boxIdx++
@@ -1995,7 +2060,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 					}
 					if jxlpEnded && expectedJxlpIdx == jxlpLastIdx+1 && len(jxlpParts) == 0 {
 						br := newBitReader(csBuf)
-						parsedHdr, perr := readCodestreamHeader(br, limits)
+						parsedHdr, perr := parseHeaderAligned(br)
 						if perr != nil {
 							return nil, nil, perr
 						}
@@ -2032,7 +2097,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 					}
 					csBuf = append(csBuf, chunk[:nr]...)
 					br := newBitReader(csBuf)
-					parsedHdr, perr := readCodestreamHeader(br, limits)
+					parsedHdr, perr := parseHeaderAligned(br)
 					if perr == nil {
 						hdr = parsedHdr
 						if !canSeek || unbounded {
@@ -2040,6 +2105,9 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 						}
 						if rem > 0 {
 							if serr := seekSkip(rem); serr != nil {
+								if opts.AllowPartialFiles && errors.Is(serr, ErrInvalid) {
+									return hdr, pc, nil
+								}
 								return nil, nil, serr
 							}
 						}
@@ -2064,7 +2132,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			}
 			if hdr == nil && (hasJxlc || jxlpEnded) {
 				br := newBitReader(csBuf)
-				parsedHdr, perr := readCodestreamHeader(br, limits)
+				parsedHdr, perr := parseHeaderAligned(br)
 				if perr != nil {
 					return nil, nil, perr
 				}
@@ -2117,11 +2185,14 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			effData = dec
 			compressed = true
 		}
-		if err := recordMetaBox(effType, effData, compressed); err != nil {
+		if err := recordMetaBox(effType, effData, compressed, boxOff); err != nil {
 			return nil, nil, err
 		}
 		if unbounded {
 			if hdr != nil {
+				if verr := validateInfoEOF(); verr != nil {
+					return nil, nil, verr
+				}
 				return hdr, pc, nil
 			}
 			return nil, nil, formatErr("container", "container missing codestream box")
@@ -2229,7 +2300,8 @@ func brotliDecompress(src []byte, limits Limits) ([]byte, error) {
 	if len(src) == 0 {
 		return nil, formatErr("brotli", "empty brotli stream")
 	}
-	r := brotli.NewReader(bytes.NewReader(src))
+	br := bytes.NewReader(src)
+	r := brotli.NewReader(br)
 	if limits.MaxMemoryBytes > 0 {
 		readCap := int64(math.MaxInt64)
 		if limits.MaxMemoryBytes < uint64(math.MaxInt64) {
@@ -2249,11 +2321,17 @@ func brotliDecompress(src []byte, limits Limits) ([]byte, error) {
 		} else if err != nil && err != io.EOF {
 			return nil, formatErrf("brotli", "decompress failed: %v", err)
 		}
+		if br.Len() > 0 {
+			return nil, formatErr("brotli", "trailing bytes after brotli stream")
+		}
 		return out, nil
 	}
 	out, err := io.ReadAll(r)
 	if err != nil {
 		return nil, formatErrf("brotli", "decompress failed: %v", err)
+	}
+	if br.Len() > 0 {
+		return nil, formatErr("brotli", "trailing bytes after brotli stream")
 	}
 	return out, nil
 }
@@ -2324,8 +2402,11 @@ func parseFrameIndex(data []byte, limits Limits) (*FrameIndex, error) {
 			return nil, formatErr("jxli", "truncated entry frame count")
 		}
 		pos += n3
-		if i > 0 && fc == 0 {
+		if fc == 0 {
 			return nil, formatErr("jxli", "non-positive frame delta in jxli entry")
+		}
+		if i > 0 && off == 0 {
+			return nil, formatErr("jxli", "non-positive offset delta in jxli entry")
 		}
 		entries = append(entries, FrameIndexEntry{
 			OffsetDelta: off,
@@ -2354,8 +2435,11 @@ func encodeFrameIndex(fi *FrameIndex) ([]byte, error) {
 	out = binary.BigEndian.AppendUint32(out, fi.TNum)
 	out = binary.BigEndian.AppendUint32(out, fi.TDen)
 	for i, e := range fi.Entries {
-		if i > 0 && e.FrameCount == 0 {
+		if e.FrameCount == 0 {
 			return nil, formatErr("jxli", "non-positive frame delta in jxli entry")
+		}
+		if i > 0 && e.OffsetDelta == 0 {
+			return nil, formatErr("jxli", "non-positive offset delta in jxli entry")
 		}
 		out = appendVarint(out, e.OffsetDelta)
 		out = appendVarint(out, e.Duration)

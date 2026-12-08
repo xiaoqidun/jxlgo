@@ -119,6 +119,7 @@ type vardctFrameData struct {
 	chanHShift  [3]int
 	chanVShift  [3]int
 	anySub      bool
+	lfExtraPrec uint8
 }
 
 // readQuantizer 从码流读取VarDCT帧量化器参数
@@ -1112,13 +1113,16 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 			return err
 		}
 		extraPrec := uint(epVal)
+		if uint8(extraPrec) > vd.lfExtraPrec {
+			vd.lfExtraPrec = uint8(extraPrec)
+		}
 		modOrder := [3]int{1, 0, 2}
 		chans := make([]modularChannel, 3)
 		for k := range 3 {
 			c := modOrder[k]
 			cw := lfbw >> vd.chanHShift[c]
 			ch := lfbh >> vd.chanVShift[c]
-			chans[k] = modularChannel{w: cw, h: ch, hshift: vd.chanHShift[c], vshift: vd.chanVShift[c]}
+			chans[k] = modularChannel{w: cw, h: ch}
 		}
 		mi := &modularImage{channels: chans, wp: defaultWPParams(), bitDepth: modBitDepth}
 		if err := decodeModularSubstream(br, mi, globalTree, 1+lfGroupIdx, 0, true); err != nil {

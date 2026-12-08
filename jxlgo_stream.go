@@ -420,6 +420,14 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		prevHdr := *hdr
 		prevHdr.width = hdr.preview.Width
 		prevHdr.height = hdr.preview.Height
+		if opts.StrictLevel {
+			var prevInvis uint64
+			if err := validateStrictFrameLevel(&prevHdr, pfh, p.st.strictLevel, &prevInvis); err != nil {
+				p.mu.Unlock()
+				emitWarnings()
+				return StreamNeedMoreInput, err
+			}
+		}
 		numG, numLFG, numSec, err := checkFrameLimits(opts.Limits, &prevHdr, pfh)
 		if err != nil {
 			p.mu.Unlock()
@@ -474,7 +482,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		if !opts.SkipPreview {
 			pfh.isLast = true
 			pfh.normalFrame = true
-			prevSt := decodeSessionState{invisFrameIdx: 1}
+			prevSt := decodeSessionState{invisFrameIdx: 1, strictLevel: p.st.strictLevel}
 			prevOpts := opts
 			prevOpts.AllowPartialFiles = eof && opts.AllowPartialFiles
 			prev, derr := decodeSingleFrame(stepCtx, payload, pfh, ptoc, numG, numLFG, numSec, &prevHdr, &prevSt, prevOpts, nil, nil)
@@ -676,7 +684,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 			if shouldEmit && raster != nil {
 				fr := Frame{
 					Raster:          raster,
-					Image:           raster.Image(),
+					Image:           rasterToImage(raster, hdr, opts, false),
 					Duration:        fh.duration,
 					Timecode:        fh.timecode,
 					Name:            fh.name,
@@ -1518,7 +1526,7 @@ func (e *pushBoxExtractor) pump(eof bool, opts DecodeOptions) (bool, error) {
 		payload := append([]byte(nil), raw[hdrLen:hdrLen+payloadLen]...)
 		consumed := hdrLen + payloadLen
 		e.consumeRaw(int(consumed))
-		if err := e.consumeMetaBox(boxType, payload, boxOff, opts); err != nil {
+		if err := e.consumeMetaBox(boxType, payload, boxOff, unbounded, opts); err != nil {
 			return false, err
 		}
 		e.boxIdx++
@@ -1541,9 +1549,9 @@ func (e *pushBoxExtractor) pump(eof bool, opts DecodeOptions) (bool, error) {
 }
 
 // consumeMetaBox 解析完整到达的非码流容器盒并挂载到增量parsedContainer结构中
-// 入参: boxType 4字节盒类型, payload 盒载荷切片, boxOff 盒起始字节偏移, opts 解码选项
+// 入参: boxType 4字节盒类型, payload 盒载荷切片, boxOff 盒起始字节偏移, unbounded 盒头是否声明为无界盒, opts 解码选项
 // 返回: error 盒格式或限额错误
-func (e *pushBoxExtractor) consumeMetaBox(boxType [4]byte, payload []byte, boxOff int64, opts DecodeOptions) error {
+func (e *pushBoxExtractor) consumeMetaBox(boxType [4]byte, payload []byte, boxOff int64, unbounded bool, opts DecodeOptions) error {
 	if boxType == [4]byte{'f', 't', 'y', 'p'} {
 		if len(payload) < 12 || len(payload)%4 != 0 {
 			return formatErr("container", "truncated ftyp box")
@@ -1570,7 +1578,7 @@ func (e *pushBoxExtractor) consumeMetaBox(boxType [4]byte, payload []byte, boxOf
 		return nil
 	}
 	if boxType == [4]byte{'j', 'x', 'l', 'l'} {
-		if !e.seenFtyp || e.seenCodestream || e.seenJxll {
+		if e.boxIdx != 2 || unbounded || !e.seenFtyp || e.seenCodestream || e.seenJxll {
 			return formatErr("container", "jxll box misplaced or duplicated")
 		}
 		if len(payload) != 1 {
@@ -1738,11 +1746,20 @@ func advanceInFlightSections(
 			if err != nil {
 				return 0, err
 			}
+			if opts.StrictLevel && st.strictLevel == 5 {
+				maxL5Patches := min(uint64(1<<16), uint64(1024)+uint64(padW)*uint64(padH)/4)
+				if uint64(len(inf.patches)) > maxL5Patches {
+					return 0, formatErr("decoder", "patch count exceeds Level 5 limits")
+				}
+			}
 		}
 		if fh.flags&FlagSplines != 0 {
 			inf.splines, err = decodeSplines(lfGlobalBR, codedW, codedH, opts.Limits)
 			if err != nil {
 				return 0, err
+			}
+			if opts.StrictLevel && st.strictLevel == 5 && len(inf.splines.splines) > 10000 {
+				return 0, formatErr("decoder", "spline count exceeds Level 5 limits")
 			}
 		}
 		if fh.flags&FlagNoise != 0 {
@@ -1787,6 +1804,9 @@ func advanceInFlightSections(
 				numCh = uint64(3 + len(hdr.extraChannels))
 			}
 			maxNodes := min(uint64(1<<22), max(uint64(1024), uint64(codedW)*uint64(codedH)*numCh/16+1024))
+			if opts.StrictLevel && st.strictLevel == 5 {
+				maxNodes = min(maxNodes, uint64(1<<20))
+			}
 			if opts.Limits.MaxMemoryBytes > 0 {
 				maxNodes = min(maxNodes, max(uint64(64), opts.Limits.MaxMemoryBytes/32))
 			}
@@ -2110,8 +2130,8 @@ func renderInFlightPlanes(
 				return nil, err
 			}
 		}
-		if inf.splines != nil && numColor == 3 {
-			if err := renderSplines(planes, frameW, frameH, inf.splines); err != nil {
+		if inf.splines != nil && (numColor == 1 || numColor == 3) {
+			if err := renderSplines(planes[:numColor], frameW, frameH, inf.splines); err != nil {
 				return nil, err
 			}
 		}
@@ -2129,8 +2149,8 @@ func renderInFlightPlanes(
 				return nil, err
 			}
 		}
-		if inf.splines != nil && numColor == 3 {
-			if err := renderSplines(planes, codedW, codedH, inf.splines); err != nil {
+		if inf.splines != nil && (numColor == 1 || numColor == 3) {
+			if err := renderSplines(planes[:numColor], codedW, codedH, inf.splines); err != nil {
 				return nil, err
 			}
 		}
@@ -2157,7 +2177,7 @@ func renderInFlightPlanes(
 				invisIdx++
 			}
 		}
-		renderNoise(planes, frameW, frameH, fh.groupDim(), inf.noise, visIdx, invisIdx, inf.baseCorrX, inf.baseCorrB)
+		renderNoise(planes[:numColor], frameW, frameH, fh.groupDim(), inf.noise, visIdx, invisIdx, inf.baseCorrX, inf.baseCorrB)
 	}
 	if commitRefs && fh.saveBeforeCT && (fh.frameType == FrameReferenceOnly || fh.canReference) {
 		cp := make([][]float32, len(planes))
@@ -2183,12 +2203,28 @@ func renderInFlightPlanes(
 			numColor = 1
 		}
 		applyTargetTransferOETF(planes, hdr)
-		needPreBlendICC := opts.CMS != nil && hdr.colorEncoding.WantICC && len(hdr.iccProfile) > 0 &&
-			((fh.frameType == FrameReferenceOnly && !fh.saveBeforeCT) ||
+		needPreBlendICC := hdr.colorEncoding.WantICC && len(hdr.iccProfile) > 0 &&
+			(st.usedPreBlendICC ||
+				(fh.frameType == FrameReferenceOnly && !fh.saveBeforeCT) ||
 				(!opts.Uncoalesced && (!fh.resetsCanvas || (fh.canReference && !fh.saveBeforeCT))))
 		if needPreBlendICC {
-			planes, _, _, numColor, _ = convertOutputColorSpace(planes, true, hdr, nil, nil, 0, opts.CMS, numColor)
-			convertedXYBToICC = true
+			blendCMS := opts.CMS
+			if blendCMS == nil {
+				blendCMS = builtinCMS{}
+			}
+			assocIdx := findAssocAlphaIdx(hdr.extraChannels, numColor, planes)
+			if assocIdx >= 0 {
+				scaleAssocAlphaPlanes(planes, numColor, hdr.extraChannels, assocIdx, false, true)
+			}
+			var cmsOK bool
+			planes, _, _, numColor, cmsOK = convertOutputColorSpace(planes, true, hdr, nil, nil, 0, blendCMS, numColor)
+			if assocIdx >= 0 {
+				scaleAssocAlphaPlanes(planes, numColor, hdr.extraChannels, assocIdx, true, true)
+			}
+			convertedXYBToICC = cmsOK
+			if commitRefs && cmsOK {
+				st.usedPreBlendICC = true
+			}
 		}
 	} else if fh.doYCbCr {
 		ycbcrToRGB(planes[0], planes[1], planes[2])
@@ -2267,49 +2303,7 @@ func finishOutputRaster(
 			rawIntPlanes = nil
 		}
 	}
-	outCE := hdr.colorEncoding
-	outICC := append([]byte(nil), hdr.iccProfile...)
-	outColorCh := hdr.colorChannels()
-	outExtra := append([]ExtraChannelInfo(nil), hdr.extraChannels...)
-	if opts.OutputColorEncoding != nil || len(opts.OutputICCProfile) > 0 || opts.DisplayNits > 0 || (opts.CMS != nil && isLinear) {
-		var cmsUsed bool
-		canvas, outCE, outICC, outColorCh, cmsUsed = convertOutputColorSpace(canvas, isLinear, hdr, opts.OutputColorEncoding, opts.OutputICCProfile, opts.DisplayNits, opts.CMS, outColorCh)
-		rawIntPlanes = nil
-		canvas, outExtra = syncCMYKOutputPlanes(canvas, outExtra, outICC, outColorCh, hdr.bitDepth, cmsUsed)
-	} else if isLinear {
-		outCE = defaultColorEncoding(outColorCh == 1)
-		outCE.TransferFunction = TransferLinear
-		outCE.RenderingIntent = hdr.colorEncoding.RenderingIntent
-		outICC = nil
-	}
-	if opts.UnpremultiplyAlpha {
-		for e := range outExtra {
-			if outExtra[e].Type == ExtraChannelAlpha && outExtra[e].AlphaAssociated && outColorCh+e < len(canvas) {
-				aPlane := canvas[outColorCh+e]
-				unpremulPlane := func(cp []float32) {
-					for i := range cp {
-						a := aPlane[i]
-						if a > 1e-6 {
-							cp[i] /= a
-						} else {
-							cp[i] = 0
-						}
-					}
-				}
-				for c := range outColorCh {
-					unpremulPlane(canvas[c])
-				}
-				for k := range outExtra {
-					if outExtra[k].Type == ExtraChannelBlack && outColorCh+k < len(canvas) {
-						unpremulPlane(canvas[outColorCh+k])
-					}
-				}
-				outExtra[e].AlphaAssociated = false
-				rawIntPlanes = nil
-				break
-			}
-		}
-	}
+	canvas, outCE, outICC, outColorCh, outExtra, rawIntPlanes := finalizeColorAndPremul(canvas, rawIntPlanes, hdr, opts, isLinear)
 	if !opts.KeepOrientation && !opts.Uncoalesced && hdr.orientation > OrientationIdentity {
 		srcW, srcH := outW, outH
 		for i := range canvas {
@@ -2948,8 +2942,20 @@ func streamFrameExceedsLevel5(effW, effH uint64, name string, frameUseModular bo
 	if hiPix != 0 || effW > 1<<18 || effH > 1<<18 || framePix > 1<<28 || len(name) > 1071 {
 		return true
 	}
-	if (frameUseModular && resolveGroupSizeShift(fo) > 1) || fo.ProgressiveDC > 2 {
+	if (frameUseModular && resolveGroupSizeShift(fo) > 1) || (!frameUseModular && fo.ProgressiveDC > 2) {
 		return true
+	}
+	if len(fo.Splines) > 10000 {
+		return true
+	}
+	if len(fo.Splines) > 0 {
+		totalPts := 0
+		for _, sp := range fo.Splines {
+			totalPts += len(sp.Points)
+		}
+		if totalPts > 1<<20 {
+			return true
+		}
 	}
 	return hdr.haveAnimation && duration > 0 && frameDurationExceedsLevel5(duration, hdr.animation)
 }

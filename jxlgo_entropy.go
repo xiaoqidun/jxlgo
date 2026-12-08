@@ -1810,7 +1810,19 @@ func writeANSDistribution(bw *bitWriter, counts []uint32, alphabetSize int) {
 			omitPos = i
 		}
 	}
-	for i := range alphabetSize {
+	for i := 0; i < alphabetSize; i++ {
+		if i > 0 && i-1 != omitPos && counts[i] == 0 && counts[i-1] == 0 {
+			run := 0
+			for i+run < alphabetSize && counts[i+run] == 0 && run < 259 {
+				run++
+			}
+			if run >= 4 {
+				bw.writeBits(uint64(ansLogCountCodes[13].code), int(ansLogCountCodes[13].bits))
+				writeU8ANS(bw, uint32(run-4))
+				i += run - 1
+				continue
+			}
+		}
 		lc := logcounts[i]
 		bw.writeBits(uint64(ansLogCountCodes[lc].code), int(ansLogCountCodes[lc].bits))
 	}
