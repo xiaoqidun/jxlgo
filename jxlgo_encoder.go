@@ -23,17 +23,47 @@ import (
 	"sort"
 )
 
-// Encode 将标准库image.Image编码为JXL并写入w
-// 入参: w 输出写入器, m 标准库图像, opts 编码选项
+// Encode 将标准库image.Image编码为JXL并写入w，opts为nil时默认采用有损VarDCT编码（Distance=1.0），需无损请设Lossless为true
+// 入参: w 输出写入器, m 标准库图像, opts 编码选项（Quality为0表示未设置）
 // 返回: error 编码或写入错误
 func Encode(w io.Writer, m image.Image, opts *EncodeOptions) error {
 	return EncodeContext(context.Background(), w, m, opts)
 }
 
-// EncodeContext 使用Context将标准库image.Image编码为JXL并写入w
-// 入参: ctx 取消与超时控制Context, w 输出写入器, m 标准库图像, opts 编码选项
+// EncodeContext 使用Context将标准库image.Image编码为JXL并写入w，opts为nil时默认采用有损VarDCT编码（Distance=1.0）
+// 入参: ctx 取消与超时控制Context, w 输出写入器, m 标准库图像, opts 编码选项（Quality为0表示未设置）
 // 返回: error 编码或写入错误
 func EncodeContext(ctx context.Context, w io.Writer, m image.Image, opts *EncodeOptions) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || m == nil {
+		return formatErr("encoder", "nil writer or image")
+	}
+	var o EncodeOptions
+	if opts != nil {
+		o = *opts
+	}
+	if err := validateEncodeOptions(o); err != nil {
+		return err
+	}
+	b := m.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 {
+		return formatErr("raster", "empty image bounds")
+	}
+	up := resolveUpsampling(o.Upsampling)
+	limW, limH := uint64(b.Dx()), uint64(b.Dy())
+	if o.AlreadyDownsampled && up > 1 {
+		limW *= uint64(up)
+		limH *= uint64(up)
+	}
+	if err := checkLimitsPixels(o.Limits, limW, limH); err != nil {
+		return err
+	}
+	if err := checkCanvasMemoryLimit(o.Limits, limW, limH, 4, "encoder raster buffer"); err != nil {
+		return err
+	}
 	r, err := RasterFromImage(m)
 	if err != nil {
 		return err
@@ -41,8 +71,8 @@ func EncodeContext(ctx context.Context, w io.Writer, m image.Image, opts *Encode
 	return EncodeRaster(ctx, w, r, opts)
 }
 
-// EncodeRaster 将高精度Raster编码为JXL裸码流或容器并写入w
-// 入参: ctx 取消与超时控制Context, w 输出写入器, raster 待编码光栅图像, opts 编码选项
+// EncodeRaster 将高精度Raster编码为JXL裸码流或容器并写入w，opts为nil时默认采用有损VarDCT编码（Distance=1.0）
+// 入参: ctx 取消与超时控制Context, w 输出写入器, raster 待编码光栅图像, opts 编码选项（Quality为0表示未设置）
 // 返回: error 编码或写入错误
 func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *EncodeOptions) error {
 	ctx = normalizeContext(ctx)
@@ -112,6 +142,35 @@ func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *Encode
 // 入参: ctx 取消与超时控制Context, w 输出写入器, src 源交错像素缓冲, opts 编码选项
 // 返回: error 转换、编码或写入错误
 func EncodeBuffer(ctx context.Context, w io.Writer, src *PixelBuffer, opts *EncodeOptions) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil || src == nil {
+		return formatErr("encoder", "nil writer or pixel buffer")
+	}
+	var o EncodeOptions
+	if opts != nil {
+		o = *opts
+	}
+	if err := validateEncodeOptions(o); err != nil {
+		return err
+	}
+	if src.Width <= 0 || src.Height <= 0 {
+		return formatErr("raster", "invalid pixel buffer dimensions")
+	}
+	up := resolveUpsampling(o.Upsampling)
+	limW, limH := uint64(src.Width), uint64(src.Height)
+	if o.AlreadyDownsampled && up > 1 {
+		limW *= uint64(up)
+		limH *= uint64(up)
+	}
+	if err := checkLimitsPixels(o.Limits, limW, limH); err != nil {
+		return err
+	}
+	if err := checkCanvasMemoryLimit(o.Limits, limW, limH, 4, "encoder raster buffer"); err != nil {
+		return err
+	}
 	r, err := RasterFromBuffer(src)
 	if err != nil {
 		return err
@@ -142,9 +201,22 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 	var protoAlpha *ExtraChannelInfo
 	protoAlphaIdx := -1
 	for i, f := range anim.Frames {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if f.Raster != nil {
 			rasters[i] = f.Raster
 		} else if f.Image != nil {
+			fb := f.Image.Bounds()
+			if fb.Dx() <= 0 || fb.Dy() <= 0 {
+				return formatErr("raster", "empty image bounds")
+			}
+			if err := checkLimitsPixels(o.Limits, uint64(fb.Dx()), uint64(fb.Dy())); err != nil {
+				return err
+			}
+			if err := checkCanvasMemoryLimit(o.Limits, uint64(fb.Dx()), uint64(fb.Dy()), 4, "animation frame raster"); err != nil {
+				return err
+			}
 			r, err := RasterFromImage(f.Image)
 			if err != nil {
 				return err
@@ -607,8 +679,20 @@ func validateEncodeOptions(o EncodeOptions) error {
 			return formatErr("encoder", "invalid ECDistance")
 		}
 	}
-	if o.Lossless && o.Distance > 0 {
-		return formatErr("encoder", "Lossless cannot be combined with positive Distance")
+	if o.Lossless && (o.Distance > 0 || (o.Quality > 0 && o.Quality < 100)) {
+		return formatErr("encoder", "Lossless cannot be combined with lossy Distance or Quality")
+	}
+	if o.ChromaSubsampling > ChromaSubsampling420 {
+		return formatErr("encoder", "invalid ChromaSubsampling")
+	}
+	if o.UpsamplingMode > UpsamplingNearest {
+		return formatErr("encoder", "invalid UpsamplingMode")
+	}
+	if math.IsNaN(float64(o.PhotonNoiseISO)) || math.IsInf(float64(o.PhotonNoiseISO), 0) || o.PhotonNoiseISO < 0 {
+		return formatErr("encoder", "invalid PhotonNoiseISO")
+	}
+	if o.PartialCodestreamSize < 0 {
+		return formatErr("encoder", "PartialCodestreamSize must be non-negative")
 	}
 	if o.Effort < 0 || o.Effort > 9 {
 		return formatErr("encoder", "Effort must be in range [0, 9]")
@@ -644,7 +728,7 @@ func validateEncodeOptions(o EncodeOptions) error {
 	}
 	if o.Format == FormatCodestream {
 		if len(o.Exif) > 0 || len(o.Exifs) > 0 || len(o.XML) > 0 || len(o.JUMBF) > 0 || o.IncludeIndex || o.GainMap != nil || len(o.ExtraBoxes) > 0 || o.PartialCodestreamSize > 0 || o.Level == 10 {
-			return formatErr("encoder", "FormatCodestream cannot carry container boxes or Level 10 jxll; use FormatAuto or FormatContainer")
+			return formatErr("encoder", "FormatCodestream cannot carry container boxes or Level 10 jxll; use FormatUnknown or FormatContainer")
 		}
 	}
 	return nil
@@ -838,7 +922,8 @@ func prepareRasterForEncode(raster *Raster, opts EncodeOptions) *Raster {
 		return raster
 	}
 	needPremul := opts.PremultiplyAlpha && !raster.ExtraChannels[ai].AlphaAssociated
-	needDiscard := opts.DiscardInvisible && !opts.Lossless
+	isLossless := opts.Lossless || (opts.Distance == 0 && opts.Quality >= 100)
+	needDiscard := opts.DiscardInvisible && !isLossless
 	if !needPremul && !needDiscard {
 		return raster
 	}

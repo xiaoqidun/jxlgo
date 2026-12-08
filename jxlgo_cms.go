@@ -177,7 +177,7 @@ func (b builtinCMS) transformWithProfilesCtx(ctx context.Context, srcCE ColorEnc
 	}
 	isCMYKInput := (srcProf != nil && srcProf.colorSpace == "CMYK") || (srcProf == nil && dstProf != nil && dstProf.isDeviceLink && dstProf.colorSpace == "CMYK")
 	if isCMYKInput {
-		if len(planes) < 4 || len(planes[3]) < n {
+		if (numColor != 3 && numColor != 4) || len(planes) < 4 || len(planes[1]) < n || len(planes[2]) < n || len(planes[3]) < n {
 			return nil, false, nil
 		}
 	} else if numColor == 4 {
@@ -362,8 +362,10 @@ func (b builtinCMS) transformWithProfilesCtx(ctx context.Context, srcCE ColorEnc
 	}
 	chunkIn := make([][]float32, inChCount)
 	var tmpBuf [3][]float32
-	for c := range 3 {
-		tmpBuf[c] = make([]float32, chunkSize)
+	if srcProf == nil || srcProf.hasCICP {
+		for c := range 3 {
+			tmpBuf[c] = make([]float32, bufLen)
+		}
 	}
 	var srcMatCache *mat3
 	var dstMatCache *mat3
@@ -429,7 +431,7 @@ func (b builtinCMS) transformWithProfilesCtx(ctx context.Context, srcCE ColorEnc
 				outColor[c] = make([]float32, n)
 				copy(outColor[c][start:end], chunkOut[c])
 			}
-		} else if len(dstSlices) != len(chunkOut) || (len(chunkOut) > 0 && &chunkOut[0][0] != &dstSlices[0][0]) {
+		} else if len(dstSlices) != len(chunkOut) || &chunkOut[0][0] != &dstSlices[0][0] {
 			for c := range chunkOut {
 				copy(outColor[c][start:end], chunkOut[c])
 			}
@@ -1381,25 +1383,6 @@ func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent Ren
 func (p *iccProfileParsed) fromXYZD50Buf(xyzX, xyzY, xyzZ []float64, intent RenderingIntent, dst [][]float32) ([][]float32, bool) {
 	n := len(xyzX)
 	p.applyAbsIntentDst(intent, xyzX, xyzY, xyzZ)
-	allocOut := func(ch int) [][]float32 {
-		if len(dst) == ch {
-			ok := true
-			for c := range ch {
-				if len(dst[c]) < n {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return dst
-			}
-		}
-		out := make([][]float32, ch)
-		for c := range ch {
-			out[c] = make([]float32, n)
-		}
-		return out
-	}
 	lut := pickICCLUT(p.b2a, intent)
 	if (intent == IntentRelative || intent == IntentAbsolute) && p.b2a[1] == nil && p.mtrc != nil {
 		lut = nil
@@ -1407,7 +1390,7 @@ func (p *iccProfileParsed) fromXYZD50Buf(xyzX, xyzY, xyzZ []float64, intent Rend
 	if lut != nil && lut.inCh == 3 {
 		outCh := lut.outCh
 		if p.colorSpace == "CMYK" && outCh == 4 {
-			out := allocOut(4)
+			out := allocCMSOutPlanes(dst, 4, n)
 			for i := range n {
 				in := xyzD50ToICCPCS(xyzX[i], xyzY[i], xyzZ[i], lut.pcs, lut.kind)
 				res := lut.eval(in)
@@ -1418,7 +1401,7 @@ func (p *iccProfileParsed) fromXYZD50Buf(xyzX, xyzY, xyzZ []float64, intent Rend
 			return out, true
 		}
 		if (p.colorSpace == "GRAY" && outCh == 1) || (p.colorSpace == "RGB " && outCh == 3) {
-			out := allocOut(outCh)
+			out := allocCMSOutPlanes(dst, outCh, n)
 			for i := range n {
 				in := xyzD50ToICCPCS(xyzX[i], xyzY[i], xyzZ[i], lut.pcs, lut.kind)
 				res := lut.eval(in)
@@ -1433,7 +1416,7 @@ func (p *iccProfileParsed) fromXYZD50Buf(xyzX, xyzY, xyzZ []float64, intent Rend
 		return nil, false
 	}
 	if p.mtrc.isGray {
-		out := allocOut(1)
+		out := allocCMSOutPlanes(dst, 1, n)
 		g := out[0]
 		for i := range n {
 			g[i] = float32(p.mtrc.trc[0].fromLinear(xyzY[i]))
@@ -1443,7 +1426,7 @@ func (p *iccProfileParsed) fromXYZD50Buf(xyzX, xyzY, xyzZ []float64, intent Rend
 	if !p.hasXYZToRGB {
 		return nil, false
 	}
-	out := allocOut(3)
+	out := allocCMSOutPlanes(dst, 3, n)
 	r, g, b := out[0], out[1], out[2]
 	fromXYZD50Mat := p.xyzD50ToRGB
 	for i := range n {
@@ -1737,27 +1720,8 @@ func enumPlanesFromXYZD50Buf(ce ColorEncoding, intent RenderingIntent, dstNits f
 		}
 	}
 	n := len(xyzX)
-	allocOut := func(ch int) [][]float32 {
-		if len(dst) == ch {
-			ok := true
-			for c := range ch {
-				if len(dst[c]) < n {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return dst
-			}
-		}
-		out := make([][]float32, ch)
-		for c := range ch {
-			out[c] = make([]float32, n)
-		}
-		return out
-	}
 	if ce.ColorSpace == ColorSpaceGray {
-		out := allocOut(1)
+		out := allocCMSOutPlanes(dst, 1, n)
 		g := out[0]
 		for i := range n {
 			g[i] = float32(xyzY[i])
@@ -1781,7 +1745,7 @@ func enumPlanesFromXYZD50Buf(ce ColorEncoding, intent RenderingIntent, dstNits f
 				*matCache = &mc
 			}
 		}
-		out := allocOut(3)
+		out := allocCMSOutPlanes(dst, 3, n)
 		r, g, b := out[0], out[1], out[2]
 		for i := range n {
 			lr, lg, lb := mat3Vec(toLinMat, xyzX[i], xyzY[i], xyzZ[i])
@@ -1821,7 +1785,7 @@ func enumPlanesFromXYZD50Buf(ce ColorEncoding, intent RenderingIntent, dstNits f
 			*matCache = &mc
 		}
 	}
-	out := allocOut(3)
+	out := allocCMSOutPlanes(dst, 3, n)
 	r, g, b := out[0], out[1], out[2]
 	for i := range n {
 		lr, lg, lb := mat3Vec(fromMat, xyzX[i], xyzY[i], xyzZ[i])
@@ -1829,4 +1793,27 @@ func enumPlanesFromXYZD50Buf(ce ColorEncoding, intent RenderingIntent, dstNits f
 	}
 	applyTransferOETF(r, g, b, ce, dstNits)
 	return out, true
+}
+
+// allocCMSOutPlanes 复用或分配指定通道数与像素数的CMS输出浮点平面切片
+// 入参: dst 可选复用的目标输出切片, ch 所需通道数, n 每通道像素数
+// 返回: [][]float32 满足通道数与长度要求的输出平面切片
+func allocCMSOutPlanes(dst [][]float32, ch, n int) [][]float32 {
+	if len(dst) == ch {
+		ok := true
+		for c := range ch {
+			if len(dst[c]) < n {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return dst
+		}
+	}
+	out := make([][]float32, ch)
+	for c := range ch {
+		out[c] = make([]float32, n)
+	}
+	return out
 }

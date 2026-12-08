@@ -404,7 +404,7 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 				cmdPos += n
 				strideU = st
 			}
-			if strideU < uint64(width) || strideU > uint64(len(out)-1)/4 {
+			if len(out) == 0 || strideU < uint64(width) || strideU > uint64(len(out)-1)/4 {
 				return nil, formatErr("icc", "invalid ICC predict stride bounds")
 			}
 			stride := int(strideU)

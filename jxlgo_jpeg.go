@@ -237,6 +237,15 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 	if opts != nil {
 		o = *opts
 	}
+	if o.Workers < 0 {
+		return formatErr("jpeg", "negative Workers")
+	}
+	if o.BrotliEffort < 0 || o.BrotliEffort > 11 {
+		return formatErr("jpeg", "BrotliEffort must be in [0, 11]")
+	}
+	if o.PartialCodestreamSize < 0 {
+		return formatErr("jpeg", "negative PartialCodestreamSize")
+	}
 	raw, err := readAllWithLimits(ctx, r, o.Limits)
 	if err != nil {
 		return err
@@ -3894,29 +3903,63 @@ func decodeJPEGScan(
 		}
 		blockIdx := uint32(0)
 		stopDNL := false
+		peekNonRSTMarker := func(allowNonOnesPad bool) bool {
+			if br.hitMark != 0 {
+				return !(br.hitMark >= 0xD0 && br.hitMark <= 0xD7)
+			}
+			remBits := br.nbits - br.fakeBits
+			if br.pos >= len(raw) || raw[br.pos] != 0xFF || remBits >= 8 {
+				return false
+			}
+			if !allowNonOnesPad && remBits > 0 && ((br.buf>>br.fakeBits)&((uint64(1)<<remBits)-1)) != ((uint64(1)<<remBits)-1) {
+				return false
+			}
+			p := br.pos
+			for p < len(raw) && raw[p] == 0xFF {
+				p++
+			}
+			return p < len(raw) && raw[p] != 0x00 && !(raw[p] >= 0xD0 && raw[p] <= 0xD7)
+		}
 		for my := 0; dynamicRows || my < mcuH; my++ {
 			if dynamicRows {
-				if stopDNL || br.hitMark != 0 {
+				if stopDNL || br.hitMark != 0 || peekNonRSTMarker(false) {
 					break
 				}
-				remBits := br.nbits - br.fakeBits
-				if br.pos < len(raw) && raw[br.pos] == 0xFF && remBits < 8 {
-					allPadOnes := remBits <= 0 || ((br.buf>>br.fakeBits)&((uint64(1)<<remBits)-1)) == ((uint64(1)<<remBits)-1)
-					if allPadOnes {
-						p := br.pos
-						for p < len(raw) && raw[p] == 0xFF {
-							p++
-						}
-						if p < len(raw) && raw[p] != 0x00 && !(raw[p] >= 0xD0 && raw[p] <= 0xD7) {
-							break
-						}
-					}
+				var estH uint64
+				if si.numComps > 1 {
+					estH = uint64(my+1) * uint64(8*maxVS)
+				} else {
+					vs0 := uint64(max(1, pj.vSamp[si.components[0].compIdx]))
+					estH = (uint64(my+1)*uint64(8*maxVS) + vs0 - 1) / vs0
 				}
-				estH := uint64(my+1) * uint64(8*maxVS)
 				if err := checkLimitsPixels(limits, uint64(pj.width), estH); err != nil {
 					return sm, nil, 0, err
 				}
-				var totalBlk uint64
+				var needTotalBlk uint64
+				for c := range pj.jd.numComp {
+					needTotalBlk += uint64(len(pj.compCoeffs[c]))
+				}
+				for _, sc := range si.components {
+					c := int(sc.compIdx)
+					vs := 1
+					if si.numComps > 1 {
+						vs = pj.vSamp[c]
+					}
+					needBH := (my + 1) * vs
+					if needBH > pj.compBlocksH[c] {
+						needLen := uint64(pj.compBlocksW[c]) * uint64(needBH)
+						if needLen > uint64(len(pj.compCoeffs[c])) {
+							needTotalBlk += needLen - uint64(len(pj.compCoeffs[c]))
+						}
+					}
+				}
+				hiB, memBytes := bits.Mul64(needTotalBlk, 256)
+				if hiB != 0 {
+					memBytes = math.MaxUint64
+				}
+				if err := checkLimitsMemory(limits, memBytes, "JPEG DNL DCT coefficients"); err != nil {
+					return sm, nil, 0, err
+				}
 				for _, sc := range si.components {
 					c := int(sc.compIdx)
 					vs := 1
@@ -3927,16 +3970,22 @@ func decodeJPEGScan(
 					if needBH > pj.compBlocksH[c] {
 						pj.compBlocksH[c] = needBH
 						needLen := pj.compBlocksW[c] * needBH
-						if len(pj.compCoeffs[c]) < needLen {
-							grown := make([][64]int32, needLen)
+						if cap(pj.compCoeffs[c]) >= needLen {
+							oldLen := len(pj.compCoeffs[c])
+							pj.compCoeffs[c] = pj.compCoeffs[c][:needLen]
+							clear(pj.compCoeffs[c][oldLen:needLen])
+						} else {
+							newCap := max(needLen, max(cap(pj.compCoeffs[c])*2, pj.compBlocksW[c]*16))
+							extraBlk := uint64(newCap - needLen)
+							hiE, capBytes := bits.Mul64(needTotalBlk+extraBlk, 256)
+							if hiE != 0 || checkLimitsMemory(limits, capBytes, "JPEG DNL DCT coefficients") != nil {
+								newCap = needLen
+							}
+							grown := make([][64]int32, needLen, newCap)
 							copy(grown, pj.compCoeffs[c])
 							pj.compCoeffs[c] = grown
 						}
 					}
-					totalBlk += uint64(len(pj.compCoeffs[c]))
-				}
-				if err := checkLimitsMemory(limits, totalBlk*256, "JPEG DNL DCT coefficients"); err != nil {
-					return sm, nil, 0, err
 				}
 			}
 			for mx := range mcuW {
@@ -4005,25 +4054,9 @@ func decodeJPEGScan(
 				}
 				mcuIdx++
 				if ri > 0 && mcuIdx%ri == 0 && (dynamicRows || mcuIdx < mcuW*mcuH) {
-					if dynamicRows {
-						if br.hitMark != 0 && !(br.hitMark >= 0xD0 && br.hitMark <= 0xD7) {
-							stopDNL = true
-							break
-						}
-						remBits := br.nbits - br.fakeBits
-						if br.hitMark == 0 && br.pos < len(raw) && raw[br.pos] == 0xFF && remBits < 8 {
-							allPadOnes := remBits <= 0 || ((br.buf>>br.fakeBits)&((uint64(1)<<remBits)-1)) == ((uint64(1)<<remBits)-1)
-							if allPadOnes {
-								p := br.pos
-								for p < len(raw) && raw[p] == 0xFF {
-									p++
-								}
-								if p < len(raw) && raw[p] != 0x00 && !(raw[p] >= 0xD0 && raw[p] <= 0xD7) {
-									stopDNL = true
-									break
-								}
-							}
-						}
+					if dynamicRows && peekNonRSTMarker(true) {
+						stopDNL = true
+						break
 					}
 					if err := consumeRestart(); err != nil {
 						return sm, nil, 0, err

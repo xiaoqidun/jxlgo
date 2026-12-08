@@ -756,7 +756,7 @@ type PixelBuffer struct {
 
 // GainMapEncodeOptions 指定从SDR与HDR光栅自动生成ISO/IEC 21496-1增益图的编码配置
 // MultiChannel启用三通道彩色增益图，UseBaseColorSpace指定在基底色域计算增益，BackwardDirection指定反向增益编码方向，Downsample指定增益图下采样倍率（0或1表示全分辨率）
-// BitDepth指定增益图整数采样位深（0默认8，支持8至16），Gamma、BaseOffset与AltOffset配置对数增益映射曲线与防除零偏移，BaseHeadroom与AltHeadroom可显式覆写对数动态范围余量，Distance与Lossless控制内嵌增益图JXL码流压缩质量
+// BitDepth指定增益图整数采样位深（0默认8，支持8至16），Gamma、BaseOffset与AltOffset配置对数增益映射曲线与防除零偏移，BaseHeadroom与AltHeadroom可显式覆写对数动态范围余量，Distance与Lossless控制内嵌增益图JXL码流压缩质量，CMS指定可选外部色彩管理系统，Limits限制生成与编码过程中的像素与工作内存上限
 type GainMapEncodeOptions struct {
 	MultiChannel      bool
 	UseBaseColorSpace bool
@@ -770,6 +770,8 @@ type GainMapEncodeOptions struct {
 	AltHeadroom       float64
 	Distance          float32
 	Lossless          bool
+	CMS               ColorManagementSystem
+	Limits            Limits
 }
 
 // ColorConvertOptions 指定已有Raster执行独立色彩空间转换、ICC应用与HDR色调映射的配置

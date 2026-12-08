@@ -371,16 +371,6 @@ func ApplyGainMap(base, gainMap *Raster, meta GainMapMetadata, displayHeadroom f
 	return ApplyGainMapWithOptions(context.Background(), base, gainMap, meta, displayHeadroom, nil)
 }
 
-// ApplyGainMapWithColor 按ISO/IEC 21496-1规范结合可选替代图色彩编码将基础图像与增益图合成输出目标Headroom线性光光栅
-// 入参: base 基础图像光栅, gainMap 增益图光栅, meta 解析后的增益图元数据, displayHeadroom 目标显示对数动态范围余量, altCE 可选替代图色彩编码（UseBaseColorSpace为假时生效）, altICC 可选替代图ICC配置
-// 返回: *Raster 合成后的32位浮点线性光光栅图像, error 参数或尺寸错误
-func ApplyGainMapWithColor(base, gainMap *Raster, meta GainMapMetadata, displayHeadroom float64, altCE *ColorEncoding, altICC []byte) (*Raster, error) {
-	return ApplyGainMapWithOptions(context.Background(), base, gainMap, meta, displayHeadroom, &GainMapApplyOptions{
-		AltColorEncoding: altCE,
-		AltICC:           altICC,
-	})
-}
-
 // ApplyGainMapWithOptions 在Context、Limits与可选外部CMS控制下按ISO/IEC 21496-1规范合成目标Headroom线性光光栅
 // 入参: ctx 用于取消控制的Context, base 基础图像光栅, gainMap 增益图光栅, meta 解析后的增益图元数据, displayHeadroom 目标显示对数动态范围余量, opts 可选替代色彩、CMS与资源上限配置
 // 返回: *Raster 合成后的32位浮点线性光光栅图像, error 取消、超限或参数错误
@@ -589,7 +579,7 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 						}
 					}
 				}
-				cmsIn, _ := prepareCMYKPlanesForCMS(cmsSrc, base.ExtraChannels, base.ColorChannels, base.ICCProfile)
+				cmsIn, blackIdx := prepareCMYKPlanesForCMS(cmsSrc, base.ExtraChannels, base.ColorChannels, base.ICCProfile)
 				cmsSrcNits := baseNits
 				if baseProf != nil && baseProf.hasCICP {
 					if baseProf.cicpCE.TransferFunction == TransferHLG {
@@ -640,7 +630,7 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 					copy(b, conv[2])
 					workCE = linSRGB
 					baseInLinearSRGB = true
-					if baseProf != nil && baseProf.colorSpace == "CMYK" {
+					if blackIdx >= 0 || (baseProf != nil && baseProf.colorSpace == "CMYK") {
 						droppedBlack = true
 					}
 				} else {
@@ -666,7 +656,10 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 		useAltCICP := false
 		useAltLinearSRGB := false
 		if len(altICC) > 0 {
-			mtrc := parseICCMatrixTRC(altICC)
+			var mtrc *iccMatrixTRC
+			if parseICCCICPOnly(altICC, IntentRelative) == nil {
+				mtrc = parseICCMatrixTRC(altICC)
+			}
 			var fullProf *iccProfileParsed
 			if mtrc != nil && !mtrc.isGray {
 				if invM, ok := mat3Inv(mtrc.iccToSRGB); ok {
@@ -896,6 +889,16 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 		return nil, formatErr("gainmap", "SDR and HDR raster dimensions must match")
 	}
 	w, h := sdr.Width, sdr.Height
+	var o GainMapEncodeOptions
+	if opts != nil {
+		o = *opts
+	}
+	if err := checkLimitsPixels(o.Limits, uint64(w), uint64(h)); err != nil {
+		return nil, err
+	}
+	if err := checkLimitsMemory(o.Limits, uint64(w)*uint64(h)*4*12, "gain map build buffers"); err != nil {
+		return nil, err
+	}
 	hiP, nPixU := bits.Mul(uint(w), uint(h))
 	if hiP != 0 || nPixU > uint(int(^uint(0)>>1)) {
 		return nil, formatErr("gainmap", "raster dimensions overflow")
@@ -916,10 +919,6 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 		if len(hdrPlanes[c]) < nPix {
 			return nil, formatErr("gainmap", "truncated HDR raster planes")
 		}
-	}
-	var o GainMapEncodeOptions
-	if opts != nil {
-		o = *opts
 	}
 	if o.BitDepth != 0 && (o.BitDepth < 8 || o.BitDepth > 16) {
 		return nil, formatErr("gainmap", "gain map bit depth must be in [8, 16]")
@@ -946,7 +945,10 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 	if o.Downsample > max(w, h) {
 		o.Downsample = max(w, h)
 	}
-	linearize := func(r *Raster, rPlanes [][]float32) [3][]float32 {
+	linearize := func(r *Raster, rPlanes [][]float32) ([3][]float32, error) {
+		if err := ctx.Err(); err != nil {
+			return [3][]float32{}, err
+		}
 		var p [3][]float32
 		for c := range 3 {
 			srcC := min(c, r.ColorChannels-1)
@@ -991,7 +993,11 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 				}
 			}
 		} else if r.ColorEncoding.WantICC {
-			if mtrc := parseICCMatrixTRC(r.ICCProfile); mtrc != nil {
+			var mtrc *iccMatrixTRC
+			if o.CMS == nil && parseICCCICPOnly(r.ICCProfile, r.ColorEncoding.RenderingIntent) == nil {
+				mtrc = parseICCMatrixTRC(r.ICCProfile)
+			}
+			if mtrc != nil {
 				for i := range nPix {
 					if mtrc.isGray || r.ColorChannels == 1 {
 						lv := float32(mtrc.trc[0].toLinear(float64(p[0][i])))
@@ -1032,8 +1038,9 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 				}
 				cmsIn, _ := prepareCMYKPlanesForCMS(cmsSrc, r.ExtraChannels, r.ColorChannels, r.ICCProfile)
 				cmsSrcNits := float32(255.0)
-				if prof := parseFullICCProfile(r.ICCProfile); prof != nil && prof.hasCICP {
-					switch prof.cicpCE.TransferFunction {
+				cicp := parseICCCICPOnly(r.ICCProfile, r.ColorEncoding.RenderingIntent)
+				if cicp != nil {
+					switch cicp.TransferFunction {
 					case TransferHLG:
 						hlgNits := r.ToneMapping.IntensityTarget
 						if hlgNits <= 0 {
@@ -1044,7 +1051,35 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 						cmsSrcNits = 10000.0
 					}
 				}
-				if conv, ok := (builtinCMS{}).transformWithContext(r.ColorEncoding, r.ICCProfile, linSRGB, nil, cmsIn, r.ColorChannels, cmsSrcNits, 255.0, defaultOpsinInverseMatrix); ok && len(conv) >= 3 {
+				var conv [][]float32
+				var cmsOK bool
+				if o.CMS != nil {
+					res, cerr := o.CMS.Transform(ctx, CMSTransformRequest{
+						SrcColorEncoding:   r.ColorEncoding,
+						SrcICC:             r.ICCProfile,
+						DstColorEncoding:   linSRGB,
+						Planes:             cmsIn,
+						NumColor:           r.ColorChannels,
+						SrcNits:            cmsSrcNits,
+						DstNits:            255.0,
+						OpsinInverseMatrix: defaultOpsinInverseMatrix,
+					})
+					if cerr != nil {
+						return [3][]float32{}, cerr
+					}
+					if len(res) >= 3 {
+						conv, cmsOK = res, true
+					}
+				} else if prof := parseFullICCProfile(r.ICCProfile); prof != nil {
+					res, ok, cerr := (builtinCMS{}).transformWithProfilesCtx(ctx, r.ColorEncoding, prof, linSRGB, nil, cmsIn, r.ColorChannels, cmsSrcNits, 255.0, defaultOpsinInverseMatrix)
+					if cerr != nil {
+						return [3][]float32{}, cerr
+					}
+					if ok && len(res) >= 3 {
+						conv, cmsOK = res, true
+					}
+				}
+				if cmsOK {
 					copy(p[0], conv[0])
 					copy(p[1], conv[1])
 					copy(p[2], conv[2])
@@ -1085,10 +1120,16 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 				}
 			}
 		}
-		return p
+		return p, nil
 	}
-	sdrLin := linearize(sdr, sdrPlanes)
-	hdrLin := linearize(hdr, hdrPlanes)
+	sdrLin, err := linearize(sdr, sdrPlanes)
+	if err != nil {
+		return nil, err
+	}
+	hdrLin, err := linearize(hdr, hdrPlanes)
+	if err != nil {
+		return nil, err
+	}
 	workRaster := hdr
 	if o.UseBaseColorSpace {
 		workRaster = sdr
@@ -1097,7 +1138,10 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 	var workMat mat3
 	needWorkMat := false
 	if workRaster.ColorEncoding.WantICC && len(workRaster.ICCProfile) > 0 {
-		mtrc := parseICCMatrixTRC(workRaster.ICCProfile)
+		var mtrc *iccMatrixTRC
+		if parseICCCICPOnly(workRaster.ICCProfile, workRaster.ColorEncoding.RenderingIntent) == nil {
+			mtrc = parseICCMatrixTRC(workRaster.ICCProfile)
+		}
 		var workProf *iccProfileParsed
 		if mtrc == nil {
 			workProf = parseFullICCProfile(workRaster.ICCProfile)
@@ -1265,6 +1309,7 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 		Format:   FormatCodestream,
 		Lossless: o.Lossless,
 		Distance: o.Distance,
+		Limits:   o.Limits,
 	}
 	if !encOpts.Lossless && encOpts.Distance <= 0 {
 		encOpts.Distance = 0.5
@@ -3304,11 +3349,13 @@ func convertOutputColorSpace(
 	var dstMTRC *iccMatrixTRC
 	var dstProf *iccProfileParsed
 	if len(outICC) > 0 {
-		dstMTRC = parseICCMatrixTRC(outICC)
 		if dstCE == nil && len(outICC) >= 68 {
 			targetCE.RenderingIntent = RenderingIntent(binary.BigEndian.Uint32(outICC[64:68]) & 3)
 		}
-		if dstMTRC == nil || parseICCCICPOnly(outICC, targetCE.RenderingIntent) != nil {
+		if parseICCCICPOnly(outICC, targetCE.RenderingIntent) == nil {
+			dstMTRC = parseICCMatrixTRC(outICC)
+		}
+		if dstMTRC == nil {
 			dstProf = parseFullICCProfile(outICC)
 		}
 	}

@@ -212,8 +212,51 @@ func CanReconstructJPEG(ctx context.Context, r io.Reader, limits Limits) (bool, 
 		if boxIdx == 1 && boxType != [4]byte{'f', 't', 'y', 'p'} {
 			return false, formatErr("container", "second box must be ftyp")
 		}
+		verifyNonEmptyJBRD := func(rem uint64, isUnbounded bool) (bool, error) {
+			if !isUnbounded {
+				if rem == 0 {
+					return false, nil
+				}
+				if limitActive(limits.MaxInputBytes) && rem > limits.MaxInputBytes-totalRead {
+					req, carry := bits.Add64(totalRead, rem, 0)
+					if carry != 0 {
+						req = math.MaxUint64
+					}
+					return false, limitErr("input", limits.MaxInputBytes, req, "input size exceeds limit")
+				}
+				if canSeek && rem <= math.MaxInt64 {
+					curPos, s1 := rs.Seek(0, io.SeekCurrent)
+					endPos, s2 := rs.Seek(0, io.SeekEnd)
+					if s1 == nil && curPos >= 0 {
+						_, _ = rs.Seek(curPos, io.SeekStart)
+					}
+					if s1 == nil && s2 == nil && curPos >= 0 && endPos >= curPos {
+						if rem > uint64(endPos-curPos) {
+							return false, formatErr("container", "box extends past end of file")
+						}
+						return true, nil
+					}
+				}
+				var probe [1]byte
+				if _, perr := readExact(probe[:]); perr != nil {
+					if perr == io.EOF || perr == io.ErrUnexpectedEOF {
+						return false, formatErr("container", "box extends past end of file")
+					}
+					return false, perr
+				}
+				return true, nil
+			}
+			var probe [1]byte
+			if _, perr := readExact(probe[:]); perr != nil {
+				if perr == io.EOF {
+					return false, nil
+				}
+				return false, perr
+			}
+			return true, nil
+		}
 		if boxType == [4]byte{'j', 'b', 'r', 'd'} {
-			return unbounded || payloadLen > 0, nil
+			return verifyNonEmptyJBRD(payloadLen, unbounded)
 		}
 		if boxType == [4]byte{'b', 'r', 'o', 'b'} {
 			if !unbounded && payloadLen < 4 {
@@ -226,11 +269,11 @@ func CanReconstructJPEG(ctx context.Context, r io.Reader, limits Limits) (bool, 
 				}
 				return false, berr
 			}
-			if inner == [4]byte{'j', 'b', 'r', 'd'} {
-				return unbounded || payloadLen > 4, nil
-			}
 			if !unbounded {
 				payloadLen -= 4
+			}
+			if inner == [4]byte{'j', 'b', 'r', 'd'} {
+				return verifyNonEmptyJBRD(payloadLen, unbounded)
 			}
 		}
 		if unbounded {
@@ -248,6 +291,7 @@ func CanReconstructJPEG(ctx context.Context, r io.Reader, limits Limits) (bool, 
 			endPos, s2 := rs.Seek(0, io.SeekEnd)
 			if s1 == nil && s2 == nil && curPos >= 0 && endPos >= curPos {
 				if payloadLen > uint64(endPos-curPos) {
+					_, _ = rs.Seek(curPos, io.SeekStart)
 					return false, formatErr("container", "box extends past end of file")
 				}
 				if _, s3 := rs.Seek(curPos+int64(payloadLen), io.SeekStart); s3 != nil {
@@ -256,6 +300,9 @@ func CanReconstructJPEG(ctx context.Context, r io.Reader, limits Limits) (bool, 
 				totalRead += payloadLen
 				boxIdx++
 				continue
+			}
+			if s1 == nil && curPos >= 0 {
+				_, _ = rs.Seek(curPos, io.SeekStart)
 			}
 		}
 		for rem := payloadLen; rem > 0; {
@@ -353,6 +400,9 @@ func ReadContainer(ctx context.Context, r io.Reader, limits Limits) (*Container,
 func WrapCodestream(w io.Writer, codestream []byte, boxes []Box, partialSize int) error {
 	if w == nil {
 		return formatErr("container", "nil writer")
+	}
+	if partialSize < 0 {
+		return formatErr("container", "negative partial codestream size")
 	}
 	if detectFormat(codestream) != FormatCodestream {
 		return formatErr("container", "input is not a bare JXL codestream")
@@ -571,7 +621,7 @@ func (c *Container) HasJPEGReconstruct() bool {
 		return false
 	}
 	for _, b := range c.Boxes {
-		if b.Type == [4]byte{'j', 'b', 'r', 'd'} {
+		if b.Type == [4]byte{'j', 'b', 'r', 'd'} && len(b.Data) > 0 {
 			return true
 		}
 	}
@@ -643,6 +693,15 @@ func (c *Container) NewDecoder(ctx context.Context, opts *DecodeOptions) (*Decod
 	}
 	lim := normalizeLimits(o.Limits)
 	var estCS uint64
+	var usedMem uint64
+	addMem := func(n uint64, detail string) error {
+		sum, carry := bits.Add64(usedMem, n, 0)
+		if carry != 0 {
+			sum = math.MaxUint64
+		}
+		usedMem = sum
+		return checkLimitsMemory(lim, usedMem, detail)
+	}
 	for _, b := range c.Boxes {
 		if b.Type == [4]byte{'J', 'X', 'L', ' '} || b.Type == [4]byte{'f', 't', 'y', 'p'} || b.Type == [4]byte{'j', 'x', 'l', 'l'} || b.Type == [4]byte{'b', 'r', 'o', 'b'} {
 			return nil, formatErr("container", "reserved box type in container")
@@ -665,6 +724,9 @@ func (c *Container) NewDecoder(ctx context.Context, opts *DecodeOptions) (*Decod
 	if err := checkLimitsInput(lim, uint64(len(cs))); err != nil {
 		return nil, err
 	}
+	if err := addMem(uint64(len(cs)), "container codestream exceeds memory limit"); err != nil {
+		return nil, err
+	}
 	pc := &parsedContainer{
 		format:       FormatContainer,
 		level:        c.Level,
@@ -683,38 +745,52 @@ func (c *Container) NewDecoder(ctx context.Context, opts *DecodeOptions) (*Decod
 			pc.boxes = append(pc.boxes, Box{Type: b.Type, Compressed: b.Compressed})
 			continue
 		}
+		if err := addMem(uint64(len(b.Data))+40, "container box exceeds memory limit"); err != nil {
+			return nil, err
+		}
+		copied := append([]byte(nil), b.Data...)
 		pc.boxes = append(pc.boxes, Box{
 			Type:       b.Type,
 			Compressed: b.Compressed,
-			Data:       append([]byte(nil), b.Data...),
+			Data:       copied,
 		})
 		switch b.Type {
 		case [4]byte{'E', 'x', 'i', 'f'}:
-			if len(b.Data) < 4 {
+			if len(copied) < 4 {
 				return nil, formatErr("container", "truncated Exif box")
 			}
-			tiffOff := binary.BigEndian.Uint32(b.Data[:4])
-			if uint64(tiffOff) > uint64(len(b.Data)-4) {
+			tiffOff := binary.BigEndian.Uint32(copied[:4])
+			if uint64(tiffOff) > uint64(len(copied)-4) {
 				return nil, formatErr("container", "Exif tiff_header_offset exceeds payload")
 			}
 			if len(pc.exifs) == 0 {
 				pc.exifTIFFOffset = tiffOff
-				pc.exif = append([]byte(nil), b.Data[4:]...)
+				pc.exif = copied[4:]
 			}
-			pc.exifs = append(pc.exifs, append([]byte(nil), b.Data[4:]...))
+			pc.exifs = append(pc.exifs, copied[4:])
 			pc.exifOffsets = append(pc.exifOffsets, tiffOff)
 		case [4]byte{'x', 'm', 'l', ' '}:
-			pc.xml = append(pc.xml, append([]byte(nil), b.Data...))
+			pc.xml = append(pc.xml, copied)
 		case [4]byte{'j', 'u', 'm', 'b'}:
-			pc.jumbf = append(pc.jumbf, append([]byte(nil), b.Data...))
+			pc.jumbf = append(pc.jumbf, copied)
 		case [4]byte{'j', 'x', 'l', 'i'}:
 			if seenJxli {
 				return nil, formatErr("container", "duplicate jxli box")
 			}
 			seenJxli = true
-			fi, perr := parseFrameIndex(b.Data, lim)
+			remLim := lim
+			if limitActive(lim.MaxMemoryBytes) {
+				if usedMem >= lim.MaxMemoryBytes {
+					return nil, limitErr("memory", lim.MaxMemoryBytes, satAdd1(usedMem), "jxli frame index exceeds memory limit")
+				}
+				remLim.MaxMemoryBytes = lim.MaxMemoryBytes - usedMem
+			}
+			fi, perr := parseFrameIndex(copied, remLim)
 			if perr != nil {
 				return nil, perr
+			}
+			if err := addMem(uint64(len(fi.Entries))*24, "jxli frame index exceeds memory limit"); err != nil {
+				return nil, err
 			}
 			pc.frameIndex = fi
 		case [4]byte{'j', 'h', 'g', 'm'}:
@@ -722,9 +798,19 @@ func (c *Container) NewDecoder(ctx context.Context, opts *DecodeOptions) (*Decod
 				return nil, formatErr("container", "duplicate jhgm box")
 			}
 			seenJhgm = true
-			gm, perr := parseGainMap(b.Data, lim)
+			remLim := lim
+			if limitActive(lim.MaxMemoryBytes) {
+				if usedMem >= lim.MaxMemoryBytes {
+					return nil, limitErr("memory", lim.MaxMemoryBytes, satAdd1(usedMem), "jhgm gain map exceeds memory limit")
+				}
+				remLim.MaxMemoryBytes = lim.MaxMemoryBytes - usedMem
+			}
+			gm, perr := parseGainMap(copied, remLim)
 			if perr != nil {
 				return nil, perr
+			}
+			if err := addMem(uint64(len(gm.AltICC))+uint64(len(gm.Metadata))+uint64(len(gm.Codestream)), "jhgm gain map exceeds memory limit"); err != nil {
+				return nil, err
 			}
 			pc.gainMap = gm
 		case [4]byte{'j', 'b', 'r', 'd'}:
@@ -732,7 +818,7 @@ func (c *Container) NewDecoder(ctx context.Context, opts *DecodeOptions) (*Decod
 				return nil, formatErr("container", "duplicate jbrd box")
 			}
 			seenJbrd = true
-			pc.jbrd = append([]byte(nil), b.Data...)
+			pc.jbrd = copied
 		}
 	}
 	return newDecoderFromParsed(ctx, pc, o)
@@ -1055,7 +1141,7 @@ func (c *Container) GainMap() (*GainMap, error) {
 	if !ok {
 		return nil, nil
 	}
-	return parseGainMap(b.Data, Limits{MaxInputBytes: LimitsUnlimited, MaxPixels: LimitsUnlimited, MaxMemoryBytes: LimitsUnlimited})
+	return parseGainMap(b.Data, Limits{})
 }
 
 // FrameIndex 解析并返回容器中的jxli动画帧索引盒，无该盒时返回nil
@@ -1065,7 +1151,7 @@ func (c *Container) FrameIndex() (*FrameIndex, error) {
 	if !ok {
 		return nil, nil
 	}
-	return parseFrameIndex(b.Data, Limits{MaxInputBytes: LimitsUnlimited, MaxPixels: LimitsUnlimited, MaxMemoryBytes: LimitsUnlimited})
+	return parseFrameIndex(b.Data, Limits{})
 }
 
 // WriteTo 按ISOBMFF JXL容器规范无损序列化全部顶层盒并写入w，实现io.WriterTo Interface
@@ -2173,6 +2259,9 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 		curPos, err1 := seeker.Seek(0, io.SeekCurrent)
 		endPos, err2 := seeker.Seek(0, io.SeekEnd)
 		if err1 != nil || err2 != nil || curPos < 0 || endPos < curPos {
+			if err1 == nil && curPos >= 0 {
+				_, _ = seeker.Seek(curPos, io.SeekStart)
+			}
 			canSeek = false
 		} else if _, err3 := seeker.Seek(curPos, io.SeekStart); err3 != nil {
 			canSeek = false
@@ -2278,11 +2367,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			if limitActive(limits.MaxMemoryBytes) {
 				cur := curTotalMem()
 				if cur >= limits.MaxMemoryBytes {
-					req, carry := bits.Add64(cur, 1, 0)
-					if carry != 0 {
-						req = math.MaxUint64
-					}
-					return limitErr("memory", limits.MaxMemoryBytes, req, "jxli frame index exceeds memory limit")
+					return limitErr("memory", limits.MaxMemoryBytes, satAdd1(cur), "jxli frame index exceeds memory limit")
 				}
 				remLim.MaxMemoryBytes = limits.MaxMemoryBytes - cur
 			}
@@ -2303,11 +2388,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			if limitActive(limits.MaxMemoryBytes) {
 				cur := curTotalMem()
 				if cur >= limits.MaxMemoryBytes {
-					req, carry := bits.Add64(cur, 1, 0)
-					if carry != 0 {
-						req = math.MaxUint64
-					}
-					return limitErr("memory", limits.MaxMemoryBytes, req, "jhgm gain map exceeds memory limit")
+					return limitErr("memory", limits.MaxMemoryBytes, satAdd1(cur), "jhgm gain map exceeds memory limit")
 				}
 				remLim.MaxMemoryBytes = limits.MaxMemoryBytes - cur
 			}
@@ -2371,6 +2452,9 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			var eb [8]byte
 			if _, eerr := readExact(eb[:]); eerr != nil {
 				if eerr == io.EOF || eerr == io.ErrUnexpectedEOF {
+					if hdr != nil && opts.AllowPartialFiles {
+						return hdr, pc, nil
+					}
 					return nil, nil, formatErr("container", "truncated extended box size")
 				}
 				return nil, nil, eerr
@@ -2717,7 +2801,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			rawPayload, rerr = readBoundedBoxPayload(ctx, r, payloadLen, limits, &totalRead, curTotalMem(), "streaming metadata box")
 		}
 		if rerr != nil {
-			if opts.AllowPartialFiles && hdr != nil && !errors.Is(rerr, ErrLimit) && !errors.Is(rerr, context.Canceled) && !errors.Is(rerr, context.DeadlineExceeded) && errors.Is(rerr, ErrInvalid) {
+			if opts.AllowPartialFiles && hdr != nil && errors.Is(rerr, ErrInvalid) {
 				return hdr, pc, nil
 			}
 			return nil, nil, rerr
@@ -3907,7 +3991,7 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 			brobLimits := limits
 			if limitActive(limits.MaxMemoryBytes) {
 				if usedMem >= limits.MaxMemoryBytes {
-					return nil, limitErr("memory", limits.MaxMemoryBytes, usedMem+1, "container payload exceeds memory limit")
+					return nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(usedMem), "container payload exceeds memory limit")
 				}
 				brobLimits.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
 			}
@@ -3966,7 +4050,7 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 			remLim := limits
 			if limitActive(limits.MaxMemoryBytes) {
 				if usedMem >= limits.MaxMemoryBytes {
-					return nil, limitErr("memory", limits.MaxMemoryBytes, usedMem+1, "jxli frame index exceeds memory limit")
+					return nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(usedMem), "jxli frame index exceeds memory limit")
 				}
 				remLim.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
 			}
@@ -3986,7 +4070,7 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 			remLim := limits
 			if limitActive(limits.MaxMemoryBytes) {
 				if usedMem >= limits.MaxMemoryBytes {
-					return nil, limitErr("memory", limits.MaxMemoryBytes, usedMem+1, "jhgm gain map exceeds memory limit")
+					return nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(usedMem), "jhgm gain map exceeds memory limit")
 				}
 				remLim.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
 			}

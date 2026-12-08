@@ -1308,6 +1308,99 @@ func applyInverseTransformsReduced(mi *modularImage, minShift int) error {
 	return nil
 }
 
+// canApplyInverseTransformsReduced 仅基于通道元信息预演降采样逆变换，提前判定是否存在RCT或XYB主色通道尺寸不匹配
+// 入参: mi 目标Modular图像, minShift 目标最小Squeeze移位, needEqualColor 是否要求前3个主色通道最终宽高一致
+// 返回: bool 预演通过且无尺寸冲突时返回true
+func canApplyInverseTransformsReduced(mi *modularImage, minShift int, needEqualColor bool) bool {
+	type chDim struct {
+		w, h, hshift, vshift int
+	}
+	dims := make([]chDim, len(mi.channels))
+	for i, ch := range mi.channels {
+		dims[i] = chDim{w: ch.w, h: ch.h, hshift: ch.hshift, vshift: ch.vshift}
+	}
+	for i := len(mi.transforms) - 1; i >= 0; i-- {
+		tr := &mi.transforms[i]
+		switch tr.id {
+		case modTransformRCT:
+			if tr.beginC < 0 || tr.beginC+2 >= len(dims) {
+				return false
+			}
+			n0 := dims[tr.beginC].w * dims[tr.beginC].h
+			if dims[tr.beginC+1].w*dims[tr.beginC+1].h != n0 || dims[tr.beginC+2].w*dims[tr.beginC+2].h != n0 {
+				return false
+			}
+		case modTransformPalette:
+			if len(dims) < 2 || tr.beginC+1 >= len(dims) {
+				return false
+			}
+			src := dims[tr.beginC+1]
+			expanded := make([]chDim, tr.numC)
+			for c := range tr.numC {
+				expanded[c] = src
+			}
+			next := make([]chDim, 0, len(dims)-2+tr.numC)
+			next = append(next, dims[1:tr.beginC+1]...)
+			next = append(next, expanded...)
+			next = append(next, dims[tr.beginC+2:]...)
+			dims = next
+		case modTransformSqueeze:
+			for j := len(tr.sp) - 1; j >= 0; j-- {
+				p := tr.sp[j]
+				begin := p.beginC
+				end := begin + p.numC - 1
+				r := len(dims) + begin - end - 1
+				if p.inPlace {
+					r = end + 1
+				}
+				for c := begin; c <= end; c++ {
+					if c < 0 || c >= len(dims) || r < 0 || r >= len(dims) || c == r {
+						return false
+					}
+					in1 := dims[c]
+					in2 := dims[r]
+					skipStep := false
+					if minShift > 0 {
+						if p.horizontal && in1.hshift <= minShift {
+							skipStep = true
+						} else if !p.horizontal && in1.vshift <= minShift {
+							skipStep = true
+						}
+					}
+					if !skipStep {
+						if p.horizontal {
+							if in1.h != in2.h || in1.w < in2.w || in1.w-in2.w > 1 {
+								return false
+							}
+							hs := in1.hshift
+							if hs > 0 {
+								hs--
+							}
+							dims[c] = chDim{w: in1.w + in2.w, h: in1.h, hshift: hs, vshift: in1.vshift}
+						} else {
+							if in1.w != in2.w || in1.h < in2.h || in1.h-in2.h > 1 {
+								return false
+							}
+							vs := in1.vshift
+							if vs > 0 {
+								vs--
+							}
+							dims[c] = chDim{w: in1.w, h: in1.h + in2.h, hshift: in1.hshift, vshift: vs}
+						}
+					}
+					dims = append(dims[:r], dims[r+1:]...)
+				}
+			}
+		}
+	}
+	if needEqualColor && len(dims) >= 3 {
+		if dims[1].w != dims[0].w || dims[1].h != dims[0].h || dims[2].w != dims[0].w || dims[2].h != dims[0].h {
+			return false
+		}
+	}
+	return true
+}
+
 // inverseRCT 对Modular图像中的连续三个通道执行可逆颜色逆变换与通道置换
 // 入参: mi 目标Modular图像, tr RCT变换参数
 // 返回: error 通道越界或长度不匹配错误

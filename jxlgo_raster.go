@@ -309,7 +309,7 @@ func (r *Raster) Display(ctx context.Context, opts *DisplayOptions) (image.Image
 // Image 将Raster转换为最匹配的标准库image.Image
 // 返回: image.Image 转换后的标准库图像
 func (r *Raster) Image() image.Image {
-	if r == nil || r.Width <= 0 || r.Height <= 0 || (len(r.Planes) == 0 && len(r.IntPlanes) == 0) {
+	if r == nil || r.Width <= 0 || r.Height <= 0 || r.ColorChannels <= 0 || (len(r.Planes) == 0 && len(r.IntPlanes) == 0) {
 		return image.NewNRGBA(image.Rectangle{})
 	}
 	hi, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
@@ -318,26 +318,6 @@ func (r *Raster) Image() image.Image {
 	}
 	nPix := int(nPixU)
 	planes := r.floatPlanes(nPix)
-	if r.ColorEncoding.WantICC && r.ColorEncoding.TransferFunction == TransferLinear && len(planes) >= r.ColorChannels {
-		convPlanes := make([][]float32, len(planes))
-		for c := range r.ColorChannels {
-			convPlanes[c] = append([]float32(nil), planes[c]...)
-		}
-		copy(convPlanes[r.ColorChannels:], planes[r.ColorChannels:])
-		assocIdx := findAssocAlphaIdx(r.ExtraChannels, r.ColorChannels, convPlanes)
-		if assocIdx >= 0 {
-			scaleAssocAlphaPlanes(convPlanes, r.ColorChannels, r.ExtraChannels, assocIdx, false, false)
-		}
-		if r.ColorChannels == 1 {
-			applyTransferOETF(convPlanes[0], nil, nil, defaultColorEncoding(true), r.ToneMapping.IntensityTarget)
-		} else if len(convPlanes) >= 3 {
-			applyTransferOETF(convPlanes[0], convPlanes[1], convPlanes[2], defaultColorEncoding(false), r.ToneMapping.IntensityTarget)
-		}
-		if assocIdx >= 0 {
-			scaleAssocAlphaPlanes(convPlanes, r.ColorChannels, r.ExtraChannels, assocIdx, true, false)
-		}
-		planes = convPlanes
-	}
 	rect := image.Rect(0, 0, r.Width, r.Height)
 	alphaIdx := r.AlphaIndex()
 	blackIdx := r.BlackIndex()

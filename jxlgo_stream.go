@@ -678,7 +678,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 			}
 			if fh.lfLevel > 0 {
 				if !isAnim && opts.ProgressiveDetail != ProgressiveFrameOnly && p.st.lfFrames[fh.lfLevel-1] != nil {
-					lfPreview := renderLFFramePreview(p.st.lfFrames[fh.lfLevel-1], hdr, opts, outROI)
+					lfPreview := renderLFFramePreview(stepCtx, p.st.lfFrames[fh.lfLevel-1], hdr, opts, outROI)
 					if lfPreview != nil {
 						p.mu.Lock()
 						if p.closed {
@@ -885,7 +885,7 @@ func (p *PushDecoder) FlushInto(dst *PixelBuffer) error {
 	return r.PackTo(dst)
 }
 
-// Reset 重置PushDecoder内部缓冲与状态机以便复用同一实例解码新的输入流
+// Reset 重置PushDecoder内部缓冲与状态机以便复用同一实例解码新的输入流，亦可用于重新启用已关闭的解码器
 func (p *PushDecoder) Reset() {
 	if p == nil {
 		return
@@ -1065,7 +1065,13 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 		if r.ColorChannels != se.protoColorCh || len(r.ExtraChannels) != len(se.protoExtra) {
 			return formatErrf("encoder", "frame %d channel layout mismatch", se.frameCount)
 		}
-		if r.BitDepth.BitsPerSample > 0 && se.protoBitDepth.BitsPerSample > 0 && r.BitDepth != se.protoBitDepth {
+		normBD := func(bd BitDepth) BitDepth {
+			if bd.BitsPerSample == 0 && !bd.FloatSample {
+				return BitDepth{BitsPerSample: 8}
+			}
+			return bd
+		}
+		if normBD(r.BitDepth) != normBD(se.protoBitDepth) {
 			return formatErrf("encoder", "frame %d bit depth mismatch", se.frameCount)
 		}
 		for e, ec := range r.ExtraChannels {
@@ -1073,7 +1079,7 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 			if ec.Type != ec0.Type || ec.AlphaAssociated != ec0.AlphaAssociated || ec.DimShift != ec0.DimShift {
 				return formatErrf("encoder", "frame %d extra channel %d metadata mismatch", se.frameCount, e)
 			}
-			if ec.BitDepth.BitsPerSample > 0 && ec0.BitDepth.BitsPerSample > 0 && ec.BitDepth != ec0.BitDepth {
+			if normBD(ec.BitDepth) != normBD(ec0.BitDepth) {
 				return formatErrf("encoder", "frame %d extra channel %d bit depth mismatch", se.frameCount, e)
 			}
 		}
@@ -2570,9 +2576,9 @@ func finalizeInFlightFrame(
 }
 
 // renderLFFramePreview 将已解码完成的FrameLF缓冲双线性上采样至全图画布并经色彩与方向管线渲染为渐进预览图
-// 入参: lfBuf 已解码的LF参考帧缓冲, hdr 码流头, opts 解码选项, outROI 可选输出裁剪矩形
+// 入参: ctx 用于取消控制的Context, lfBuf 已解码的LF参考帧缓冲, hdr 码流头, opts 解码选项, outROI 可选输出裁剪矩形
 // 返回: *Raster 上采样渲染后的预览光栅图像（参数不合法时返回nil）
-func renderLFFramePreview(lfBuf *refFrameBuffer, hdr *codestreamHeader, opts DecodeOptions, outROI *image.Rectangle) *Raster {
+func renderLFFramePreview(ctx context.Context, lfBuf *refFrameBuffer, hdr *codestreamHeader, opts DecodeOptions, outROI *image.Rectangle) *Raster {
 	if lfBuf == nil || lfBuf.width <= 0 || lfBuf.height <= 0 || len(lfBuf.planes) == 0 {
 		return nil
 	}
@@ -2629,7 +2635,7 @@ func renderLFFramePreview(lfBuf *refFrameBuffer, hdr *codestreamHeader, opts Dec
 			planes = nextPlanes
 		}
 	}
-	r, err := finishOutputRaster(context.Background(), planes, nil, outW, outH, nil, hdr, opts, false, false, outROI)
+	r, err := finishOutputRaster(ctx, planes, nil, outW, outH, nil, hdr, opts, false, false, outROI)
 	if err != nil {
 		return nil
 	}

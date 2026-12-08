@@ -26,7 +26,7 @@ func init() {
 	image.RegisterFormat("jxl", "\x00\x00\x00\x0cJXL \r\n\x87\n", Decode, DecodeConfig)
 }
 
-// Decode 解码JXL图像并返回标准库image.Image
+// Decode 解码JXL图像并返回标准库image.Image，默认保留原色域不隐式执行ICC与色调映射，需sRGB显示请设置OutputColorEncoding或使用Raster.Display
 // 入参: r JXL输入流
 // 返回: image.Image 解码后的图像, error 解码错误
 func Decode(r io.Reader) (image.Image, error) {
@@ -40,7 +40,7 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 	return DecodeConfigContext(context.Background(), r, nil)
 }
 
-// DecodeContext 使用Context和选项解码JXL图像
+// DecodeContext 使用Context和选项解码JXL图像，默认保留原色域不隐式执行ICC与色调映射，需sRGB显示请设置OutputColorEncoding或使用Raster.Display
 // 入参: ctx 取消控制Context, r JXL输入流, opts 解码选项（nil采用默认配置）
 // 返回: image.Image 解码后的图像, error 解码错误
 func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image.Image, error) {
@@ -61,7 +61,7 @@ func DecodeRaster(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Raste
 		return nil, err
 	}
 	defer dec.Close()
-	return dec.DecodeRaster(ctx)
+	return dec.Decode(ctx)
 }
 
 // DecodeAll 使用Context和选项解码全部可见帧并返回完整动画序列

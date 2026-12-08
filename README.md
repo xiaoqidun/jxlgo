@@ -6,6 +6,9 @@
 go get -u github.com/xiaoqidun/jxlgo
 ```
 
+# 应用案例
+[OFDGo](https://github.com/xiaoqidun/ofdgo)、[PDFGo](https://github.com/xiaoqidun/pdfgo)：使用 JXLGo 实现 OFD、PDF 中的图像编解码
+
 # 解码图像
 ```go
 package main
