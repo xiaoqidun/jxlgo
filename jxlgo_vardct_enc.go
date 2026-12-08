@@ -1866,9 +1866,10 @@ func encodeVarDCTCoreEx(
 		maxClusters = 24
 	}
 	orderEffort := effort
-	if decodingSpeed >= 4 {
+	if decodingSpeed >= 4 || effort <= 2 {
 		orderEffort = 1
 	}
+	useANS := effort >= 3
 	passData := splitVarDCTPasses(vd, fh.passes)
 	numPresets := 1
 	groupPreset := make([]int, numGroups)
@@ -2021,7 +2022,7 @@ func encodeVarDCTCoreEx(
 		}
 		bw.writeBool(false)
 		if len(globalExtra) > 0 {
-			if err := encodeModularSubstreamEx(bw, globalExtra, modularEncodeConfig{predictor: safeExtraModularPredictor(hdr), quantSteps: globalQuant, useANS: true}); err != nil {
+			if err := encodeModularSubstreamEx(bw, globalExtra, modularEncodeConfig{predictor: safeExtraModularPredictor(hdr), quantSteps: globalQuant, useANS: useANS}); err != nil {
 				return nil, err
 			}
 		}
@@ -2042,13 +2043,13 @@ func encodeVarDCTCoreEx(
 		}
 		if effort >= 7 && decodingSpeed < 3 && len(passTokens[0][0]) >= 256 {
 			ansBW := newBitWriter(len(passTokens[0][0]))
-			ee, err := buildAndWriteEntropyEncoder(ansBW, numDist, cl, passTokens[0], nil, true)
+			ee, err := buildAndWriteEntropyEncoder(ansBW, numDist, cl, passTokens[0], nil, useANS)
 			if err != nil {
 				return nil, err
 			}
 			ee.encodeStream(ansBW, passTokens[0][0])
 			lzBW := newBitWriter(len(passTokens[0][0]))
-			if err := encodeEntropyStreamLZ77(lzBW, numDist, passTokens[0][0], cl, nil, 0, true); err != nil {
+			if err := encodeEntropyStreamLZ77(lzBW, numDist, passTokens[0][0], cl, nil, 0, useANS); err != nil {
 				return nil, err
 			}
 			if len(lzBW.data)*8+lzBW.bits < len(ansBW.data)*8+ansBW.bits {
@@ -2057,7 +2058,7 @@ func encodeVarDCTCoreEx(
 				bw.appendBitWriter(ansBW)
 			}
 		} else {
-			ee, err := buildAndWriteEntropyEncoder(bw, numDist, cl, passTokens[0], nil, true)
+			ee, err := buildAndWriteEntropyEncoder(bw, numDist, cl, passTokens[0], nil, useANS)
 			if err != nil {
 				return nil, err
 			}
@@ -2082,7 +2083,7 @@ func encodeVarDCTCoreEx(
 	}
 	lfgBW.writeBool(false)
 	if len(globalExtra) > 0 {
-		if err := encodeModularSubstreamEx(lfgBW, globalExtra, modularEncodeConfig{predictor: safeExtraModularPredictor(hdr), quantSteps: globalQuant, useANS: true}); err != nil {
+		if err := encodeModularSubstreamEx(lfgBW, globalExtra, modularEncodeConfig{predictor: safeExtraModularPredictor(hdr), quantSteps: globalQuant, useANS: useANS}); err != nil {
 			return nil, err
 		}
 	} else if len(extraChans) > 0 {
@@ -2111,6 +2112,8 @@ func encodeVarDCTCoreEx(
 	hfGlobalBW.writeBits(uint64(numPresets-1), npBits)
 	hfpBits := int(ceilLog2(uint32(numPresets)))
 	encoders := make([]*entropyEncoder, np)
+	passLZSyms := make([][][]rawEncSym, np)
+	useMultiLZ77 := effort >= 8 && decodingSpeed < 3
 	for p := range np {
 		if err := writeUsedOrders(hfGlobalBW, passUsedOrders[p], &passPerms[p]); err != nil {
 			return nil, err
@@ -2121,16 +2124,18 @@ func encodeVarDCTCoreEx(
 		} else {
 			cl, _ = remapActiveClusters(baseClusters, passTokens[p])
 		}
-		ee, err := buildAndWriteEntropyEncoder(hfGlobalBW, numDist, cl, passTokens[p], nil, true)
+		ee, lzSyms, err := buildAndWriteEntropyEncoderWithLZ77(hfGlobalBW, numDist, cl, passTokens[p], nil, nil, useANS, useMultiLZ77)
 		if err != nil {
 			return nil, err
 		}
 		encoders[p] = ee
+		passLZSyms[p] = lzSyms
 	}
 	sections[1+numLFGroups] = hfGlobalBW.bytes()
 	for p := range np {
 		passBase := 2 + numLFGroups + p*numGroups
 		ee := encoders[p]
+		lzSyms := passLZSyms[p]
 		minShift, maxShift := passShiftRange(fh.passes, p)
 		hasExtraPass := len(remExtra) > 0 && minShift < maxShift
 		if err := runWorkers(ctx, workers, numGroups, func(_ context.Context, g int) error {
@@ -2138,7 +2143,11 @@ func encodeVarDCTCoreEx(
 			if hfpBits > 0 {
 				gbw.writeBits(uint64(groupPreset[g]), hfpBits)
 			}
-			ee.encodeStream(gbw, passTokens[p][g])
+			if lzSyms != nil {
+				ee.encodeRawSyms(gbw, lzSyms[g])
+			} else {
+				ee.encodeStream(gbw, passTokens[p][g])
+			}
 			if hasExtraPass {
 				gx := g % gxCount
 				gy := g / gxCount

@@ -73,6 +73,7 @@ type StreamEncoder struct {
 	protoExtra    []ExtraChannelInfo
 	alphaIdx      int
 	writtenBytes  uint64
+	emittedBytes  uint64
 	invisPixels   uint64
 	pending       *streamPendingFrame
 	frameCount    int
@@ -158,27 +159,34 @@ type streamIndexEntry struct {
 	writtenMask uint8
 }
 
-// NewPushDecoder 创建新的增量Push流式JXL解码器
+// NewPushDecoder 创建新的增量Push流式JXL解码器并校验解码选项
 // 入参: opts 可选解码选项
-// 返回: *PushDecoder 初始化后的流式解码器
-func NewPushDecoder(opts *DecodeOptions) *PushDecoder {
+// 返回: *PushDecoder 初始化后的流式解码器, error 选项非法时返回错误
+func NewPushDecoder(opts *DecodeOptions) (*PushDecoder, error) {
 	var o DecodeOptions
 	if opts != nil {
 		o = *opts
 	}
+	if err := validateDecodeOptions(o); err != nil {
+		return nil, err
+	}
+	o.Warning = syncWarningFunc(o.Warning)
 	cctx, cancel := context.WithCancel(context.Background())
 	return &PushDecoder{
 		opts:        o,
 		closeCtx:    cctx,
 		closeCancel: cancel,
 		ext:         newPushBoxExtractor(),
-	}
+	}, nil
 }
 
 // Feed 向PushDecoder追加一段新的输入字节切片并受Limits.MaxInputBytes与MaxMemoryBytes约束
 // 入参: chunk 新到达的压缩字节片段
 // 返回: error 解码器已关闭、输入已结束或超出资源限制时返回错误
 func (p *PushDecoder) Feed(chunk []byte) error {
+	if p == nil {
+		return ErrClosed
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -208,6 +216,9 @@ func (p *PushDecoder) Feed(chunk []byte) error {
 
 // FinishInput 通知PushDecoder输入流已到达末尾，后续Step将执行最终完整解码
 func (p *PushDecoder) FinishInput() {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	p.eof = true
 	p.mu.Unlock()
@@ -220,6 +231,9 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return StreamNeedMoreInput, err
+	}
+	if p == nil {
+		return StreamNeedMoreInput, ErrClosed
 	}
 	p.stepMu.Lock()
 	defer func() {
@@ -405,11 +419,6 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 				return StreamComplete, nil
 			}
 			return StreamNeedMoreInput, err
-		}
-		if pfh.frameType != FrameRegular {
-			p.mu.Unlock()
-			emitWarnings()
-			return StreamNeedMoreInput, formatErr("preview", "preview frame must have Regular frame type")
 		}
 		prevHdr := *hdr
 		prevHdr.width = hdr.preview.Width
@@ -668,7 +677,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 				return StreamNeedMoreInput, derr
 			}
 			if fh.lfLevel > 0 {
-				if !isAnim && opts.ProgressiveDetail != 1 && p.st.lfFrames[fh.lfLevel-1] != nil {
+				if !isAnim && opts.ProgressiveDetail != ProgressiveFrameOnly && p.st.lfFrames[fh.lfLevel-1] != nil {
 					lfPreview := renderLFFramePreview(p.st.lfFrames[fh.lfLevel-1], hdr, opts, outROI)
 					if lfPreview != nil {
 						p.mu.Lock()
@@ -745,7 +754,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		}
 		payloadSnap := csAvail[:avail:avail]
 		p.mu.Unlock()
-		if isAnim || opts.ProgressiveDetail == 1 || inf.fh.frameType == FrameLF || inf.fh.frameType == FrameReferenceOnly || inf.fh.frameType == FrameSkipProgressive || inf.numSections == 1 || (!inf.fh.isLast && inf.fh.duration == 0) {
+		if isAnim || opts.ProgressiveDetail == ProgressiveFrameOnly || inf.fh.frameType == FrameLF || inf.fh.frameType == FrameReferenceOnly || inf.fh.frameType == FrameSkipProgressive || inf.numSections == 1 || (!inf.fh.isLast && inf.fh.duration == 0) {
 			return StreamNeedMoreInput, nil
 		}
 		progRaster, progReady, perr := stepInFlightProgressive(stepCtx, inf, payloadSnap, hdr, &p.st, opts, outROI)
@@ -775,6 +784,9 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 // Info 返回当前已解析的图像与容器元信息副本，在StreamBasicInfo之前返回nil
 // 返回: *Info 图像元信息指针（未就绪时为nil）
 func (p *PushDecoder) Info() *Info {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.info == nil {
@@ -784,9 +796,26 @@ func (p *PushDecoder) Info() *Info {
 	return &cp
 }
 
+// Config 返回当前已解析的标准库图像配置，在StreamBasicInfo之前返回false
+// 返回: image.Config 图像尺寸与颜色模型配置, bool 是否已就绪
+func (p *PushDecoder) Config() (image.Config, bool) {
+	if p == nil {
+		return image.Config{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.hdr == nil {
+		return image.Config{}, false
+	}
+	return configFromHeader(p.hdr, p.opts), true
+}
+
 // Preview 返回当前已解码的内嵌预览帧光栅图像，未就绪或无预览时返回nil
 // 返回: *Raster 预览帧光栅图像
 func (p *PushDecoder) Preview() *Raster {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.preview
@@ -795,6 +824,9 @@ func (p *PushDecoder) Preview() *Raster {
 // Frame 返回当前最新产出的完整动画帧或主图帧副本，未就绪时返回nil
 // 返回: *Frame 最新解码帧指针
 func (p *PushDecoder) Frame() *Frame {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.curFrame == nil {
@@ -808,15 +840,38 @@ func (p *PushDecoder) Frame() *Frame {
 // Raster 返回当前最新解码得到的渐进草图或完整高精度光栅图像，未就绪时返回nil
 // 返回: *Raster 最新光栅图像（未就绪时为nil）
 func (p *PushDecoder) Raster() *Raster {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.raster
+}
+
+// Image 返回当前最新解码得到的渐进草图或完整标准库图像，未就绪时返回nil
+// 返回: image.Image 最新标准库图像（未就绪时为nil）
+func (p *PushDecoder) Image() image.Image {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	r := p.raster
+	hdr := p.hdr
+	opts := p.opts
+	p.mu.Unlock()
+	if r == nil {
+		return nil
+	}
+	return rasterToImage(r, hdr, opts, false)
 }
 
 // FlushInto 将当前最新渐进或完整光栅图像直接打包写入目标交错像素缓冲dst
 // 入参: dst 目标交错像素缓冲
 // 返回: error 未解码出图像、解码器已关闭或缓冲参数错误
 func (p *PushDecoder) FlushInto(dst *PixelBuffer) error {
+	if p == nil {
+		return ErrClosed
+	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -832,6 +887,9 @@ func (p *PushDecoder) FlushInto(dst *PixelBuffer) error {
 
 // Reset 重置PushDecoder内部缓冲与状态机以便复用同一实例解码新的输入流
 func (p *PushDecoder) Reset() {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	if p.closeCancel != nil {
 		p.closeCancel()
@@ -865,6 +923,9 @@ func (p *PushDecoder) Reset() {
 // Close 立即取消在途Step并关闭PushDecoder释放内部输入缓冲与解码缓存
 // 返回: error 始终返回nil
 func (p *PushDecoder) Close() error {
+	if p == nil {
+		return nil
+	}
 	p.mu.Lock()
 	p.closed = true
 	if p.closeCancel != nil {
@@ -891,7 +952,7 @@ func (p *PushDecoder) Close() error {
 
 // NewStreamEncoder 创建流式逐帧JXL动画编码器，按需直写裸码流或流式jxlp容器并在Close尾部追加jxli索引
 // 入参: w 输出写入器, info 动画画布与时序元信息（宽高为零时自动从首帧推导）, opts 可选编码选项
-// 返回: *StreamEncoder 初始化后的流式编码器, error 写入器为空或画布尺寸超限时返回错误
+// 返回: *StreamEncoder 初始化后的流式编码器, error 写入器为空、参数非法或画布尺寸超限时返回错误
 func NewStreamEncoder(w io.Writer, info Info, opts *EncodeOptions) (*StreamEncoder, error) {
 	if w == nil {
 		return nil, formatErr("encoder", "nil writer")
@@ -900,8 +961,9 @@ func NewStreamEncoder(w io.Writer, info Info, opts *EncodeOptions) (*StreamEncod
 	if opts != nil {
 		o = *opts
 	}
-	if o.Level != 0 && o.Level != 5 && o.Level != 10 {
-		return nil, unsupportedErr("container", "unsupported jxll level")
+	o = inheritEncodeOptionsFromInfo(o, info)
+	if err := validateEncodeOptions(o); err != nil {
+		return nil, err
 	}
 	for _, b := range o.ExtraBoxes {
 		if isReservedCoreBoxType(b.Type) {
@@ -951,6 +1013,9 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if se == nil {
+		return ErrClosed
+	}
 	se.mu.Lock()
 	defer se.mu.Unlock()
 	if se.closed {
@@ -979,6 +1044,9 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 	}
 	r = ensureFloatPlanes(r)
 	fo := mergeFrameEncodeOptions(se.opts, frame.Options)
+	if err := validateEncodeOptions(fo); err != nil {
+		return err
+	}
 	if !se.initialized {
 		r = prepareRasterForEncode(r, fo)
 		if err := se.initHeader(ctx, r, frame, fo); err != nil {
@@ -1019,7 +1087,7 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 			}
 			frameUseModular := resolveFrameUseModular(r, fo, se.hdr, se.useModular)
 			if streamFrameExceedsLevel5(effWChk, effHChk, frame.Name, frameUseModular, fo, se.hdr, frame.Duration) {
-				return se.fail(formatErr("encoder", "frame exceeds Level 5 stream header; set EncodeOptions.Level = 10 upfront"))
+				return formatErr("encoder", "frame exceeds Level 5 stream header; set EncodeOptions.Level = 10 upfront")
 			}
 		}
 	}
@@ -1136,6 +1204,9 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 // Close 编码并写出最后一帧（isLast=true），并在容器尾部流式写出jxli帧索引盒与自定义扩展盒
 // 返回: error 未推入任何帧或最终编码封装写入错误
 func (se *StreamEncoder) Close() error {
+	if se == nil {
+		return nil
+	}
 	return se.CloseContext(context.Background())
 }
 
@@ -1144,6 +1215,9 @@ func (se *StreamEncoder) Close() error {
 // 返回: error 取消、未推入任何帧或最终编码封装写入错误
 func (se *StreamEncoder) CloseContext(ctx context.Context) error {
 	ctx = normalizeContext(ctx)
+	if se == nil {
+		return nil
+	}
 	se.mu.Lock()
 	defer se.mu.Unlock()
 	if se.closed {
@@ -1200,7 +1274,7 @@ func (se *StreamEncoder) CloseContext(ctx context.Context) error {
 		}
 	}
 	if len(tail) > 0 {
-		if _, err := se.w.Write(tail); err != nil {
+		if err := se.writeOut(tail); err != nil {
 			return se.fail(err)
 		}
 	}
@@ -1628,12 +1702,17 @@ func (e *pushBoxExtractor) consumeMetaBox(boxType [4]byte, payload []byte, boxOf
 	effData := payload
 	compressed := false
 	remLimits := func(msg string) (Limits, error) {
-		remLim := opts.Limits
-		if opts.Limits.MaxMemoryBytes > 0 {
-			if e.usedMem >= opts.Limits.MaxMemoryBytes {
-				return remLim, limitErr("memory", opts.Limits.MaxMemoryBytes, e.usedMem+1, msg)
+		eff := normalizeLimits(opts.Limits)
+		remLim := eff
+		if limitActive(eff.MaxMemoryBytes) {
+			if e.usedMem >= eff.MaxMemoryBytes {
+				req, carry := bits.Add64(e.usedMem, 1, 0)
+				if carry != 0 {
+					req = math.MaxUint64
+				}
+				return remLim, limitErr("memory", eff.MaxMemoryBytes, req, msg)
 			}
-			remLim.MaxMemoryBytes = opts.Limits.MaxMemoryBytes - e.usedMem
+			remLim.MaxMemoryBytes = eff.MaxMemoryBytes - e.usedMem
 		}
 		return remLim, nil
 	}
@@ -1847,8 +1926,9 @@ func advanceInFlightSections(
 			if opts.StrictLevel && st.strictLevel == 5 {
 				maxNodes = min(maxNodes, uint64(1<<20))
 			}
-			if opts.Limits.MaxMemoryBytes > 0 {
-				maxNodes = min(maxNodes, max(uint64(64), opts.Limits.MaxMemoryBytes/32))
+			effLim := normalizeLimits(opts.Limits)
+			if limitActive(effLim.MaxMemoryBytes) {
+				maxNodes = min(maxNodes, max(uint64(64), effLim.MaxMemoryBytes/32))
 			}
 			inf.globalTree, err = decodeMATree(lfGlobalBR, int(maxNodes))
 			if err != nil {
@@ -1860,18 +1940,20 @@ func advanceInFlightSections(
 			return 0, err
 		}
 		if fh.flags&FlagUseLFFrame != 0 {
-			if err := applyLFFrameToChannels(inf.vd, fh, st); err != nil {
+			if err := applyLFFrameToChannels(inf.vd, inf.gmod, fh, hdr, st); err != nil {
 				return 0, err
 			}
 		}
 		inf.lfGroupsDone = make([]bool, inf.numLFGroups)
 		mp := resolveMaxPasses(fh, opts, inf.vd != nil)
-		if inf.vd != nil && mp == 0 {
-			for i := inf.gmod.nbMetaChannels; i < len(inf.gmod.channels); i++ {
-				if !inf.gmod.channels[i].decoded {
-					mp = 1
-					break
-				}
+		if opts.Downsampling > 1 {
+			reqMinShift := min(3, bits.TrailingZeros32(opts.Downsampling))
+			reqModPasses := requiredPassesForModular(fh, inf.gmod, reqMinShift)
+			if opts.MaxPasses > 0 && reqModPasses > opts.MaxPasses {
+				reqModPasses = opts.MaxPasses
+			}
+			if reqModPasses > mp {
+				mp = reqModPasses
 			}
 		}
 		inf.passGroupsDone = make([][]bool, mp)
@@ -2276,7 +2358,11 @@ func renderInFlightPlanes(
 				scaleAssocAlphaPlanes(planes, numColor, hdr.extraChannels, assocIdx, false, true)
 			}
 			var cmsOK bool
-			planes, _, _, numColor, cmsOK = convertOutputColorSpace(planes, true, hdr, nil, nil, 0, blendCMS, numColor)
+			var cerr error
+			planes, _, _, numColor, cmsOK, cerr = convertOutputColorSpace(ctx, planes, true, hdr, nil, nil, 0, blendCMS, numColor)
+			if cerr != nil {
+				return nil, cerr
+			}
 			if assocIdx >= 0 {
 				scaleAssocAlphaPlanes(planes, numColor, hdr.extraChannels, assocIdx, true, true)
 			}
@@ -2332,13 +2418,14 @@ func renderInFlightPlanes(
 	if commitRefs && !(opts.Uncoalesced || fh.duration > 0 || fh.isLast) {
 		return nil, nil
 	}
-	return finishOutputRaster(canvas, rawIntPlanes, outW, outH, fh, hdr, opts, convertedXYBToICC, spotRenderedEarly, outROI)
+	return finishOutputRaster(ctx, canvas, rawIntPlanes, outW, outH, fh, hdr, opts, convertedXYBToICC, spotRenderedEarly, outROI)
 }
 
 // finishOutputRaster 执行专色叠加、目标色彩空间转换、解预乘、方向变换与输出裁剪生成最终Raster
-// 入参: canvas 画布通道平面, rawIntPlanes 可选无损整数平面, outW 当前宽度, outH 当前高度, fh 帧头, hdr 码流头, opts 解码选项, convertedXYBToICC 是否已提前执行XYB到ICC转换, spotRenderedEarly 是否已在线性阶段完成专色渲染, outROI 可选输出裁剪矩形
-// 返回: *Raster 最终输出光栅图像, error 裁剪越界错误
+// 入参: ctx 用于取消控制的Context, canvas 画布通道平面, rawIntPlanes 可选无损整数平面, outW 当前宽度, outH 当前高度, fh 帧头, hdr 码流头, opts 解码选项, convertedXYBToICC 是否已提前执行XYB到ICC转换, spotRenderedEarly 是否已在线性阶段完成专色渲染, outROI 可选输出裁剪矩形
+// 返回: *Raster 最终输出光栅图像, error 取消、色彩转换或裁剪越界错误
 func finishOutputRaster(
+	ctx context.Context,
 	canvas [][]float32,
 	rawIntPlanes [][]int32,
 	outW, outH int,
@@ -2363,7 +2450,10 @@ func finishOutputRaster(
 			rawIntPlanes = nil
 		}
 	}
-	canvas, outCE, outICC, outColorCh, outExtra, rawIntPlanes := finalizeColorAndPremul(canvas, rawIntPlanes, hdr, opts, isLinear)
+	canvas, outCE, outICC, outColorCh, outExtra, rawIntPlanes, cerr := finalizeColorAndPremul(ctx, canvas, rawIntPlanes, hdr, opts, isLinear)
+	if cerr != nil {
+		return nil, cerr
+	}
 	if !opts.KeepOrientation && !opts.Uncoalesced && hdr.orientation > OrientationIdentity {
 		srcW, srcH := outW, outH
 		for i := range canvas {
@@ -2430,15 +2520,15 @@ func stepInFlightProgressive(
 	var milestone uint64
 	detail := opts.ProgressiveDetail
 	switch {
-	case detail == 2:
+	case detail == ProgressiveDC:
 		if inf.lfGroupsCount == inf.numLFGroups {
 			milestone = 1
 		}
-	case detail == 3:
+	case detail == ProgressivePass:
 		if inf.lfGroupsCount == inf.numLFGroups {
 			milestone = 1 + uint64(completedPasses)*16
 		}
-	case detail >= 5:
+	case detail >= ProgressiveGroup:
 		step := max(1, inf.numGroups/16)
 		progUnits := inf.lfGroupsCount + inf.totalACDone
 		milestone = uint64((progUnits + step - 1) / step)
@@ -2539,7 +2629,7 @@ func renderLFFramePreview(lfBuf *refFrameBuffer, hdr *codestreamHeader, opts Dec
 			planes = nextPlanes
 		}
 	}
-	r, err := finishOutputRaster(planes, nil, outW, outH, nil, hdr, opts, false, false, outROI)
+	r, err := finishOutputRaster(context.Background(), planes, nil, outW, outH, nil, hdr, opts, false, false, outROI)
 	if err != nil {
 		return nil
 	}
@@ -2765,13 +2855,13 @@ func (se *StreamEncoder) initHeader(ctx context.Context, r *Raster, firstFrame F
 		se.opts.GainMap != nil ||
 		len(se.opts.ExtraBoxes) > 0 ||
 		se.opts.PartialCodestreamSize > 0 ||
-		level != 5
+		(level != 5 && se.opts.Format != FormatCodestream)
 	if se.needContainer {
 		prefix, err := buildStreamContainerPrefix(level, se.opts)
 		if err != nil {
 			return err
 		}
-		if _, err := se.w.Write(prefix); err != nil {
+		if err := se.writeOut(prefix); err != nil {
 			return err
 		}
 	}
@@ -2983,7 +3073,7 @@ func (se *StreamEncoder) writeRawChunk(chunk []byte, isLast bool) error {
 			binary.BigEndian.PutUint32(payload[:4], idx)
 			copy(payload[4:], sub)
 			box := appendBox(nil, [4]byte{'j', 'x', 'l', 'p'}, payload)
-			if _, err := se.w.Write(box); err != nil {
+			if err := se.writeOut(box); err != nil {
 				return err
 			}
 			if len(chunk) == 0 {
@@ -2991,11 +3081,33 @@ func (se *StreamEncoder) writeRawChunk(chunk []byte, isLast bool) error {
 			}
 		}
 	} else {
-		if _, err := se.w.Write(chunk); err != nil {
+		if err := se.writeOut(chunk); err != nil {
 			return err
 		}
 	}
 	se.writtenBytes += uint64(len(chunk))
+	return nil
+}
+
+// writeOut 检查MaxOutputBytes输出预算上限并将字节片段写入底层写入器
+// 入参: data 待写入的编码输出字节片段
+// 返回: error 超出输出体积预算或底层写入失败时返回错误
+func (se *StreamEncoder) writeOut(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	next, carry := bits.Add64(se.emittedBytes, uint64(len(data)), 0)
+	if se.opts.MaxOutputBytes > 0 && (carry != 0 || next > se.opts.MaxOutputBytes) {
+		actual := next
+		if carry != 0 {
+			actual = math.MaxUint64
+		}
+		return limitErr("output", se.opts.MaxOutputBytes, actual, "encoded output exceeds MaxOutputBytes")
+	}
+	if _, err := se.w.Write(data); err != nil {
+		return err
+	}
+	se.emittedBytes = next
 	return nil
 }
 

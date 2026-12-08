@@ -15,6 +15,7 @@
 package jxlgo
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 )
@@ -75,6 +76,8 @@ type iccProfileParsed struct {
 	chad         mat3
 	mtrc         *iccMatrixTRC
 	rgbToXYZD50  mat3
+	xyzD50ToRGB  mat3
+	hasXYZToRGB  bool
 	a2b          [3]*iccLUTPipeline
 	b2a          [3]*iccLUTPipeline
 }
@@ -91,11 +94,40 @@ func NewBuiltinCMSWithBPC() ColorManagementSystem {
 	return builtinCMS{bpc: true}
 }
 
-// Transform 将输入像素平面从源色彩编码或ICC配置经CIE XYZ D50连接空间转换至目标色彩编码或ICC配置
-// 入参: srcCE 源色彩编码, srcICC 源ICC配置字节, dstCE 目标色彩编码, dstICC 目标ICC配置字节, planes 输入通道平面切片, numColor 源主色通道数
-// 返回: [][]float32 转换后的通道平面切片, bool 是否成功完成色彩转换
-func (b builtinCMS) Transform(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncoding, dstICC []byte, planes [][]float32, numColor int) ([][]float32, bool) {
-	return b.transformWithContext(srcCE, srcICC, dstCE, dstICC, planes, numColor, 0, 0, defaultOpsinInverseMatrix)
+// Transform 按请求配置将输入通道平面经CIE XYZ D50连接空间转换至目标色彩空间，支持ICC v2/v4、CICP、DeviceLink与可选黑点补偿
+// 入参: ctx 用于取消控制的Context, req 色彩转换请求参数
+// 返回: [][]float32 转换后的通道平面切片, error 取消、配置非法或转换不支持时返回错误
+func (b builtinCMS) Transform(ctx context.Context, req CMSTransformRequest) ([][]float32, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var srcProf *iccProfileParsed
+	if len(req.SrcICC) > 0 {
+		srcProf = parseFullICCProfile(req.SrcICC)
+		if srcProf == nil {
+			return nil, formatErr("cms", "invalid source ICC profile")
+		}
+	}
+	var dstProf *iccProfileParsed
+	if len(req.DstICC) > 0 {
+		dstProf = parseFullICCProfile(req.DstICC)
+		if dstProf == nil {
+			return nil, formatErr("cms", "invalid destination ICC profile")
+		}
+	}
+	oim := req.OpsinInverseMatrix
+	if oim == (OpsinInverseMatrix{}) {
+		oim = defaultOpsinInverseMatrix
+	}
+	out, ok, err := b.transformWithProfilesCtx(ctx, req.SrcColorEncoding, srcProf, req.DstColorEncoding, dstProf, req.Planes, req.NumColor, req.SrcNits, req.DstNits, oim)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, unsupportedErr("cms", "unsupported color transform")
+	}
+	return out, nil
 }
 
 // transformWithContext 按指定亮度标尺与Opsin矩阵执行内置CMS转换并自动应用非绝对意图黑点补偿
@@ -123,22 +155,33 @@ func (b builtinCMS) transformWithContext(srcCE ColorEncoding, srcICC []byte, dst
 // 入参: srcCE 源色彩编码, srcProf 已解析源ICC配置（可为nil）, dstCE 目标色彩编码, dstProf 已解析目标ICC配置（可为nil）, planes 输入通道平面切片, numColor 源主色通道数, srcNits 源峰值亮度, dstNits 目标峰值亮度, oim XYB Opsin逆矩阵
 // 返回: [][]float32 转换后的通道平面切片, bool 是否成功完成色彩转换
 func (b builtinCMS) transformWithProfiles(srcCE ColorEncoding, srcProf *iccProfileParsed, dstCE ColorEncoding, dstProf *iccProfileParsed, planes [][]float32, numColor int, srcNits, dstNits float32, oim OpsinInverseMatrix) ([][]float32, bool) {
+	out, ok, err := b.transformWithProfilesCtx(context.Background(), srcCE, srcProf, dstCE, dstProf, planes, numColor, srcNits, dstNits, oim)
+	return out, ok && err == nil
+}
+
+// transformWithProfilesCtx 在Context取消控制下使用已解析的源与目标ICC配置按条带分块执行内置CMS色彩转换
+// 入参: ctx 用于取消控制的Context, srcCE 源色彩编码, srcProf 已解析源ICC配置（可为nil）, dstCE 目标色彩编码, dstProf 已解析目标ICC配置（可为nil）, planes 输入通道平面切片, numColor 源主色通道数, srcNits 源峰值亮度, dstNits 目标峰值亮度, oim XYB Opsin逆矩阵
+// 返回: [][]float32 转换后的通道平面切片, bool 是否成功完成色彩转换, error Context取消错误
+func (b builtinCMS) transformWithProfilesCtx(ctx context.Context, srcCE ColorEncoding, srcProf *iccProfileParsed, dstCE ColorEncoding, dstProf *iccProfileParsed, planes [][]float32, numColor int, srcNits, dstNits float32, oim OpsinInverseMatrix) ([][]float32, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	if (numColor != 1 && numColor != 3 && numColor != 4) || len(planes) < numColor || len(planes[0]) == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 	n := len(planes[0])
 	for c := range numColor {
 		if len(planes[c]) < n {
-			return nil, false
+			return nil, false, nil
 		}
 	}
 	isCMYKInput := (srcProf != nil && srcProf.colorSpace == "CMYK") || (srcProf == nil && dstProf != nil && dstProf.isDeviceLink && dstProf.colorSpace == "CMYK")
 	if isCMYKInput {
 		if len(planes) < 4 || len(planes[3]) < n {
-			return nil, false
+			return nil, false, nil
 		}
 	} else if numColor == 4 {
-		return nil, false
+		return nil, false, nil
 	}
 	resolveDefaultNits := func(prof *iccProfileParsed, ce ColorEncoding) float32 {
 		if prof != nil && prof.hasCICP {
@@ -168,58 +211,63 @@ func (b builtinCMS) transformWithProfiles(srcCE ColorEncoding, srcProf *iccProfi
 	if dstProf != nil && dstCE == (ColorEncoding{}) {
 		intent = dstProf.intent
 	}
-	evalDeviceLink := func(linkProf *iccProfileParsed) ([][]float32, bool) {
+	evalDeviceLink := func(linkProf *iccProfileParsed) ([][]float32, bool, error) {
 		lut := pickICCLUT(linkProf.a2b, intent)
 		if lut == nil || (lut.outCh != 1 && lut.outCh != 3 && lut.outCh != 4) {
-			return nil, false
+			return nil, false, nil
 		}
 		switch linkProf.colorSpace {
 		case "CMYK":
 			if len(planes) < 4 || lut.inCh != 4 {
-				return nil, false
+				return nil, false, nil
 			}
 		case "GRAY":
 			if lut.inCh != 1 || numColor != 1 {
-				return nil, false
+				return nil, false, nil
 			}
 		case "RGB ":
 			if lut.inCh != 3 || (numColor != 1 && numColor != 3) {
-				return nil, false
+				return nil, false, nil
 			}
 		default:
-			return nil, false
+			return nil, false, nil
 		}
 		switch linkProf.dstSpace {
 		case "GRAY":
 			if lut.outCh != 1 {
-				return nil, false
+				return nil, false, nil
 			}
 		case "RGB ":
 			if lut.outCh != 3 {
-				return nil, false
+				return nil, false, nil
 			}
 		case "CMYK":
 			if lut.outCh != 4 {
-				return nil, false
+				return nil, false, nil
 			}
 		default:
-			return nil, false
+			return nil, false, nil
 		}
 		checkDstCE := dstProf == nil || (dstCE != (ColorEncoding{}) && !dstCE.WantICC)
 		if checkDstCE && linkProf.dstSpace == "GRAY" && dstCE.ColorSpace != ColorSpaceGray {
-			return nil, false
+			return nil, false, nil
 		}
 		if checkDstCE && linkProf.dstSpace == "RGB " && dstCE.ColorSpace == ColorSpaceGray {
-			return nil, false
+			return nil, false, nil
 		}
 		if linkProf.dstSpace == "CMYK" && dstProf == nil && !dstCE.WantICC {
-			return nil, false
+			return nil, false, nil
 		}
 		outColor := make([][]float32, lut.outCh)
 		for c := range lut.outCh {
 			outColor[c] = make([]float32, n)
 		}
 		for i := range n {
+			if i&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+			}
 			var in [4]float64
 			if linkProf.colorSpace == "CMYK" {
 				for c := range 4 {
@@ -249,35 +297,35 @@ func (b builtinCMS) transformWithProfiles(srcCE ColorEncoding, srcProf *iccProfi
 		for e := range numExtra {
 			outPlanes[len(outColor)+e] = append([]float32(nil), planes[extraStart+e]...)
 		}
-		return outPlanes, true
+		return outPlanes, true, nil
 	}
 	if srcProf != nil && srcProf.isDeviceLink {
 		if dstProf != nil {
-			return nil, false
+			return nil, false, nil
 		}
 		return evalDeviceLink(srcProf)
 	}
 	if dstProf != nil && dstProf.isDeviceLink {
 		if srcProf != nil {
 			if srcProf.colorSpace != dstProf.colorSpace {
-				return nil, false
+				return nil, false, nil
 			}
 		} else {
 			switch dstProf.colorSpace {
 			case "CMYK":
 				if len(planes) < 4 {
-					return nil, false
+					return nil, false, nil
 				}
 			case "GRAY":
 				if srcCE.ColorSpace != ColorSpaceGray && numColor != 1 {
-					return nil, false
+					return nil, false, nil
 				}
 			case "RGB ":
 				if srcCE.ColorSpace == ColorSpaceGray {
-					return nil, false
+					return nil, false, nil
 				}
 			default:
-				return nil, false
+				return nil, false, nil
 			}
 		}
 		return evalDeviceLink(dstProf)
@@ -313,8 +361,18 @@ func (b builtinCMS) transformWithProfiles(srcCE ColorEncoding, srcProf *iccProfi
 		inChCount = 4
 	}
 	chunkIn := make([][]float32, inChCount)
+	var tmpBuf [3][]float32
+	for c := range 3 {
+		tmpBuf[c] = make([]float32, chunkSize)
+	}
+	var srcMatCache *mat3
+	var dstMatCache *mat3
 	var outColor [][]float32
+	var chunkOutBuf [][]float32
 	for start := 0; start < n; start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		end := min(start+chunkSize, n)
 		cnt := end - start
 		for c := range inChCount {
@@ -322,12 +380,12 @@ func (b builtinCMS) transformWithProfiles(srcCE ColorEncoding, srcProf *iccProfi
 		}
 		cx, cy, cz := xyzX[:cnt], xyzY[:cnt], xyzZ[:cnt]
 		if srcProf != nil {
-			if !srcProf.toXYZD50WithNits(chunkIn, numColor, intent, srcNits, cx, cy, cz) {
-				return nil, false
+			if !srcProf.toXYZD50WithNitsBuf(chunkIn, numColor, intent, srcNits, cx, cy, cz, &tmpBuf, &srcMatCache) {
+				return nil, false, nil
 			}
 		} else {
-			if !enumPlanesToXYZD50(srcCE, chunkIn, numColor, intent, srcNits, oim, cx, cy, cz) {
-				return nil, false
+			if !enumPlanesToXYZD50Buf(srcCE, chunkIn, numColor, intent, srcNits, oim, cx, cy, cz, &tmpBuf, &srcMatCache) {
+				return nil, false, nil
 			}
 		}
 		if scaleNits != 1.0 {
@@ -345,25 +403,33 @@ func (b builtinCMS) transformWithProfiles(srcCE ColorEncoding, srcProf *iccProfi
 		} else if useBPC {
 			applyBPCXYZD50(cx, cy, cz, srcBP, dstBP)
 		}
+		var dstSlices [][]float32
+		if outColor != nil {
+			for c := range outColor {
+				chunkOutBuf[c] = outColor[c][start:end]
+			}
+			dstSlices = chunkOutBuf
+		}
 		var chunkOut [][]float32
 		var ok bool
 		if dstProf != nil {
-			chunkOut, ok = dstProf.fromXYZD50WithNits(cx, cy, cz, intent, dstNits)
+			chunkOut, ok = dstProf.fromXYZD50WithNitsBuf(cx, cy, cz, intent, dstNits, dstSlices, &dstMatCache)
 		} else {
-			chunkOut, ok = enumPlanesFromXYZD50(dstCE, intent, dstNits, oim, cx, cy, cz)
+			chunkOut, ok = enumPlanesFromXYZD50Buf(dstCE, intent, dstNits, oim, cx, cy, cz, dstSlices, &dstMatCache)
 		}
 		if !ok {
-			return nil, false
+			return nil, false, nil
 		}
 		if start == 0 && end == n {
 			outColor = chunkOut
-		} else {
-			if outColor == nil {
-				outColor = make([][]float32, len(chunkOut))
-				for c := range chunkOut {
-					outColor[c] = make([]float32, n)
-				}
+		} else if outColor == nil {
+			outColor = make([][]float32, len(chunkOut))
+			chunkOutBuf = make([][]float32, len(chunkOut))
+			for c := range chunkOut {
+				outColor[c] = make([]float32, n)
+				copy(outColor[c][start:end], chunkOut[c])
 			}
+		} else if len(dstSlices) != len(chunkOut) || (len(chunkOut) > 0 && &chunkOut[0][0] != &dstSlices[0][0]) {
 			for c := range chunkOut {
 				copy(outColor[c][start:end], chunkOut[c])
 			}
@@ -379,7 +445,7 @@ func (b builtinCMS) transformWithProfiles(srcCE ColorEncoding, srcProf *iccProfi
 	for e := range numExtra {
 		outPlanes[len(outColor)+e] = append([]float32(nil), planes[extraStart+e]...)
 	}
-	return outPlanes, true
+	return outPlanes, true, nil
 }
 
 // parseICCCICPOnly 轻量提取ICC配置中的cicp标签色彩编码而不展开任何CLUT表
@@ -541,6 +607,9 @@ func parseFullICCProfile(raw []byte) *iccProfileParsed {
 		}
 	}
 	prof.mtrc, prof.rgbToXYZD50 = parseICCMatrixTRCBasic(tags, cs, pcs)
+	if prof.mtrc != nil && !prof.mtrc.isGray {
+		prof.xyzD50ToRGB, prof.hasXYZToRGB = mat3Inv(prof.rgbToXYZD50)
+	}
 	if !hasLUT && prof.mtrc == nil && !prof.hasCICP {
 		return nil
 	}
@@ -1204,24 +1273,24 @@ func (p *iccProfileParsed) blackPointYForDir(intent RenderingIntent, isDst bool)
 	return 0
 }
 
-// toXYZD50WithNits 将源ICC设备像素平面转换至CIE XYZ D50连接空间，含cicp HDR标签时优先走精确解析传递函数
-// 入参: planes 输入通道平面切片, numColor 源主色通道数, intent 渲染意图, srcNits 源峰值亮度, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量
+// toXYZD50WithNitsBuf 将源ICC设备像素平面转换至CIE XYZ D50连接空间，复用外部缓冲与矩阵缓存以减少分块堆分配
+// 入参: planes 输入通道平面切片, numColor 源主色通道数, intent 渲染意图, srcNits 源峰值亮度, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量, tmp 可选复用的三通道临时缓冲, matCache 可选枚举源矩阵缓存指针
 // 返回: bool 是否成功完成转换
-func (p *iccProfileParsed) toXYZD50WithNits(planes [][]float32, numColor int, intent RenderingIntent, srcNits float32, xyzX, xyzY, xyzZ []float64) bool {
+func (p *iccProfileParsed) toXYZD50WithNitsBuf(planes [][]float32, numColor int, intent RenderingIntent, srcNits float32, xyzX, xyzY, xyzZ []float64, tmp *[3][]float32, matCache **mat3) bool {
 	if p.hasCICP && (numColor == 3 || numColor == 1) && (isHDRTransfer(p.cicpCE) || (p.mtrc == nil && pickICCLUT(p.a2b, intent) == nil)) {
-		return enumPlanesToXYZD50(p.cicpCE, planes, numColor, intent, srcNits, defaultOpsinInverseMatrix, xyzX, xyzY, xyzZ)
+		return enumPlanesToXYZD50Buf(p.cicpCE, planes, numColor, intent, srcNits, defaultOpsinInverseMatrix, xyzX, xyzY, xyzZ, tmp, matCache)
 	}
 	return p.toXYZD50(planes, numColor, intent, xyzX, xyzY, xyzZ)
 }
 
-// fromXYZD50WithNits 将CIE XYZ D50连接空间像素转换至目标ICC设备色彩空间平面，含cicp HDR标签时优先走精确解析传递函数
-// 入参: xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量, intent 渲染意图, dstNits 目标峰值亮度
+// fromXYZD50WithNitsBuf 将CIE XYZ D50连接空间像素转换至目标ICC设备色彩空间平面，优先原地写入dst并复用矩阵缓存
+// 入参: xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量, intent 渲染意图, dstNits 目标峰值亮度, dst 可选目标输出切片, matCache 可选枚举目标矩阵缓存指针
 // 返回: [][]float32 目标设备色彩通道平面, bool 是否成功完成转换
-func (p *iccProfileParsed) fromXYZD50WithNits(xyzX, xyzY, xyzZ []float64, intent RenderingIntent, dstNits float32) ([][]float32, bool) {
+func (p *iccProfileParsed) fromXYZD50WithNitsBuf(xyzX, xyzY, xyzZ []float64, intent RenderingIntent, dstNits float32, dst [][]float32, matCache **mat3) ([][]float32, bool) {
 	if p.hasCICP && (isHDRTransfer(p.cicpCE) || (p.mtrc == nil && pickICCLUT(p.b2a, intent) == nil)) {
-		return enumPlanesFromXYZD50(p.cicpCE, intent, dstNits, defaultOpsinInverseMatrix, xyzX, xyzY, xyzZ)
+		return enumPlanesFromXYZD50Buf(p.cicpCE, intent, dstNits, defaultOpsinInverseMatrix, xyzX, xyzY, xyzZ, dst, matCache)
 	}
-	return p.fromXYZD50(xyzX, xyzY, xyzZ, intent)
+	return p.fromXYZD50Buf(xyzX, xyzY, xyzZ, intent, dst)
 }
 
 // toXYZD50 将源ICC设备像素平面转换至CIE XYZ D50连接空间
@@ -1306,12 +1375,31 @@ func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent Ren
 	return true
 }
 
-// fromXYZD50 将CIE XYZ D50连接空间像素转换至目标ICC设备色彩空间平面
-// 入参: xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量, intent 渲染意图
+// fromXYZD50Buf 将CIE XYZ D50连接空间像素转换至目标ICC设备色彩空间平面并优先写入dst复用切片
+// 入参: xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量, intent 渲染意图, dst 可选目标输出切片
 // 返回: [][]float32 目标设备色彩通道平面, bool 是否成功完成转换
-func (p *iccProfileParsed) fromXYZD50(xyzX, xyzY, xyzZ []float64, intent RenderingIntent) ([][]float32, bool) {
+func (p *iccProfileParsed) fromXYZD50Buf(xyzX, xyzY, xyzZ []float64, intent RenderingIntent, dst [][]float32) ([][]float32, bool) {
 	n := len(xyzX)
 	p.applyAbsIntentDst(intent, xyzX, xyzY, xyzZ)
+	allocOut := func(ch int) [][]float32 {
+		if len(dst) == ch {
+			ok := true
+			for c := range ch {
+				if len(dst[c]) < n {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return dst
+			}
+		}
+		out := make([][]float32, ch)
+		for c := range ch {
+			out[c] = make([]float32, n)
+		}
+		return out
+	}
 	lut := pickICCLUT(p.b2a, intent)
 	if (intent == IntentRelative || intent == IntentAbsolute) && p.b2a[1] == nil && p.mtrc != nil {
 		lut = nil
@@ -1319,10 +1407,7 @@ func (p *iccProfileParsed) fromXYZD50(xyzX, xyzY, xyzZ []float64, intent Renderi
 	if lut != nil && lut.inCh == 3 {
 		outCh := lut.outCh
 		if p.colorSpace == "CMYK" && outCh == 4 {
-			out := make([][]float32, 4)
-			for c := range 4 {
-				out[c] = make([]float32, n)
-			}
+			out := allocOut(4)
 			for i := range n {
 				in := xyzD50ToICCPCS(xyzX[i], xyzY[i], xyzZ[i], lut.pcs, lut.kind)
 				res := lut.eval(in)
@@ -1333,10 +1418,7 @@ func (p *iccProfileParsed) fromXYZD50(xyzX, xyzY, xyzZ []float64, intent Renderi
 			return out, true
 		}
 		if (p.colorSpace == "GRAY" && outCh == 1) || (p.colorSpace == "RGB " && outCh == 3) {
-			out := make([][]float32, outCh)
-			for c := range outCh {
-				out[c] = make([]float32, n)
-			}
+			out := allocOut(outCh)
 			for i := range n {
 				in := xyzD50ToICCPCS(xyzX[i], xyzY[i], xyzZ[i], lut.pcs, lut.kind)
 				res := lut.eval(in)
@@ -1351,26 +1433,26 @@ func (p *iccProfileParsed) fromXYZD50(xyzX, xyzY, xyzZ []float64, intent Renderi
 		return nil, false
 	}
 	if p.mtrc.isGray {
-		out := make([]float32, n)
+		out := allocOut(1)
+		g := out[0]
 		for i := range n {
-			out[i] = float32(p.mtrc.trc[0].fromLinear(xyzY[i]))
+			g[i] = float32(p.mtrc.trc[0].fromLinear(xyzY[i]))
 		}
-		return [][]float32{out}, true
+		return out, true
 	}
-	fromXYZD50Mat, ok := mat3Inv(p.rgbToXYZD50)
-	if !ok {
+	if !p.hasXYZToRGB {
 		return nil, false
 	}
-	r := make([]float32, n)
-	g := make([]float32, n)
-	b := make([]float32, n)
+	out := allocOut(3)
+	r, g, b := out[0], out[1], out[2]
+	fromXYZD50Mat := p.xyzD50ToRGB
 	for i := range n {
 		lr, lg, lb := mat3Vec(fromXYZD50Mat, xyzX[i], xyzY[i], xyzZ[i])
 		r[i] = float32(p.mtrc.trc[0].fromLinear(lr))
 		g[i] = float32(p.mtrc.trc[1].fromLinear(lg))
 		b[i] = float32(p.mtrc.trc[2].fromLinear(lb))
 	}
-	return [][]float32{r, g, b}, true
+	return out, true
 }
 
 // mediaWhiteXYZ 读取绝对色度意图回退所需的媒体白点XYZ坐标
@@ -1554,10 +1636,10 @@ func xyzD50ToCIELab(x, y, z float64) (float64, float64, float64) {
 	return 116.0*fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)
 }
 
-// enumPlanesToXYZD50 将枚举ColorEncoding像素平面经EOTF与色度适配转换至CIE XYZ D50（绝对意图下输出绝对XYZ）
-// 入参: ce 源枚举色彩编码, planes 输入通道平面切片, numColor 源主色通道数, intent 渲染意图, srcNits 源峰值亮度, oim XYB Opsin逆矩阵, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量
+// enumPlanesToXYZD50Buf 将枚举ColorEncoding像素平面经EOTF与色度适配转换至CIE XYZ D50并复用外部临时缓冲与矩阵缓存
+// 入参: ce 源枚举色彩编码, planes 输入通道平面切片, numColor 源主色通道数, intent 渲染意图, srcNits 源峰值亮度, oim XYB Opsin逆矩阵, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量, tmp 可选复用的三通道临时缓冲, matCache 可选转换矩阵缓存指针
 // 返回: bool 是否成功完成转换
-func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, intent RenderingIntent, srcNits float32, oim OpsinInverseMatrix, xyzX, xyzY, xyzZ []float64) bool {
+func enumPlanesToXYZD50Buf(ce ColorEncoding, planes [][]float32, numColor int, intent RenderingIntent, srcNits float32, oim OpsinInverseMatrix, xyzX, xyzY, xyzZ []float64, tmp *[3][]float32, matCache **mat3) bool {
 	if !ce.WantICC && (ce.ColorSpace == ColorSpaceRGB || ce.ColorSpace == ColorSpaceGray) {
 		if ce.WhitePoint == 0 {
 			ce.WhitePoint = WhitePointD65
@@ -1571,7 +1653,12 @@ func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, inte
 	}
 	n := len(xyzX)
 	if ce.ColorSpace != ColorSpaceXYB && (ce.ColorSpace == ColorSpaceGray || numColor == 1) {
-		r := make([]float32, n)
+		var r []float32
+		if tmp != nil && len(tmp[0]) >= n {
+			r = tmp[0][:n]
+		} else {
+			r = make([]float32, n)
+		}
 		copy(r, planes[0])
 		applyTransferEOTF(r, nil, nil, ce, srcNits)
 		tx, ty, tz := iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2]
@@ -1589,18 +1676,15 @@ func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, inte
 	if ce.ColorSpace == ColorSpaceXYB && numColor != 3 {
 		return false
 	}
-	r := make([]float32, n)
-	g := make([]float32, n)
-	b := make([]float32, n)
-	if numColor == 1 {
-		copy(r, planes[0])
-		copy(g, planes[0])
-		copy(b, planes[0])
+	var r, g, b []float32
+	if tmp != nil && len(tmp[0]) >= n && len(tmp[1]) >= n && len(tmp[2]) >= n {
+		r, g, b = tmp[0][:n], tmp[1][:n], tmp[2][:n]
 	} else {
-		copy(r, planes[0])
-		copy(g, planes[1])
-		copy(b, planes[2])
+		r, g, b = make([]float32, n), make([]float32, n), make([]float32, n)
 	}
+	copy(r, planes[0])
+	copy(g, planes[1])
+	copy(b, planes[2])
 	if ce.ColorSpace == ColorSpaceXYB {
 		if oim == (OpsinInverseMatrix{}) {
 			oim = defaultOpsinInverseMatrix
@@ -1612,28 +1696,24 @@ func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, inte
 	} else {
 		applyTransferEOTF(r, g, b, ce, srcNits)
 	}
-	wx, wy, wz := xyToXYZ(whitePointXY(ce))
-	if numColor == 1 {
-		tx, ty, tz := iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2]
-		if intent == IntentAbsolute {
-			tx, ty, tz = wx, wy, wz
+	var m mat3
+	if matCache != nil && *matCache != nil {
+		m = **matCache
+	} else {
+		rgbXYZ, ok := rgbToXYZMatrix(ce)
+		if !ok {
+			return false
 		}
-		for i := range n {
-			lv := float64(r[i])
-			xyzX[i] = lv * tx
-			xyzY[i] = lv * ty
-			xyzZ[i] = lv * tz
+		m = rgbXYZ
+		if intent != IntentAbsolute {
+			wx, wy, wz := xyToXYZ(whitePointXY(ce))
+			adapt := bradfordAdaptXYZ(wx, wy, wz, iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2])
+			m = mat3Mul(adapt, rgbXYZ)
 		}
-		return true
-	}
-	rgbXYZ, ok := rgbToXYZMatrix(ce)
-	if !ok {
-		return false
-	}
-	m := rgbXYZ
-	if intent != IntentAbsolute {
-		adapt := bradfordAdaptXYZ(wx, wy, wz, iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2])
-		m = mat3Mul(adapt, rgbXYZ)
+		if matCache != nil {
+			mc := m
+			*matCache = &mc
+		}
 	}
 	for i := range n {
 		xyzX[i], xyzY[i], xyzZ[i] = mat3Vec(m, float64(r[i]), float64(g[i]), float64(b[i]))
@@ -1641,10 +1721,10 @@ func enumPlanesToXYZD50(ce ColorEncoding, planes [][]float32, numColor int, inte
 	return true
 }
 
-// enumPlanesFromXYZD50 将CIE XYZ D50坐标经色度适配与OETF转换至枚举ColorEncoding像素平面
-// 入参: ce 目标枚举色彩编码, intent 渲染意图, dstNits 目标峰值亮度, oim XYB Opsin逆矩阵, xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量
+// enumPlanesFromXYZD50Buf 将CIE XYZ D50坐标经色度适配与OETF转换至枚举ColorEncoding像素平面并优先写入dst复用切片
+// 入参: ce 目标枚举色彩编码, intent 渲染意图, dstNits 目标峰值亮度, oim XYB Opsin逆矩阵, xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量, dst 可选目标输出切片, matCache 可选逆矩阵缓存指针
 // 返回: [][]float32 转换后的目标色彩通道平面, bool 是否成功完成转换
-func enumPlanesFromXYZD50(ce ColorEncoding, intent RenderingIntent, dstNits float32, oim OpsinInverseMatrix, xyzX, xyzY, xyzZ []float64) ([][]float32, bool) {
+func enumPlanesFromXYZD50Buf(ce ColorEncoding, intent RenderingIntent, dstNits float32, oim OpsinInverseMatrix, xyzX, xyzY, xyzZ []float64, dst [][]float32, matCache **mat3) ([][]float32, bool) {
 	if !ce.WantICC && (ce.ColorSpace == ColorSpaceRGB || ce.ColorSpace == ColorSpaceGray) {
 		if ce.WhitePoint == 0 {
 			ce.WhitePoint = WhitePointD65
@@ -1657,24 +1737,52 @@ func enumPlanesFromXYZD50(ce ColorEncoding, intent RenderingIntent, dstNits floa
 		}
 	}
 	n := len(xyzX)
+	allocOut := func(ch int) [][]float32 {
+		if len(dst) == ch {
+			ok := true
+			for c := range ch {
+				if len(dst[c]) < n {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				return dst
+			}
+		}
+		out := make([][]float32, ch)
+		for c := range ch {
+			out[c] = make([]float32, n)
+		}
+		return out
+	}
 	if ce.ColorSpace == ColorSpaceGray {
-		g := make([]float32, n)
+		out := allocOut(1)
+		g := out[0]
 		for i := range n {
 			g[i] = float32(xyzY[i])
 		}
 		applyTransferOETF(g, nil, nil, ce, dstNits)
-		return [][]float32{g}, true
+		return out, true
 	}
 	if ce.ColorSpace == ColorSpaceXYB {
-		toLinMat := xyzD50ToSRGBMat
-		if intent == IntentAbsolute {
-			if invAbs, ok := mat3Inv(srgbToXYZMat); ok {
-				toLinMat = invAbs
+		var toLinMat mat3
+		if matCache != nil && *matCache != nil {
+			toLinMat = **matCache
+		} else {
+			toLinMat = xyzD50ToSRGBMat
+			if intent == IntentAbsolute {
+				if invAbs, ok := mat3Inv(srgbToXYZMat); ok {
+					toLinMat = invAbs
+				}
+			}
+			if matCache != nil {
+				mc := toLinMat
+				*matCache = &mc
 			}
 		}
-		r := make([]float32, n)
-		g := make([]float32, n)
-		b := make([]float32, n)
+		out := allocOut(3)
+		r, g, b := out[0], out[1], out[2]
 		for i := range n {
 			lr, lg, lb := mat3Vec(toLinMat, xyzX[i], xyzY[i], xyzZ[i])
 			r[i], g[i], b[i] = float32(lr), float32(lg), float32(lb)
@@ -1684,29 +1792,41 @@ func enumPlanesFromXYZD50(ce ColorEncoding, intent RenderingIntent, dstNits floa
 		}
 		xp, yp, bp := linearSRGBToXYB(r, g, b, oim, dstNits)
 		scaleXYBPlanes(xp, yp, bp)
-		return [][]float32{xp, yp, bp}, true
+		copy(r, xp)
+		copy(g, yp)
+		copy(b, bp)
+		return out, true
 	}
-	rgbXYZ, ok := rgbToXYZMatrix(ce)
-	if !ok {
-		return nil, false
+	var fromMat mat3
+	if matCache != nil && *matCache != nil {
+		fromMat = **matCache
+	} else {
+		rgbXYZ, ok := rgbToXYZMatrix(ce)
+		if !ok {
+			return nil, false
+		}
+		m := rgbXYZ
+		if intent != IntentAbsolute {
+			wx, wy, wz := xyToXYZ(whitePointXY(ce))
+			adapt := bradfordAdaptXYZ(wx, wy, wz, iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2])
+			m = mat3Mul(adapt, rgbXYZ)
+		}
+		invM, ok := mat3Inv(m)
+		if !ok {
+			return nil, false
+		}
+		fromMat = invM
+		if matCache != nil {
+			mc := fromMat
+			*matCache = &mc
+		}
 	}
-	m := rgbXYZ
-	if intent != IntentAbsolute {
-		wx, wy, wz := xyToXYZ(whitePointXY(ce))
-		adapt := bradfordAdaptXYZ(wx, wy, wz, iccD50WhiteXYZ[0], iccD50WhiteXYZ[1], iccD50WhiteXYZ[2])
-		m = mat3Mul(adapt, rgbXYZ)
-	}
-	fromMat, ok := mat3Inv(m)
-	if !ok {
-		return nil, false
-	}
-	r := make([]float32, n)
-	g := make([]float32, n)
-	b := make([]float32, n)
+	out := allocOut(3)
+	r, g, b := out[0], out[1], out[2]
 	for i := range n {
 		lr, lg, lb := mat3Vec(fromMat, xyzX[i], xyzY[i], xyzZ[i])
 		r[i], g[i], b[i] = float32(lr), float32(lg), float32(lb)
 	}
 	applyTransferOETF(r, g, b, ce, dstNits)
-	return [][]float32{r, g, b}, true
+	return out, true
 }

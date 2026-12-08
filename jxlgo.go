@@ -16,9 +16,14 @@
 package jxlgo
 
 import (
+	"context"
 	"encoding/binary"
 	"image"
+	"strings"
 )
+
+// LimitsUnlimited 表示显式关闭对应Limits字段的资源上限校验
+const LimitsUnlimited = ^uint64(0)
 
 const (
 	// FormatUnknown 表示未知封装格式
@@ -247,6 +252,21 @@ const (
 	StreamComplete
 )
 
+const (
+	// ProgressiveDefault 表示默认渐进输出模式（帧内四分位里程碑）
+	ProgressiveDefault ProgressiveDetail = iota
+	// ProgressiveFrameOnly 表示仅输出完整帧并关闭帧内渐进事件
+	ProgressiveFrameOnly
+	// ProgressiveDC 表示在DC低频或LF帧就绪时输出渐进事件
+	ProgressiveDC
+	// ProgressivePass 表示在每个频谱Pass完成时输出渐进事件
+	ProgressivePass
+	// ProgressiveMilestone 表示在分组解码四分位里程碑输出渐进事件
+	ProgressiveMilestone
+	// ProgressiveGroup 表示在每个高频分组完成后输出渐进事件
+	ProgressiveGroup
+)
+
 // Format 表示JXL封装格式
 type Format uint8
 
@@ -297,6 +317,9 @@ type PixelLayout uint8
 
 // StreamStatus 表示增量推送流式解码器的当前状态
 type StreamStatus uint8
+
+// ProgressiveDetail 表示PushDecoder帧内渐进预览事件的推送粒度
+type ProgressiveDetail uint8
 
 // XYChromaticity 表示CIE xy色度坐标
 type XYChromaticity struct {
@@ -458,12 +481,27 @@ type GainMapMetadata struct {
 	AltOffset            [3]float64
 }
 
-// ColorManagementSystem 定义外部或内置色彩管理系统转换Interface，用于处理CLUT或CMYK等复杂ICC配置
+// CMSTransformRequest 描述色彩管理系统单次转换请求的色彩配置、亮度标尺与像素平面
+// SrcColorEncoding与SrcICC描述源色彩空间，DstColorEncoding与DstICC描述目标色彩空间，Planes为通道平面切片（前NumColor个为主色通道；CMYK源或目标固定采用反转油墨量[1-C,1-M,1-Y,1-K]，此时CMYK源NumColor仍为3且Planes[3]为K通道，CMYK目标返回4+剩余扩展通道）
+// DstICC非空时DstColorEncoding.RenderingIntent控制渲染意图，SrcNits与DstNits指定源与目标峰值亮度（零值按色彩空间默认推导），OpsinInverseMatrix用于XYB空间转换
+type CMSTransformRequest struct {
+	SrcColorEncoding   ColorEncoding
+	SrcICC             []byte
+	DstColorEncoding   ColorEncoding
+	DstICC             []byte
+	Planes             [][]float32
+	NumColor           int
+	SrcNits            float32
+	DstNits            float32
+	OpsinInverseMatrix OpsinInverseMatrix
+}
+
+// ColorManagementSystem 定义外部或内置色彩管理系统转换Interface，用于处理CLUT、CMYK、CICP与HDR等复杂色彩转换
 type ColorManagementSystem interface {
-	// Transform 将输入通道平面（前numColor个为主色通道）从源色彩配置转换至目标色彩配置
-	// 入参: srcCE 源色彩编码, srcICC 源ICC配置字节, dstCE 目标色彩编码, dstICC 目标ICC配置字节, planes 输入通道平面切片, numColor 源主色通道数
-	// 返回: [][]float32 转换后的通道平面切片, bool 是否成功完成色彩转换
-	Transform(srcCE ColorEncoding, srcICC []byte, dstCE ColorEncoding, dstICC []byte, planes [][]float32, numColor int) ([][]float32, bool)
+	// Transform 按请求配置将输入通道平面从源色彩空间转换至目标色彩空间
+	// 入参: ctx 用于取消控制的Context, req 色彩转换请求参数
+	// 返回: [][]float32 转换后的通道平面切片, error 取消、配置不支持或转换失败时返回错误
+	Transform(ctx context.Context, req CMSTransformRequest) ([][]float32, error)
 }
 
 // Info 描述JXL文件或码流的完整元信息
@@ -529,7 +567,7 @@ type FrameInfo struct {
 	Passes         PassesInfo
 }
 
-// Limits 限制单次操作可消耗的输入字节、像素数与工作内存，零值表示不额外设限
+// Limits 限制单次操作可消耗的输入字节、像素数与工作内存，零值字段自动采用DefaultLimits安全默认上限，显式不限可使用LimitsUnlimited
 // MaxInputBytes限制压缩输入字节数，MaxPixels限制解码或编码像素总数，MaxMemoryBytes限制工作内存与容器解压载荷字节上限
 type Limits struct {
 	MaxInputBytes  uint64
@@ -547,7 +585,7 @@ type Diagnostic struct {
 // DecodeOptions 指定解码并发、方向、色彩与资源上限配置
 // Workers限制并发Goroutine数量（零值自动按GOMAXPROCS选择），Limits指定输入、像素与内存上限，KeepOrientation为真时保留原始编码方向不旋转翻转
 // SkipPreview为真时跳过内嵌预览帧解码，RenderSpotColor为真时将专色通道叠加合成至主画面，Uncoalesced为真时输出未合成的原始图层或帧
-// UnpremultiplyAlpha为真时将预乘Alpha色彩还原为非预乘Alpha，AllowPartialFiles为真时允许容错解码截断或不完整码流，StrictLevel为真时按ISO/IEC 18181-3严格校验Level 5/10上限，MaxPasses限制渐进帧最多解码Pass数，Downsampling按目标下采样倍率（2、4或8）提前停止解码，ProgressiveDetail控制PushDecoder渐进事件精细度（0默认里程碑、1仅帧级、2至5递增至分组级），Crop在输出坐标系下指定非空裁剪区域以启用局部ROI解码
+// UnpremultiplyAlpha为真时将预乘Alpha色彩还原为非预乘Alpha，AllowPartialFiles为真时允许容错解码截断或不完整码流，StrictLevel为真时按ISO/IEC 18181-3严格校验Level 5/10上限，MaxPasses限制渐进帧最多解码Pass数，Downsampling按目标下采样倍率（2、4或8）提前停止高频Pass但仍输出原图尺寸（如需输出缩小尺寸请使用Decoder.DecodeReduced或Decoder.DecodeSize），ProgressiveDetail控制PushDecoder渐进事件粒度，Crop在输出坐标系下指定非空裁剪区域以启用局部ROI解码
 // OutputColorEncoding、OutputICCProfile、DisplayNits与CMS控制目标色彩空间转换、目标ICC输出、HDR色调映射及外部色彩管理系统，Warning接收非致命诊断回调
 type DecodeOptions struct {
 	Workers             int
@@ -561,7 +599,7 @@ type DecodeOptions struct {
 	StrictLevel         bool
 	MaxPasses           int
 	Downsampling        uint32
-	ProgressiveDetail   int
+	ProgressiveDetail   ProgressiveDetail
 	Crop                image.Rectangle
 	OutputColorEncoding *ColorEncoding
 	OutputICCProfile    []byte
@@ -594,12 +632,12 @@ type PatchSpec struct {
 	Placements []PatchPlacement
 }
 
-// EncodeOptions 指定图像编码模式、质量、封装格式与元数据配置
-// Format选择裸码流或容器封装（携带元数据或特定选项时自动封装为容器），Lossless、Modular、ModularXYB与ChromaSubsampling控制无损、Modular及色彩编码模式
+// EncodeOptions 指定图像编码模式、质量、封装格式与元数据配置，零值默认采用有损VarDCT编码（Distance=1.0），需无损编码请将Lossless设为true
+// Format选择裸码流或容器封装（零值FormatUnknown按元数据与档次自动决定，显式指定FormatCodestream但携带仅容器支持字段时返回错误），Lossless、Modular、ModularXYB与ChromaSubsampling控制无损、Modular及色彩编码模式
 // Distance、AlphaDistance、ECDistance、Quality、Effort与DecodingSpeed调节压缩质量、算力与解码速度档位，Progressive、ProgressiveAC、QProgressiveAC、ProgressiveDC、UseLFFrame、CenterFirst与CenterPoint控制渐进解码与中心优先顺序
-// GroupSize、GroupSizeShift、Upsampling、ECUpsampling、AlreadyDownsampled、UpsamplingMode与UpsamplingWeights设置分组与上采样，DiscardInvisible与PremultiplyAlpha控制透明通道预处理
+// GroupSize（0默认256，支持128、256、512、1024）、Upsampling、ECUpsampling、AlreadyDownsampled、UpsamplingMode与UpsamplingWeights设置分组与上采样，DiscardInvisible与PremultiplyAlpha控制透明通道预处理
 // BitDepth、Orientation、IntrinsicWidth与IntrinsicHeight指定位深、显示方向与固有尺寸，ColorEncoding、ICCProfile、ToneMapping、OpsinInverseMatrix、RestorationFilter、Preview、Splines、Patches、PhotonNoiseISO与NoiseLUT配置色彩、滤波与合成特性
-// Level、Exif、Exifs、ExifTIFFOffset、ExifTIFFOffsets、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、BrotliEffort、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，Workers与Limits限制并发和资源上限
+// Level、Exif、Exifs、ExifTIFFOffset、ExifTIFFOffsets、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、BrotliEffort、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，MaxOutputBytes限制输出总字节上限（超限时提前终止并返回ErrLimit），Workers与Limits限制并发和资源上限
 type EncodeOptions struct {
 	Format                Format
 	Lossless              bool
@@ -617,7 +655,6 @@ type EncodeOptions struct {
 	QProgressiveAC        bool
 	ProgressiveDC         uint8
 	GroupSize             int
-	GroupSizeShift        int
 	Upsampling            uint32
 	ECUpsampling          []uint32
 	AlreadyDownsampled    bool
@@ -655,6 +692,7 @@ type EncodeOptions struct {
 	ExtraBoxes            []Box
 	IncludeIndex          bool
 	PartialCodestreamSize int
+	MaxOutputBytes        uint64
 	Workers               int
 	Limits                Limits
 }
@@ -732,4 +770,506 @@ type GainMapEncodeOptions struct {
 	AltHeadroom       float64
 	Distance          float32
 	Lossless          bool
+}
+
+// ColorConvertOptions 指定已有Raster执行独立色彩空间转换、ICC应用与HDR色调映射的配置
+// OutputColorEncoding指定目标枚举色彩空间，OutputICCProfile指定目标ICC配置文件，DisplayNits指定目标显示峰值亮度（尼特），CMS指定外部色彩管理系统（nil时默认使用内置CMS）
+// UnpremultiplyAlpha为真时解预乘Alpha通道，RenderSpotColor为真时先叠加专色通道，Limits限制转换过程中的工作内存与像素上限
+type ColorConvertOptions struct {
+	OutputColorEncoding *ColorEncoding
+	OutputICCProfile    []byte
+	DisplayNits         float32
+	CMS                 ColorManagementSystem
+	UnpremultiplyAlpha  bool
+	RenderSpotColor     bool
+	Limits              Limits
+}
+
+// DisplayOptions 指定将原生Raster渲染为标准image.Image显示图像的配置
+// ApplyICC为真时将内嵌ICC或广色域光栅转换至标准sRGB显示空间，OutputColorEncoding与OutputICCProfile可显式覆写目标色彩空间
+// DisplayNits控制HDR到目标显示亮度的色调映射，RenderSpotColor叠加专色通道，UnpremultiplyAlpha控制输出非预乘Alpha，CMS指定色彩管理系统，Limits限制显示转换内存上限
+type DisplayOptions struct {
+	ApplyICC            bool
+	OutputColorEncoding *ColorEncoding
+	OutputICCProfile    []byte
+	DisplayNits         float32
+	RenderSpotColor     bool
+	UnpremultiplyAlpha  bool
+	CMS                 ColorManagementSystem
+	Limits              Limits
+}
+
+// GainMapApplyOptions 指定应用ISO/IEC 21496-1增益图合成HDR光栅时的替代色彩与CMS配置
+// AltColorEncoding与AltICC指定增益图目标替代色彩编码与替代ICC，CMS指定色彩管理系统（nil时默认使用内置CMS），Limits限制合成过程工作内存上限
+type GainMapApplyOptions struct {
+	AltColorEncoding *ColorEncoding
+	AltICC           []byte
+	CMS              ColorManagementSystem
+	Limits           Limits
+}
+
+// ColorEncodingSRGB 返回标准sRGB色彩编码（D65白点、sRGB原色、sRGB传递函数、相对色度意图）
+// 返回: ColorEncoding 标准sRGB色彩编码
+func ColorEncodingSRGB() ColorEncoding {
+	return ColorEncoding{
+		ColorSpace:       ColorSpaceRGB,
+		WhitePoint:       WhitePointD65,
+		Primaries:        PrimariesSRGB,
+		TransferFunction: TransferSRGB,
+		RenderingIntent:  IntentRelative,
+	}
+}
+
+// ColorEncodingLinearSRGB 返回线性sRGB色彩编码（D65白点、sRGB原色、线性传递函数、相对色度意图）
+// 返回: ColorEncoding 线性sRGB色彩编码
+func ColorEncodingLinearSRGB() ColorEncoding {
+	return ColorEncoding{
+		ColorSpace:       ColorSpaceRGB,
+		WhitePoint:       WhitePointD65,
+		Primaries:        PrimariesSRGB,
+		TransferFunction: TransferLinear,
+		RenderingIntent:  IntentRelative,
+	}
+}
+
+// ColorEncodingDisplayP3 返回标准Display P3色彩编码（D65白点、P3原色、sRGB传递函数、相对色度意图）
+// 返回: ColorEncoding Display P3色彩编码
+func ColorEncodingDisplayP3() ColorEncoding {
+	return ColorEncoding{
+		ColorSpace:       ColorSpaceRGB,
+		WhitePoint:       WhitePointD65,
+		Primaries:        PrimariesP3,
+		TransferFunction: TransferSRGB,
+		RenderingIntent:  IntentRelative,
+	}
+}
+
+// ColorEncodingBT2100PQ 返回标准Rec.2100 PQ HDR色彩编码（D65白点、BT.2100原色、PQ传递函数、相对色度意图）
+// 返回: ColorEncoding Rec.2100 PQ色彩编码
+func ColorEncodingBT2100PQ() ColorEncoding {
+	return ColorEncoding{
+		ColorSpace:       ColorSpaceRGB,
+		WhitePoint:       WhitePointD65,
+		Primaries:        PrimariesBT2100,
+		TransferFunction: TransferPQ,
+		RenderingIntent:  IntentRelative,
+	}
+}
+
+// ColorEncodingBT2100HLG 返回标准Rec.2100 HLG HDR色彩编码（D65白点、BT.2100原色、HLG传递函数、相对色度意图）
+// 返回: ColorEncoding Rec.2100 HLG色彩编码
+func ColorEncodingBT2100HLG() ColorEncoding {
+	return ColorEncoding{
+		ColorSpace:       ColorSpaceRGB,
+		WhitePoint:       WhitePointD65,
+		Primaries:        PrimariesBT2100,
+		TransferFunction: TransferHLG,
+		RenderingIntent:  IntentRelative,
+	}
+}
+
+// ColorEncodingGraySRGB 返回标准sRGB灰度色彩编码（D65白点、sRGB传递函数、相对色度意图）
+// 返回: ColorEncoding sRGB灰度色彩编码
+func ColorEncodingGraySRGB() ColorEncoding {
+	return ColorEncoding{
+		ColorSpace:       ColorSpaceGray,
+		WhitePoint:       WhitePointD65,
+		TransferFunction: TransferSRGB,
+		RenderingIntent:  IntentRelative,
+	}
+}
+
+// Bounds 返回Info描述的逻辑显示图像边界矩形
+// 返回: image.Rectangle 图像边界矩形
+func (i Info) Bounds() image.Rectangle {
+	if i.Width <= 0 || i.Height <= 0 {
+		return image.Rectangle{}
+	}
+	return image.Rect(0, 0, i.Width, i.Height)
+}
+
+// Clone 返回Info的深拷贝副本，避免调用方修改底层切片影响原对象
+// 返回: Info 深拷贝后的元信息副本
+func (i Info) Clone() Info {
+	return cloneInfo(i)
+}
+
+// Clone 返回Frame的深拷贝副本，包含光栅与单帧编码配置副本
+// 返回: Frame 深拷贝后的帧结构
+func (f Frame) Clone() Frame {
+	out := f
+	if f.Raster != nil {
+		out.Raster = f.Raster.Clone()
+	}
+	if len(f.ECBlend) > 0 {
+		out.ECBlend = append([]BlendingInfo(nil), f.ECBlend...)
+	}
+	if f.Options != nil {
+		optCopy := cloneEncodeOptions(*f.Options)
+		out.Options = &optCopy
+	}
+	return out
+}
+
+// String 返回Format枚举的可读名称
+// 返回: string 格式名称
+func (f Format) String() string {
+	switch f {
+	case FormatUnknown:
+		return "Unknown"
+	case FormatCodestream:
+		return "Codestream"
+	case FormatContainer:
+		return "Container"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回ColorSpace枚举的可读名称
+// 返回: string 色彩空间名称
+func (c ColorSpace) String() string {
+	switch c {
+	case ColorSpaceRGB:
+		return "RGB"
+	case ColorSpaceGray:
+		return "Gray"
+	case ColorSpaceXYB:
+		return "XYB"
+	case ColorSpaceUnknown:
+		return "Unknown"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回WhitePoint枚举的可读名称
+// 返回: string 白点名称
+func (w WhitePoint) String() string {
+	switch w {
+	case WhitePointD65:
+		return "D65"
+	case WhitePointCustom:
+		return "Custom"
+	case WhitePointE:
+		return "E"
+	case WhitePointDCI:
+		return "DCI"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回Primaries枚举的可读名称
+// 返回: string 原色名称
+func (p Primaries) String() string {
+	switch p {
+	case PrimariesSRGB:
+		return "sRGB"
+	case PrimariesCustom:
+		return "Custom"
+	case PrimariesBT2100:
+		return "BT2100"
+	case PrimariesP3:
+		return "P3"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回TransferFunction枚举的可读名称
+// 返回: string 传递函数名称
+func (t TransferFunction) String() string {
+	switch t {
+	case Transfer709:
+		return "BT709"
+	case TransferUnknown:
+		return "Unknown"
+	case TransferLinear:
+		return "Linear"
+	case TransferSRGB:
+		return "sRGB"
+	case TransferPQ:
+		return "PQ"
+	case TransferDCI:
+		return "DCI"
+	case TransferHLG:
+		return "HLG"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回RenderingIntent枚举的可读名称
+// 返回: string 渲染意图名称
+func (r RenderingIntent) String() string {
+	switch r {
+	case IntentPerceptual:
+		return "Perceptual"
+	case IntentRelative:
+		return "Relative"
+	case IntentSaturation:
+		return "Saturation"
+	case IntentAbsolute:
+		return "Absolute"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回ExtraChannelType枚举的可读名称
+// 返回: string 扩展通道类型名称
+func (e ExtraChannelType) String() string {
+	switch e {
+	case ExtraChannelAlpha:
+		return "Alpha"
+	case ExtraChannelDepth:
+		return "Depth"
+	case ExtraChannelSpotColor:
+		return "SpotColor"
+	case ExtraChannelSelectionMask:
+		return "SelectionMask"
+	case ExtraChannelBlack:
+		return "Black"
+	case ExtraChannelCFA:
+		return "CFA"
+	case ExtraChannelThermal:
+		return "Thermal"
+	case ExtraChannelNonOptional:
+		return "NonOptional"
+	case ExtraChannelOptional:
+		return "Optional"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回Orientation枚举的可读名称
+// 返回: string 图像方向名称
+func (o Orientation) String() string {
+	switch o {
+	case OrientationIdentity:
+		return "Identity"
+	case OrientationFlipHorizontal:
+		return "FlipHorizontal"
+	case OrientationRotate180:
+		return "Rotate180"
+	case OrientationFlipVertical:
+		return "FlipVertical"
+	case OrientationTranspose:
+		return "Transpose"
+	case OrientationRotate90CW:
+		return "Rotate90CW"
+	case OrientationAntiTranspose:
+		return "AntiTranspose"
+	case OrientationRotate90CCW:
+		return "Rotate90CCW"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回FrameType枚举的可读名称
+// 返回: string 帧类型名称
+func (f FrameType) String() string {
+	switch f {
+	case FrameRegular:
+		return "Regular"
+	case FrameLF:
+		return "LF"
+	case FrameReferenceOnly:
+		return "ReferenceOnly"
+	case FrameSkipProgressive:
+		return "SkipProgressive"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回Encoding枚举的可读名称
+// 返回: string 帧编码模式名称
+func (e Encoding) String() string {
+	switch e {
+	case EncodingVarDCT:
+		return "VarDCT"
+	case EncodingModular:
+		return "Modular"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回BlendMode枚举的可读名称
+// 返回: string 帧混合模式名称
+func (b BlendMode) String() string {
+	switch b {
+	case BlendReplace:
+		return "Replace"
+	case BlendAdd:
+		return "Add"
+	case BlendBlend:
+		return "Blend"
+	case BlendMulAdd:
+		return "MulAdd"
+	case BlendMul:
+		return "Mul"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回FrameFlags位掩码的可读组合名称
+// 返回: string 帧标志组合文本
+func (f FrameFlags) String() string {
+	if f == 0 {
+		return "None"
+	}
+	var parts []string
+	if f&FlagNoise != 0 {
+		parts = append(parts, "Noise")
+	}
+	if f&FlagPatches != 0 {
+		parts = append(parts, "Patches")
+	}
+	if f&FlagSplines != 0 {
+		parts = append(parts, "Splines")
+	}
+	if f&FlagUseLFFrame != 0 {
+		parts = append(parts, "UseLFFrame")
+	}
+	if f&FlagSkipAdaptiveLFSmoothing != 0 {
+		parts = append(parts, "SkipAdaptiveLFSmoothing")
+	}
+	const knownMask = FlagNoise | FlagPatches | FlagSplines | FlagUseLFFrame | FlagSkipAdaptiveLFSmoothing
+	if f&^knownMask != 0 {
+		parts = append(parts, "Custom")
+	}
+	if len(parts) == 0 {
+		return "Custom"
+	}
+	return strings.Join(parts, "|")
+}
+
+// String 返回UpsamplingMode枚举的可读名称
+// 返回: string 上采样模式名称
+func (u UpsamplingMode) String() string {
+	switch u {
+	case UpsamplingDefault:
+		return "Default"
+	case UpsamplingNearest:
+		return "Nearest"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回ChromaSubsampling枚举的可读名称
+// 返回: string 色度子采样名称
+func (c ChromaSubsampling) String() string {
+	switch c {
+	case ChromaSubsamplingNone:
+		return "None"
+	case ChromaSubsampling444:
+		return "444"
+	case ChromaSubsampling422:
+		return "422"
+	case ChromaSubsampling440:
+		return "440"
+	case ChromaSubsampling420:
+		return "420"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回SampleType枚举的可读名称
+// 返回: string 样本类型名称
+func (s SampleType) String() string {
+	switch s {
+	case SampleUint8:
+		return "Uint8"
+	case SampleUint16:
+		return "Uint16"
+	case SampleFloat16:
+		return "Float16"
+	case SampleFloat32:
+		return "Float32"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回PixelLayout枚举的可读名称
+// 返回: string 像素布局名称
+func (l PixelLayout) String() string {
+	switch l {
+	case PixelGray:
+		return "Gray"
+	case PixelGrayAlpha:
+		return "GrayAlpha"
+	case PixelRGB:
+		return "RGB"
+	case PixelRGBA:
+		return "RGBA"
+	case PixelBGR:
+		return "BGR"
+	case PixelBGRA:
+		return "BGRA"
+	case PixelCMYK:
+		return "CMYK"
+	case PixelARGB:
+		return "ARGB"
+	case PixelABGR:
+		return "ABGR"
+	case PixelRGBX:
+		return "RGBX"
+	case PixelBGRX:
+		return "BGRX"
+	case PixelCMYKA:
+		return "CMYKA"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回StreamStatus枚举的可读名称
+// 返回: string 流式解码状态名称
+func (s StreamStatus) String() string {
+	switch s {
+	case StreamNeedMoreInput:
+		return "NeedMoreInput"
+	case StreamBasicInfo:
+		return "BasicInfo"
+	case StreamPreview:
+		return "Preview"
+	case StreamProgressive:
+		return "Progressive"
+	case StreamFrame:
+		return "Frame"
+	case StreamComplete:
+		return "Complete"
+	default:
+		return "Unknown"
+	}
+}
+
+// String 返回ProgressiveDetail枚举的可读名称
+// 返回: string 渐进预览粒度名称
+func (p ProgressiveDetail) String() string {
+	switch p {
+	case ProgressiveDefault:
+		return "Default"
+	case ProgressiveFrameOnly:
+		return "FrameOnly"
+	case ProgressiveDC:
+		return "DC"
+	case ProgressivePass:
+		return "Pass"
+	case ProgressiveMilestone:
+		return "Milestone"
+	case ProgressiveGroup:
+		return "Group"
+	default:
+		return "Unknown"
+	}
 }

@@ -754,6 +754,13 @@ func readFrameTOC(br *bitReader, numSections int) (*frameTOC, error) {
 // 入参: br 位流读取器, numSections 期望的分段总数, allowPartial 是否允许帧载荷长度小于TOC声明总长
 // 返回: *frameTOC 解析得到的帧TOC指针, error 格式或越界错误
 func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTOC, error) {
+	return readFrameTOCWithRem(br, numSections, uint64(len(br.data)), allowPartial)
+}
+
+// readFrameTOCWithRem 从位流解析帧TOC目录，并按逻辑可用总长度availTotal校验分段总长，避免稀疏流读取触发误翻倍
+// 入参: br 位流读取器, numSections 期望的分段总数, availTotal 从位流起点算起的逻辑可用总字节数, allowPartial 是否允许帧载荷长度小于TOC声明总长
+// 返回: *frameTOC 解析得到的帧TOC指针, error 格式或越界错误
+func readFrameTOCWithRem(br *bitReader, numSections int, availTotal uint64, allowPartial bool) (*frameTOC, error) {
 	if numSections <= 0 || numSections > maxTOCSections {
 		return nil, formatErr("toc", "invalid section count")
 	}
@@ -811,7 +818,11 @@ func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTO
 	if err := br.zeroPadToByte(); err != nil {
 		return nil, err
 	}
-	rem := uint64(len(br.data) - br.byteOffset())
+	off := uint64(br.byteOffset())
+	var rem uint64
+	if availTotal > off {
+		rem = availTotal - off
+	}
 	if !allowPartial && toc.totalLen > rem {
 		return nil, formatErr("toc", "frame TOC total length exceeds remaining data")
 	}

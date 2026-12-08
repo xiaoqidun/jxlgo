@@ -52,6 +52,42 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 	return dec.DecodeImage(ctx)
 }
 
+// DecodeRaster 使用Context和选项解码主图像并返回高精度多通道Raster
+// 入参: ctx 取消控制Context, r JXL输入流, opts 解码选项（nil采用默认配置）
+// 返回: *Raster 解码得到的高精度光栅图像, error 解码错误
+func DecodeRaster(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Raster, error) {
+	dec, err := NewDecoder(ctx, r, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	return dec.DecodeRaster(ctx)
+}
+
+// DecodeAll 使用Context和选项解码全部可见帧并返回完整动画序列
+// 入参: ctx 取消控制Context, r JXL输入流, opts 解码选项（nil采用默认配置）
+// 返回: *Animation 解码得到的动画序列, error 解码错误
+func DecodeAll(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Animation, error) {
+	dec, err := NewDecoder(ctx, r, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	return dec.DecodeAll(ctx)
+}
+
+// DecodeHDR 使用Context和选项解码主图像并在存在jhgm增益图盒时合成目标Headroom的HDR光栅
+// 入参: ctx 取消控制Context, r JXL输入流, displayHeadroom 目标显示对数动态范围余量（0表示SDR，正数表示HDR增益档位）, opts 解码选项（nil采用默认配置）
+// 返回: *Raster 合成后的高精度光栅图像, error 解码或增益图合成错误
+func DecodeHDR(ctx context.Context, r io.Reader, displayHeadroom float64, opts *DecodeOptions) (*Raster, error) {
+	dec, err := NewDecoder(ctx, r, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	return dec.DecodeHDR(ctx, displayHeadroom)
+}
+
 // DecodeConfigContext 使用Context和选项流式仅读头解析JXL图像配置
 // 入参: ctx 取消控制Context, r JXL输入流, opts 解码选项（nil采用默认配置）
 // 返回: image.Config 图像配置, error 解析错误
@@ -64,12 +100,20 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 	if opts != nil {
 		o = *opts
 	}
+	if err := validateDecodeOptions(o); err != nil {
+		return image.Config{}, err
+	}
 	hdr, level, err := readCodestreamHeaderWithLevelStreaming(ctx, r, o.Limits)
 	if err != nil {
 		return image.Config{}, err
 	}
 	if o.StrictLevel {
 		if err := validateStrictCodestreamLevel(hdr, level); err != nil {
+			return image.Config{}, err
+		}
+	}
+	if !o.Crop.Empty() {
+		if _, _, err := resolveDecodeCrop(o.Crop, hdr, o); err != nil {
 			return image.Config{}, err
 		}
 	}

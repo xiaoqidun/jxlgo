@@ -1543,8 +1543,8 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 	return reconstructVarDCTPlanesROI(ctx, vd, fh, hdr, workers, nil)
 }
 
-// reconstructVarDCTPlanesROI 并行执行VarDCT反量化与逆变换，roi非空且无色度子采样时仅分配并重建局部矩形区域以节省内存与算力
-// 入参: ctx 控制取消的Context, vd VarDCT帧数据结构, fh 当前帧头, hdr 码流头, workers 并发工作Goroutine数量, roi 可选编码坐标系局部重建矩形
+// reconstructVarDCTPlanesROI 并行执行VarDCT反量化与逆变换，roi非空时按各通道子采样移位仅分配并重建局部矩形区域以节省内存与算力
+// 入参: ctx 控制取消的Context, vd VarDCT帧数据结构, fh 当前帧头, hdr 码流头, workers 并发工作Goroutine数量, roi 可选编码坐标系局部重建矩形（含色度子采样时左上角须对齐8<<maxShift）
 // 返回: [][]float32 重建后的三通道浮点图像平面, []int 各通道平面宽度, []int 各通道平面高度, error 并行处理或取消错误
 func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *frameHeader, hdr *codestreamHeader, workers int, roi *image.Rectangle) ([][]float32, []int, []int, error) {
 	codedW, codedH := fh.codedSize()
@@ -1552,8 +1552,9 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 	gxCount := (codedW + gd - 1) / gd
 	gyCount := (codedH + gd - 1) / gd
 	numGroups := gxCount * gyCount
-	useLocal := roi != nil && !vd.anySub && !roi.Empty()
+	useLocal := roi != nil && !roi.Empty()
 	ox, oy := 0, 0
+	var oxCh, oyCh [3]int
 	var planes [3][]float32
 	ws := make([]int, 3)
 	hs := make([]int, 3)
@@ -1561,9 +1562,13 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 		ox, oy = roi.Min.X, roi.Min.Y
 		rw, rh := roi.Dx(), roi.Dy()
 		for c := range 3 {
-			ws[c] = rw
-			hs[c] = rh
-			planes[c] = make([]float32, rw*rh)
+			chHS := vd.chanHShift[c]
+			chVS := vd.chanVShift[c]
+			oxCh[c] = ox >> chHS
+			oyCh[c] = oy >> chVS
+			ws[c] = (rw + (1 << chHS) - 1) >> chHS
+			hs[c] = (rh + (1 << chVS) - 1) >> chVS
+			planes[c] = make([]float32, ws[c]*hs[c])
 		}
 	} else {
 		for c := range 3 {
@@ -1573,6 +1578,10 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 			hs[c] = ch
 			planes[c] = make([]float32, cw*ch)
 		}
+	}
+	roiW, roiH := codedW, codedH
+	if useLocal {
+		roiW, roiH = roi.Dx(), roi.Dy()
 	}
 	invGS := 65536.0 / float64(vd.quantizer.globalScale)
 	qmScale := [3]float64{1.0, 1.0, 1.0}
@@ -1589,7 +1598,7 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 		y0 := gy * gd
 		gw := min(gd, codedW-x0)
 		gh := min(gd, codedH-y0)
-		if useLocal && (x0+gw <= ox || x0 >= ox+ws[0] || y0+gh <= oy || y0 >= oy+hs[0]) {
+		if useLocal && (x0+gw <= ox || x0 >= ox+roiW || y0+gh <= oy || y0 >= oy+roiH) {
 			return nil
 		}
 		bx0 := x0 / 8
@@ -1623,8 +1632,15 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 					continue
 				}
 				info := dctTypes[meta.dctType]
-				if useLocal && (gbx*8+info.cols <= ox || gbx*8 >= ox+ws[0] || gby*8+info.rows <= oy || gby*8 >= oy+hs[0]) {
+				if useLocal && !vd.anySub && (gbx*8+info.cols <= ox || gbx*8 >= ox+roiW || gby*8+info.rows <= oy || gby*8 >= oy+roiH) {
 					continue
+				}
+				if useLocal && vd.anySub {
+					spanX := info.cols << maxHS
+					spanY := info.rows << maxVS
+					if gbx*8+spanX <= ox || gbx*8 >= ox+roiW || gby*8+spanY <= oy || gby*8 >= oy+roiH {
+						continue
+					}
 				}
 				size := info.rows * info.cols
 				mulBase := invGS / float64(meta.hfMul)
@@ -1730,8 +1746,8 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 					computeLLF(lfBlk, int(meta.dctType), dCoeffs[c])
 					transformCoeffsToSamplesInto(dCoeffs[c], samples, int(meta.dctType), dctScratch)
 					pw, ph := ws[c], hs[c]
-					px0 := gcx*8 - ox
-					py0 := gcy*8 - oy
+					px0 := gcx*8 - oxCh[c]
+					py0 := gcy*8 - oyCh[c]
 					dst := planes[c]
 					for dy := range info.rows {
 						ty := py0 + dy
@@ -1763,4 +1779,265 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 		return nil, nil, nil, err
 	}
 	return planes[:], ws, hs, nil
+}
+
+// reconstructVarDCTPlanesReduced 按2、4或8倍缩减倍率直接重建低分辨率VarDCT浮点平面以大幅降低峰值内存与逆变换开销
+// 入参: ctx 控制取消的Context, vd VarDCT帧数据结构, fh 当前帧头, hdr 码流头, workers 并发工作Goroutine数量, ds 缩减倍率（2、4或8）
+// 返回: [][]float32 缩减后的三通道浮点图像平面, int 输出宽度, int 输出高度, error 取消或并行处理错误
+func reconstructVarDCTPlanesReduced(ctx context.Context, vd *vardctFrameData, fh *frameHeader, hdr *codestreamHeader, workers int, ds int) ([][]float32, int, int, error) {
+	codedW, codedH := fh.codedSize()
+	dw := (codedW + ds - 1) / ds
+	dh := (codedH + ds - 1) / ds
+	if ds >= 8 {
+		planes := make([][]float32, 3)
+		for c := range 3 {
+			cw, ch := vd.lfBlocksW[c], vd.lfBlocksH[c]
+			src := vd.lfPlanes[c]
+			dst := make([]float32, dw*dh)
+			if cw == dw && ch == dh {
+				for i := range dst {
+					dst[i] = float32(src[i])
+				}
+			} else {
+				for y := range dh {
+					sy := min(y>>vd.chanVShift[c], ch-1)
+					sRow := src[sy*cw:]
+					dRow := dst[y*dw:]
+					for x := range dw {
+						sx := min(x>>vd.chanHShift[c], cw-1)
+						dRow[x] = float32(sRow[sx])
+					}
+				}
+			}
+			planes[c] = dst
+		}
+		return planes, dw, dh, nil
+	}
+	gd := fh.groupDim()
+	gxCount := (codedW + gd - 1) / gd
+	gyCount := (codedH + gd - 1) / gd
+	numGroups := gxCount * gyCount
+	var planes [3][]float32
+	ws := make([]int, 3)
+	hs := make([]int, 3)
+	for c := range 3 {
+		cw := (codedW + (1 << vd.chanHShift[c]) - 1) >> vd.chanHShift[c]
+		ch := (codedH + (1 << vd.chanVShift[c]) - 1) >> vd.chanVShift[c]
+		ws[c] = (cw + ds - 1) / ds
+		hs[c] = (ch + ds - 1) / ds
+		planes[c] = make([]float32, ws[c]*hs[c])
+	}
+	invGS := 65536.0 / float64(vd.quantizer.globalScale)
+	qmScale := [3]float64{1.0, 1.0, 1.0}
+	if hdr.xybEncoded {
+		qmScale[0] = math.Pow(0.8, float64(int(fh.xQMScale)-2))
+		qmScale[2] = math.Pow(0.8, float64(int(fh.bQMScale)-2))
+	}
+	oim := hdr.opsinMatrix
+	err := runWorkers(ctx, workers, numGroups, func(_ context.Context, g int) error {
+		gx := g % gxCount
+		gy := g / gxCount
+		x0 := gx * gd
+		y0 := gy * gd
+		gw := min(gd, codedW-x0)
+		gh := min(gd, codedH-y0)
+		bx0 := x0 / 8
+		by0 := y0 / 8
+		gbw := (gw + 7) / 8
+		gbh := (gh + 7) / 8
+		maxHS := max(vd.chanHShift[0], max(vd.chanHShift[1], vd.chanHShift[2]))
+		maxVS := max(vd.chanVShift[0], max(vd.chanVShift[1], vd.chanVShift[2]))
+		if vd.anySub {
+			gbw = ((gbw + (1 << maxHS) - 1) >> maxHS) << maxHS
+			gbh = ((gbh + (1 << maxVS) - 1) >> maxVS) << maxVS
+		}
+		var dcBuf [3][]float64
+		var lfBuf []float64
+		var subCoeffBuf []float64
+		var subSampBuf []float64
+		var fullSampBuf [64]float64
+		var dctScratch []float64
+		for by := range gbh {
+			for bx := range gbw {
+				gbx := bx0 + bx
+				gby := by0 + by
+				gi := gby*vd.blocksW + gbx
+				meta := vd.blockMeta[gi]
+				if meta.hfMul <= 0 {
+					meta.hfMul = 1
+				}
+				if !meta.isStart {
+					continue
+				}
+				info := dctTypes[meta.dctType]
+				size := info.rows * info.cols
+				mulBase := invGS / float64(meta.hfMul)
+				var dCoeffs [3][]float64
+				cx := info.coeffCols / 8
+				cy := info.coeffRows / 8
+				for c := range 3 {
+					chHS := vd.chanHShift[c]
+					chVS := vd.chanVShift[c]
+					if (bx&((1<<chHS)-1)) != 0 || (by&((1<<chVS)-1)) != 0 {
+						continue
+					}
+					gcx := gbx >> chHS
+					gcy := gby >> chVS
+					blkIdx := gcy*vd.lfBlocksW[c] + gcx
+					qArr := vd.blockCoeffs[c][blkIdx]
+					if cap(dcBuf[c]) < size {
+						dcBuf[c] = make([]float64, size)
+					}
+					dc := dcBuf[c][:size]
+					clear(dc)
+					if qArr != nil {
+						dqMat := vd.dequant.mats[info.quantIdx][c]
+						mulC := mulBase * qmScale[c]
+						qb := float64(oim.QuantBias[c])
+						qbn := float64(oim.QuantBiasNumerator)
+						for y := range info.coeffRows {
+							rOff := y * info.coeffCols
+							for x := range info.coeffCols {
+								if x < cx && y < cy {
+									continue
+								}
+								pos := rOff + x
+								qv := qArr[pos]
+								if qv == 0 {
+									continue
+								}
+								qf := float64(qv)
+								if qv == 1 || qv == -1 {
+									qf *= qb
+								} else {
+									qf -= qbn / qf
+								}
+								dc[pos] = qf * mulC * dqMat[pos]
+							}
+						}
+					}
+					dCoeffs[c] = dc
+				}
+				if !vd.anySub && dCoeffs[1] != nil && (dCoeffs[0] != nil || dCoeffs[2] != nil) {
+					cflX := dCoeffs[0] != nil
+					cflB := dCoeffs[2] != nil
+					cIdx := (gby/8)*vd.corrW + (gbx / 8)
+					kX := float64(vd.corr.baseCorrX) + float64(vd.xFromY[cIdx])/float64(vd.corr.colourFactor)
+					kB := float64(vd.corr.baseCorrB) + float64(vd.bFromY[cIdx])/float64(vd.corr.colourFactor)
+					dcY, dcX, dcB := dCoeffs[1], dCoeffs[0], dCoeffs[2]
+					for y := range info.coeffRows {
+						rOff := y * info.coeffCols
+						for x := range info.coeffCols {
+							if x < cx && y < cy {
+								continue
+							}
+							pos := rOff + x
+							if yv := dcY[pos]; yv != 0 {
+								if cflX {
+									dcX[pos] += kX * yv
+								}
+								if cflB {
+									dcB[pos] += kB * yv
+								}
+							}
+						}
+					}
+				}
+				lfN := info.coveredX * info.coveredY
+				if cap(lfBuf) < lfN {
+					lfBuf = make([]float64, lfN)
+				}
+				lfBlk := lfBuf[:lfN]
+				outR := max(1, info.rows/ds)
+				outC := max(1, info.cols/ds)
+				subN := outR * outC
+				if cap(subCoeffBuf) < subN {
+					subCoeffBuf = make([]float64, subN)
+				}
+				if cap(subSampBuf) < subN {
+					subSampBuf = make([]float64, subN)
+				}
+				if subN > 64 && cap(dctScratch) < 3*subN {
+					dctScratch = make([]float64, 3*subN)
+				}
+				subC := subCoeffBuf[:subN]
+				subS := subSampBuf[:subN]
+				for c := range 3 {
+					if dCoeffs[c] == nil {
+						continue
+					}
+					chHS := vd.chanHShift[c]
+					chVS := vd.chanVShift[c]
+					gcx := gbx >> chHS
+					gcy := gby >> chVS
+					for dy := range info.coveredY {
+						for dx := range info.coveredX {
+							lfBlk[dy*info.coveredX+dx] = vd.lfPlanes[c][(gcy+dy)*vd.lfBlocksW[c]+(gcx+dx)]
+						}
+					}
+					computeLLF(lfBlk, int(meta.dctType), dCoeffs[c])
+					if info.isLargeDCT {
+						subCR, subCC := outR, outC
+						if outR > outC {
+							subCR, subCC = outC, outR
+						}
+						for sy := range subCR {
+							sOff := sy * info.coeffCols
+							dOff := sy * subCC
+							for sx := range subCC {
+								subC[dOff+sx] = dCoeffs[c][sOff+sx]
+							}
+						}
+						idct2DInto(subC, subS, outR, outC, dctScratch)
+					} else {
+						transformCoeffsToSamplesInto(dCoeffs[c], fullSampBuf[:], int(meta.dctType), nil)
+						invArea := 1.0 / float64(ds*ds)
+						for dy := range outR {
+							for dx := range outC {
+								sum := 0.0
+								for ky := range ds {
+									rOff := (dy*ds + ky) * info.cols
+									for kx := range ds {
+										sum += fullSampBuf[rOff+dx*ds+kx]
+									}
+								}
+								subS[dy*outC+dx] = sum * invArea
+							}
+						}
+					}
+					pw, ph := ws[c], hs[c]
+					px0 := (gcx * 8) / ds
+					py0 := (gcy * 8) / ds
+					dst := planes[c]
+					for dy := range outR {
+						ty := py0 + dy
+						if ty >= ph {
+							break
+						}
+						dRow := dst[ty*pw:]
+						sRow := subS[dy*outC:]
+						for dx := range outC {
+							tx := px0 + dx
+							if tx >= pw {
+								break
+							}
+							dRow[tx] = float32(sRow[dx])
+						}
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if vd.anySub {
+		for c := range 3 {
+			if ws[c] != dw || hs[c] != dh {
+				planes[c] = upsampleBilinearPlane(planes[c], ws[c], hs[c], dw, dh)
+			}
+		}
+	}
+	return planes[:], dw, dh, nil
 }

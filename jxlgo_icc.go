@@ -14,7 +14,10 @@
 
 package jxlgo
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"slices"
+)
 
 // maxICCSize 指定规范Level10允许的最大ICC配置文件字节上限（256MiB）
 const maxICCSize = uint64(1 << 28)
@@ -378,7 +381,7 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 				w = 4
 			}
 			oldLen := len(out)
-			out = append(out, make([]byte, int(num))...)
+			out = slices.Grow(out, int(num))[:oldLen+int(num)]
 			iccUnshuffleTo(out[oldLen:], data[dataPos:dataPos+int(num)], w)
 			dataPos += int(num)
 		case cmd == 4:

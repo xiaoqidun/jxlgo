@@ -1106,6 +1106,7 @@ func readHybridUintValue(br *bitReader, cfg hybridUintConfig, token uint32) (uin
 // 返回: uint32 解码得到的无符号整数, error 读取或上下文越界错误
 func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 	if ed.numToCopy > 0 {
+		ed.lz77Ensure()
 		r := ed.window[ed.copyPos&lz77WinMask]
 		ed.copyPos++
 		ed.numToCopy--
@@ -1155,9 +1156,7 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 		if d64 > maxDist {
 			d64 = maxDist
 		}
-		if ed.window == nil {
-			ed.window = make([]uint32, lz77WinSize)
-		}
+		ed.lz77Ensure()
 		ed.copyPos = ed.numDecoded - uint64(d64)
 		r := ed.window[ed.copyPos&lz77WinMask]
 		ed.copyPos++
@@ -1171,13 +1170,25 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 		return 0, err
 	}
 	if ed.lz77.enabled {
-		if ed.window == nil {
-			ed.window = make([]uint32, lz77WinSize)
-		}
+		ed.lz77Ensure()
 		ed.window[ed.numDecoded&lz77WinMask] = r
 		ed.numDecoded++
 	}
 	return r, nil
+}
+
+// lz77Ensure 按需惰性分配并翻倍扩展LZ77历史滑动窗口直至规范上限1M符号
+func (ed *entropyDecoder) lz77Ensure() {
+	if ed.window == nil {
+		ed.window = make([]uint32, 1024)
+		return
+	}
+	if ed.numDecoded < uint64(len(ed.window)) || len(ed.window) >= lz77WinSize {
+		return
+	}
+	next := make([]uint32, min(len(ed.window)<<1, lz77WinSize))
+	copy(next, ed.window)
+	ed.window = next
 }
 
 // finish 在必要时初始化0符号rANS流的32位状态并校验终态签名

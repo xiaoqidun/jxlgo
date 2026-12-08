@@ -14,7 +14,10 @@
 
 package jxlgo
 
-import "math"
+import (
+	"encoding/binary"
+	"math"
+)
 
 // bitReader 实现小端位序的JXL比特流读取器并追踪越界读取位数
 type bitReader struct {
@@ -43,6 +46,20 @@ func newBitReader(data []byte) *bitReader {
 
 // refill 从输入字节切片向位缓存补充字节直至大于56位或耗尽输入
 func (br *bitReader) refill() {
+	if br.bits <= 56 && len(br.data)-br.bytePos >= 8 {
+		v := binary.LittleEndian.Uint64(br.data[br.bytePos:])
+		if br.bits == 0 {
+			br.buf = v
+			br.bytePos += 8
+			br.bits = 64
+			return
+		}
+		adv := (64 - br.bits) >> 3
+		br.buf |= (v & ((uint64(1) << (adv << 3)) - 1)) << br.bits
+		br.bytePos += adv
+		br.bits += adv << 3
+		return
+	}
 	for br.bits <= 56 && br.bytePos < len(br.data) {
 		br.buf |= uint64(br.data[br.bytePos]) << br.bits
 		br.bytePos++

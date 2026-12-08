@@ -76,8 +76,8 @@ type refFrameBuffer struct {
 	planes        [][]float32
 }
 
-// upsampleExtraChannelWithHeader 按帧级ecUpsampling与通道级dimShift合并后的总倍率对扩展通道执行单级非分离卷积上采样
-// 入参: src 源扩展通道平面, w 源宽度, h 源高度, ecUp 帧级扩展通道上采样倍率（1、2、4或8）, dimShift 通道级下采样移位（0至3）, dstW 目标宽度, dstH 目标高度, hdr 码流头配置
+// upsampleExtraChannelWithHeader 按帧级ecUpsampling与通道级dimShift合并后的总倍率对扩展通道执行单级或级联非分离卷积上采样
+// 入参: src 源扩展通道平面, w 源宽度, h 源高度, ecUp 帧级扩展通道上采样倍率（1、2、4或8）, dimShift 通道级下采样移位（0至7）, dstW 目标宽度, dstH 目标高度, hdr 码流头配置
 // 返回: []float32 上采样后的目标尺寸浮点平面
 func upsampleExtraChannelWithHeader(src []float32, w, h, ecUp, dimShift, dstW, dstH int, hdr *codestreamHeader) []float32 {
 	if ecUp <= 1 && dimShift <= 0 {
@@ -90,7 +90,7 @@ func upsampleExtraChannelWithHeader(src []float32, w, h, ecUp, dimShift, dstW, d
 }
 
 // upsamplePlaneWithHeader 使用码流头中的自定义2倍、4倍、8倍核对通道平面执行单级或级联上采样
-// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率（1、2、4、8、16、32或64）, dstW 目标宽度, dstH 目标高度, hdr 码流头配置
+// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率（2至1024的2的幂）, dstW 目标宽度, dstH 目标高度, hdr 码流头配置
 // 返回: []float32 上采样后的浮点平面
 func upsamplePlaneWithHeader(src []float32, w, h, factor, dstW, dstH int, hdr *codestreamHeader) []float32 {
 	switch factor {
@@ -100,13 +100,14 @@ func upsamplePlaneWithHeader(src []float32, w, h, factor, dstW, dstH int, hdr *c
 		return upsampleNonSeparable(src, w, h, 4, dstW, dstH, hdr.up4Weights[:])
 	case 8:
 		return upsampleNonSeparable(src, w, h, 8, dstW, dstH, hdr.up8Weights[:])
-	case 16, 32, 64:
-		sub := factor / 8
-		midW := min(w*8, (dstW+sub-1)/sub)
-		midH := min(h*8, (dstH+sub-1)/sub)
-		mid := upsampleNonSeparable(src, w, h, 8, midW, midH, hdr.up8Weights[:])
-		return upsamplePlaneWithHeader(mid, midW, midH, sub, dstW, dstH, hdr)
 	default:
+		if factor > 8 && factor <= 1024 && (factor&(factor-1)) == 0 {
+			sub := factor / 8
+			midW := min(w*8, (dstW+sub-1)/sub)
+			midH := min(h*8, (dstH+sub-1)/sub)
+			mid := upsampleNonSeparable(src, w, h, 8, midW, midH, hdr.up8Weights[:])
+			return upsamplePlaneWithHeader(mid, midW, midH, sub, dstW, dstH, hdr)
+		}
 		return src
 	}
 }

@@ -15,6 +15,7 @@
 package jxlgo
 
 import (
+	"context"
 	"encoding/binary"
 	"image"
 	"image/color"
@@ -120,9 +121,21 @@ func (r *Raster) Clone() *Raster {
 	return cp
 }
 
+// Bounds 返回Raster的像素边界矩形，接收者为nil或尺寸无效时返回空矩形
+// 返回: image.Rectangle 图像边界矩形
+func (r *Raster) Bounds() image.Rectangle {
+	if r == nil || r.Width <= 0 || r.Height <= 0 {
+		return image.Rectangle{}
+	}
+	return image.Rect(0, 0, r.Width, r.Height)
+}
+
 // AlphaIndex 返回首个Alpha扩展通道在ExtraChannels中的索引，不存在时返回-1
 // 返回: int Alpha通道索引，不存在时返回-1
 func (r *Raster) AlphaIndex() int {
+	if r == nil {
+		return -1
+	}
 	for i, ec := range r.ExtraChannels {
 		if ec.Type == ExtraChannelAlpha {
 			return i
@@ -134,12 +147,163 @@ func (r *Raster) AlphaIndex() int {
 // BlackIndex 返回首个Black（CMYK K）扩展通道在ExtraChannels中的索引，不存在时返回-1
 // 返回: int Black通道索引，不存在时返回-1
 func (r *Raster) BlackIndex() int {
+	if r == nil {
+		return -1
+	}
 	for i, ec := range r.ExtraChannels {
 		if ec.Type == ExtraChannelBlack {
 			return i
 		}
 	}
 	return -1
+}
+
+// ConvertColor 对已有Raster执行独立的色彩空间转换、ICC应用、专色合成、HDR色调映射与解预乘Alpha
+// 入参: ctx 用于取消控制的Context, opts 可选色彩转换配置（nil时返回深拷贝）
+// 返回: *Raster 转换后的高精度光栅副本, error 取消、超限或光栅数据非法时返回错误
+func (r *Raster) ConvertColor(ctx context.Context, opts *ColorConvertOptions) (*Raster, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil || r.Width <= 0 || r.Height <= 0 || (r.ColorChannels != 1 && r.ColorChannels != 3) {
+		return nil, formatErr("raster", "invalid raster")
+	}
+	var o ColorConvertOptions
+	if opts != nil {
+		o = *opts
+	}
+	if math.IsNaN(float64(o.DisplayNits)) || math.IsInf(float64(o.DisplayNits), 0) || o.DisplayNits < 0 {
+		return nil, formatErr("raster", "invalid DisplayNits")
+	}
+	if err := checkLimitsPixels(o.Limits, uint64(r.Width), uint64(r.Height)); err != nil {
+		return nil, err
+	}
+	hi, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
+	if hi != 0 || nPixU > uint(int(^uint(0)>>1)) {
+		return nil, formatErr("raster", "raster dimensions overflow")
+	}
+	nPix := int(nPixU)
+	srcPlanes := r.floatPlanes(nPix)
+	if len(srcPlanes) < r.ColorChannels {
+		return nil, formatErr("raster", "missing raster planes")
+	}
+	for c := range r.ColorChannels {
+		if len(srcPlanes[c]) < nPix {
+			return nil, formatErr("raster", "truncated raster planes")
+		}
+	}
+	planeCount := len(srcPlanes)
+	if err := checkLimitsMemory(o.Limits, uint64(nPix)*uint64(planeCount)*4, "color conversion planes"); err != nil {
+		return nil, err
+	}
+	workPlanes := make([][]float32, planeCount)
+	for i, p := range srcPlanes {
+		workPlanes[i] = append([]float32(nil), p...)
+	}
+	hdr := &codestreamHeader{
+		width:         uint32(r.Width),
+		height:        uint32(r.Height),
+		bitDepth:      r.BitDepth,
+		colorEncoding: r.ColorEncoding,
+		iccProfile:    r.ICCProfile,
+		toneMapping:   r.ToneMapping,
+		opsinMatrix:   r.OpsinInverseMatrix,
+		extraChannels: r.ExtraChannels,
+	}
+	if hdr.opsinMatrix == (OpsinInverseMatrix{}) {
+		hdr.opsinMatrix = defaultOpsinInverseMatrix
+	}
+	isLinearSpot := !r.ColorEncoding.WantICC && !r.ColorEncoding.HaveGamma && r.ColorEncoding.TransferFunction == TransferLinear
+	if o.RenderSpotColor {
+		renderSpotColors(workPlanes, hdr, isLinearSpot)
+	}
+	decOpts := DecodeOptions{
+		OutputColorEncoding: o.OutputColorEncoding,
+		OutputICCProfile:    o.OutputICCProfile,
+		DisplayNits:         o.DisplayNits,
+		CMS:                 o.CMS,
+		UnpremultiplyAlpha:  o.UnpremultiplyAlpha,
+		Limits:              o.Limits,
+	}
+	outPlanes, outCE, outICC, outColorCh, outExtra, _, err := finalizeColorAndPremul(ctx, workPlanes, nil, hdr, decOpts, false)
+	if err != nil {
+		return nil, err
+	}
+	outTM := r.ToneMapping
+	if o.DisplayNits > 0 && (outTM.IntensityTarget <= 0 || o.DisplayNits < outTM.IntensityTarget) {
+		outTM.IntensityTarget = o.DisplayNits
+	}
+	return &Raster{
+		Width:              r.Width,
+		Height:             r.Height,
+		ColorChannels:      outColorCh,
+		BitDepth:           r.BitDepth,
+		ColorEncoding:      outCE,
+		ICCProfile:         outICC,
+		ToneMapping:        outTM,
+		OpsinInverseMatrix: hdr.opsinMatrix,
+		ExtraChannels:      outExtra,
+		Planes:             outPlanes,
+	}, nil
+}
+
+// Display 在Context与Limits约束下将原生Raster转换为标准库image.Image显示图像，可选应用内嵌ICC、广色域转换与HDR色调映射
+// 入参: ctx 用于取消控制的Context, opts 可选显示转换配置（nil时按当前光栅直接量化）
+// 返回: image.Image 渲染后的标准库图像, error 取消、超限或光栅非法时返回错误
+func (r *Raster) Display(ctx context.Context, opts *DisplayOptions) (image.Image, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r == nil || r.Width <= 0 || r.Height <= 0 || (len(r.Planes) == 0 && len(r.IntPlanes) == 0) {
+		return nil, formatErr("raster", "invalid raster")
+	}
+	var o DisplayOptions
+	if opts != nil {
+		o = *opts
+	}
+	if err := checkLimitsPixels(o.Limits, uint64(r.Width), uint64(r.Height)); err != nil {
+		return nil, err
+	}
+	hi, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
+	if hi != 0 || nPixU > uint(int(^uint(0)>>1)) {
+		return nil, formatErr("raster", "raster dimensions overflow")
+	}
+	if err := checkLimitsMemory(o.Limits, uint64(nPixU)*8, "display image buffer"); err != nil {
+		return nil, err
+	}
+	dstCE := o.OutputColorEncoding
+	if o.ApplyICC && dstCE == nil && len(o.OutputICCProfile) == 0 {
+		if r.ColorChannels == 1 && r.BlackIndex() < 0 {
+			g := ColorEncodingGraySRGB()
+			dstCE = &g
+		} else {
+			s := ColorEncodingSRGB()
+			dstCE = &s
+		}
+	}
+	needConvert := dstCE != nil || len(o.OutputICCProfile) > 0 || o.DisplayNits > 0 || o.RenderSpotColor || o.UnpremultiplyAlpha || o.CMS != nil
+	target := r
+	if needConvert {
+		conv, err := r.ConvertColor(ctx, &ColorConvertOptions{
+			OutputColorEncoding: dstCE,
+			OutputICCProfile:    o.OutputICCProfile,
+			DisplayNits:         o.DisplayNits,
+			CMS:                 o.CMS,
+			UnpremultiplyAlpha:  o.UnpremultiplyAlpha,
+			RenderSpotColor:     o.RenderSpotColor,
+			Limits:              o.Limits,
+		})
+		if err != nil {
+			return nil, err
+		}
+		target = conv
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return target.Image(), nil
 }
 
 // Image 将Raster转换为最匹配的标准库image.Image
@@ -154,6 +318,26 @@ func (r *Raster) Image() image.Image {
 	}
 	nPix := int(nPixU)
 	planes := r.floatPlanes(nPix)
+	if r.ColorEncoding.WantICC && r.ColorEncoding.TransferFunction == TransferLinear && len(planes) >= r.ColorChannels {
+		convPlanes := make([][]float32, len(planes))
+		for c := range r.ColorChannels {
+			convPlanes[c] = append([]float32(nil), planes[c]...)
+		}
+		copy(convPlanes[r.ColorChannels:], planes[r.ColorChannels:])
+		assocIdx := findAssocAlphaIdx(r.ExtraChannels, r.ColorChannels, convPlanes)
+		if assocIdx >= 0 {
+			scaleAssocAlphaPlanes(convPlanes, r.ColorChannels, r.ExtraChannels, assocIdx, false, false)
+		}
+		if r.ColorChannels == 1 {
+			applyTransferOETF(convPlanes[0], nil, nil, defaultColorEncoding(true), r.ToneMapping.IntensityTarget)
+		} else if len(convPlanes) >= 3 {
+			applyTransferOETF(convPlanes[0], convPlanes[1], convPlanes[2], defaultColorEncoding(false), r.ToneMapping.IntensityTarget)
+		}
+		if assocIdx >= 0 {
+			scaleAssocAlphaPlanes(convPlanes, r.ColorChannels, r.ExtraChannels, assocIdx, true, false)
+		}
+		planes = convPlanes
+	}
 	rect := image.Rect(0, 0, r.Width, r.Height)
 	alphaIdx := r.AlphaIndex()
 	blackIdx := r.BlackIndex()
@@ -1314,6 +1498,13 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 			}
 		}
 	}
+	ceCopy := r.ColorEncoding
+	dst.ColorEncoding = &ceCopy
+	if len(r.ICCProfile) > 0 {
+		dst.ICCProfile = append([]byte(nil), r.ICCProfile...)
+	} else {
+		dst.ICCProfile = nil
+	}
 	return nil
 }
 
@@ -1636,15 +1827,15 @@ func (r *Raster) PackExtraChannelTo(extraIdx int, dst *PixelBuffer) error {
 	return nil
 }
 
-// SetExtraChannelFromBuffer 从单通道PixelBuffer解包像素并追加为光栅的扩展通道（支持U8/U16/F16/F32与自定义字节序）
+// AddExtraChannelFromBuffer 从单通道PixelBuffer解包像素并追加为光栅的扩展通道（支持U8/U16/F16/F32与自定义字节序）
 // 入参: info 扩展通道元信息, src 源单通道PixelBuffer（必须为PixelGray布局且尺寸与光栅一致）
 // 返回: int 追加后的扩展通道索引, error 参数非法、尺寸不匹配或缓冲区不足时返回错误
-func (r *Raster) SetExtraChannelFromBuffer(info ExtraChannelInfo, src *PixelBuffer) (int, error) {
+func (r *Raster) AddExtraChannelFromBuffer(info ExtraChannelInfo, src *PixelBuffer) (int, error) {
 	if r == nil || src == nil || r.Width <= 0 || r.Height <= 0 || (r.ColorChannels != 1 && r.ColorChannels != 3) {
 		return -1, formatErr("raster", "invalid raster or source buffer")
 	}
 	if src.Format.Layout != PixelGray {
-		return -1, formatErr("raster", "SetExtraChannelFromBuffer requires PixelGray single-channel layout")
+		return -1, formatErr("raster", "AddExtraChannelFromBuffer requires PixelGray single-channel layout")
 	}
 	if src.Width != r.Width || src.Height != r.Height {
 		return -1, formatErr("raster", "extra channel buffer dimensions mismatch raster")

@@ -59,6 +59,9 @@ func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *Encode
 	if opts != nil {
 		o = *opts
 	}
+	if err := validateEncodeOptions(o); err != nil {
+		return err
+	}
 	up := resolveUpsampling(o.Upsampling)
 	limW, limH := uint64(raster.Width), uint64(raster.Height)
 	if o.AlreadyDownsampled && up > 1 {
@@ -131,6 +134,10 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 	if opts != nil {
 		o = *opts
 	}
+	o = inheritEncodeOptionsFromInfo(o, anim.Info)
+	if err := validateEncodeOptions(o); err != nil {
+		return err
+	}
 	rasters := make([]*Raster, len(anim.Frames))
 	var protoAlpha *ExtraChannelInfo
 	protoAlphaIdx := -1
@@ -164,11 +171,18 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			rasters[i] = insertOpaqueAlpha(r, protoAlphaIdx, *protoAlpha, r.BitDepth)
 		}
 	}
+	normBD := func(bd BitDepth) BitDepth {
+		if bd.BitsPerSample == 0 && !bd.FloatSample {
+			return BitDepth{BitsPerSample: 8}
+		}
+		return bd
+	}
+	baseBD := normBD(rasters[0].BitDepth)
 	for i := 1; i < len(rasters); i++ {
 		if rasters[i].ColorChannels != rasters[0].ColorChannels || len(rasters[i].ExtraChannels) != len(rasters[0].ExtraChannels) {
 			return formatErrf("encoder", "frame %d channel layout mismatch", i)
 		}
-		if rasters[i].BitDepth.BitsPerSample > 0 && rasters[0].BitDepth.BitsPerSample > 0 && rasters[i].BitDepth != rasters[0].BitDepth {
+		if normBD(rasters[i].BitDepth) != baseBD {
 			return formatErrf("encoder", "frame %d bit depth mismatch", i)
 		}
 		for e, ec := range rasters[i].ExtraChannels {
@@ -176,7 +190,7 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			if ec.Type != ec0.Type || ec.AlphaAssociated != ec0.AlphaAssociated || ec.DimShift != ec0.DimShift {
 				return formatErrf("encoder", "frame %d extra channel %d metadata mismatch", i, e)
 			}
-			if ec.BitDepth.BitsPerSample > 0 && ec0.BitDepth.BitsPerSample > 0 && ec.BitDepth != ec0.BitDepth {
+			if normBD(ec.BitDepth) != normBD(ec0.BitDepth) {
 				return formatErrf("encoder", "frame %d extra channel %d bit depth mismatch", i, e)
 			}
 		}
@@ -184,6 +198,9 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 	frameOpts := make([]EncodeOptions, len(anim.Frames))
 	for i, r := range rasters {
 		frameOpts[i] = mergeFrameEncodeOptions(o, anim.Frames[i].Options)
+		if err := validateEncodeOptions(frameOpts[i]); err != nil {
+			return err
+		}
 		rasters[i] = prepareRasterForEncode(r, frameOpts[i])
 	}
 	canvasW := anim.Info.Width
@@ -534,6 +551,160 @@ func DistanceFromQuality(quality float32) float32 {
 	return float32(53.0/3000.0*q*q - 23.0/20.0*q + 25.0)
 }
 
+// QualityFromDistance 按libjxl标准质量曲线的解析逆函数将Butteraugli目标失真距离换算为0至100质量分
+// 入参: distance 目标Butteraugli失真距离（0表示无损100，1.0对应90，大于等于25对应0）
+// 返回: float32 对应的0至100质量分
+func QualityFromDistance(distance float32) float32 {
+	d := float64(distance)
+	if math.IsNaN(d) {
+		return 90
+	}
+	if d <= 0.1 {
+		return 100
+	}
+	if d <= 6.4 {
+		q := 100.0 - (d-0.1)/0.09
+		if q < 30 {
+			q = 30
+		}
+		return float32(q)
+	}
+	if d >= 25.0 {
+		return 0
+	}
+	const a = 53.0 / 3000.0
+	const b = -23.0 / 20.0
+	c := 25.0 - d
+	disc := b*b - 4.0*a*c
+	if disc < 0 {
+		disc = 0
+	}
+	q := (-b - math.Sqrt(disc)) / (2.0 * a)
+	if q < 0 {
+		return 0
+	}
+	if q > 30 {
+		return 30
+	}
+	return float32(q)
+}
+
+// validateEncodeOptions 校验EncodeOptions所有数值范围与互斥选项组合
+// 入参: o 待校验编码选项
+// 返回: error 参数越界或选项组合冲突时返回错误
+func validateEncodeOptions(o EncodeOptions) error {
+	if math.IsNaN(float64(o.Distance)) || math.IsInf(float64(o.Distance), 0) || o.Distance < 0 {
+		return formatErr("encoder", "invalid Distance")
+	}
+	if math.IsNaN(float64(o.Quality)) || math.IsInf(float64(o.Quality), 0) || o.Quality < 0 || o.Quality > 100 {
+		return formatErr("encoder", "Quality must be in range [0, 100]")
+	}
+	if math.IsNaN(float64(o.AlphaDistance)) || math.IsInf(float64(o.AlphaDistance), 0) || o.AlphaDistance < 0 {
+		return formatErr("encoder", "invalid AlphaDistance")
+	}
+	for _, d := range o.ECDistance {
+		if math.IsNaN(float64(d)) || math.IsInf(float64(d), 0) || d < 0 {
+			return formatErr("encoder", "invalid ECDistance")
+		}
+	}
+	if o.Lossless && o.Distance > 0 {
+		return formatErr("encoder", "Lossless cannot be combined with positive Distance")
+	}
+	if o.Effort < 0 || o.Effort > 9 {
+		return formatErr("encoder", "Effort must be in range [0, 9]")
+	}
+	if o.DecodingSpeed < 0 || o.DecodingSpeed > 4 {
+		return formatErr("encoder", "DecodingSpeed must be in range [0, 4]")
+	}
+	if o.BrotliEffort < 0 || o.BrotliEffort > 11 {
+		return formatErr("encoder", "BrotliEffort must be in range [0, 11]")
+	}
+	if o.Workers < 0 {
+		return formatErr("encoder", "Workers must be non-negative")
+	}
+	if o.GroupSize != 0 && o.GroupSize != 128 && o.GroupSize != 256 && o.GroupSize != 512 && o.GroupSize != 1024 {
+		return formatErr("encoder", "GroupSize must be 0, 128, 256, 512, or 1024")
+	}
+	if o.Upsampling != 0 && o.Upsampling != 1 && o.Upsampling != 2 && o.Upsampling != 4 && o.Upsampling != 8 {
+		return formatErr("encoder", "Upsampling must be 0, 1, 2, 4, or 8")
+	}
+	for _, u := range o.ECUpsampling {
+		if u != 0 && u != 1 && u != 2 && u != 4 && u != 8 {
+			return formatErr("encoder", "ECUpsampling entries must be 0, 1, 2, 4, or 8")
+		}
+	}
+	if o.ProgressiveDC < 0 || o.ProgressiveDC > 4 {
+		return formatErr("encoder", "ProgressiveDC must be in range [0, 4]")
+	}
+	if o.Level != 0 && o.Level != 5 && o.Level != 10 {
+		return unsupportedErr("container", "unsupported jxll level")
+	}
+	if o.Format > FormatContainer {
+		return formatErr("encoder", "invalid output Format")
+	}
+	if o.Format == FormatCodestream {
+		if len(o.Exif) > 0 || len(o.Exifs) > 0 || len(o.XML) > 0 || len(o.JUMBF) > 0 || o.IncludeIndex || o.GainMap != nil || len(o.ExtraBoxes) > 0 || o.PartialCodestreamSize > 0 || o.Level == 10 {
+			return formatErr("encoder", "FormatCodestream cannot carry container boxes or Level 10 jxll; use FormatAuto or FormatContainer")
+		}
+	}
+	return nil
+}
+
+// inheritEncodeOptionsFromInfo 将Info中未被EncodeOptions显式覆盖的画布色彩与容器元信息合并至编码选项
+// 入参: o 原始编码选项, info 图像或动画元信息
+// 返回: EncodeOptions 合并继承后的编码选项
+func inheritEncodeOptionsFromInfo(o EncodeOptions, info Info) EncodeOptions {
+	if o.Orientation == 0 && info.Orientation > OrientationIdentity && info.Orientation <= OrientationRotate90CCW {
+		o.Orientation = info.Orientation
+	}
+	if o.BitDepth.BitsPerSample == 0 && info.BitDepth.BitsPerSample > 0 {
+		o.BitDepth = info.BitDepth
+	}
+	if o.ColorEncoding == nil && info.ColorEncoding != (ColorEncoding{}) {
+		ce := info.ColorEncoding
+		o.ColorEncoding = &ce
+	}
+	if len(o.ICCProfile) == 0 && len(info.ICCProfile) > 0 {
+		o.ICCProfile = info.ICCProfile
+	}
+	if o.ToneMapping == nil && info.ToneMapping != (ToneMapping{}) {
+		tm := info.ToneMapping
+		o.ToneMapping = &tm
+	}
+	if o.OpsinInverseMatrix == nil && info.OpsinInverseMatrix != (OpsinInverseMatrix{}) {
+		om := info.OpsinInverseMatrix
+		o.OpsinInverseMatrix = &om
+	}
+	if o.IntrinsicWidth == 0 && o.IntrinsicHeight == 0 && info.IntrinsicWidth > 0 && info.IntrinsicHeight > 0 && (info.IntrinsicWidth != info.Width || info.IntrinsicHeight != info.Height) {
+		o.IntrinsicWidth = info.IntrinsicWidth
+		o.IntrinsicHeight = info.IntrinsicHeight
+	}
+	if o.Format != FormatCodestream {
+		if len(o.Exif) == 0 && len(o.Exifs) == 0 {
+			if len(info.Exifs) > 1 {
+				o.Exifs = info.Exifs
+				o.ExifTIFFOffsets = info.ExifTIFFOffsets
+			} else if len(info.Exif) > 0 {
+				o.Exif = info.Exif
+				o.ExifTIFFOffset = info.ExifTIFFOffset
+			}
+		}
+		if len(o.XML) == 0 && len(info.XML) > 0 {
+			o.XML = info.XML
+		}
+		if len(o.JUMBF) == 0 && len(info.JUMBF) > 0 {
+			o.JUMBF = info.JUMBF
+		}
+		if o.GainMap == nil && info.GainMap != nil {
+			o.GainMap = info.GainMap
+		}
+		if o.Level == 0 && info.Level == 10 {
+			o.Level = 10
+		}
+	}
+	return o
+}
+
 // mergeFrameEncodeOptions 将单帧可选编码覆盖配置合并到动画基础编码选项中
 // 入参: base 动画基础编码选项, override 单帧覆盖编码选项（可为nil）
 // 返回: EncodeOptions 合并后的该帧生效编码选项
@@ -597,9 +768,6 @@ func mergeFrameEncodeOptions(base EncodeOptions, override *EncodeOptions) Encode
 	}
 	if override.GroupSize > 0 {
 		res.GroupSize = override.GroupSize
-	}
-	if override.GroupSizeShift > 0 {
-		res.GroupSizeShift = override.GroupSizeShift
 	}
 	if override.Upsampling > 0 {
 		res.Upsampling = override.Upsampling
@@ -839,7 +1007,7 @@ func resolveCodestreamLevel(hdr *codestreamHeader, requested uint8) (uint8, erro
 	}
 	if fitsLevel5 {
 		for _, ec := range hdr.extraChannels {
-			if ec.Type == ExtraChannelBlack || !level5BitDepthOK(ec.BitDepth) {
+			if ec.Type == ExtraChannelBlack || ec.DimShift > 3 || !level5BitDepthOK(ec.BitDepth) {
 				fitsLevel5 = false
 				break
 			}
@@ -883,12 +1051,15 @@ func writeEncodedOutput(w io.Writer, cs []byte, hdr *codestreamHeader, frameIdx 
 		o.GainMap != nil ||
 		len(o.ExtraBoxes) > 0 ||
 		o.PartialCodestreamSize > 0 ||
-		level != 5
+		(level != 5 && o.Format != FormatCodestream)
 	if needContainer {
 		out, err = buildContainer(cs, level, o.Exif, o.ExifTIFFOffset, o.ExifTIFFOffsets, o.Exifs, o.XML, o.JUMBF, frameIdx, o.GainMap, nil, o.ExtraBoxes, o.CompressMeta, o.BrotliEffort, o.PartialCodestreamSize, 0)
 		if err != nil {
 			return err
 		}
+	}
+	if o.MaxOutputBytes > 0 && uint64(len(out)) > o.MaxOutputBytes {
+		return limitErr("output", o.MaxOutputBytes, uint64(len(out)), "encoded output exceeds MaxOutputBytes")
 	}
 	_, err = w.Write(out)
 	return err
@@ -926,22 +1097,18 @@ func writeBlendingInfo(bw *bitWriter, bi BlendingInfo, numExtra int, fullFrame b
 // 入参: opts 编码选项
 // 返回: uint8 分组尺寸位移值
 func resolveGroupSizeShift(opts EncodeOptions) uint8 {
-	if opts.GroupSize > 0 {
-		switch {
-		case opts.GroupSize <= 128:
-			return 0
-		case opts.GroupSize <= 256:
-			return 1
-		case opts.GroupSize <= 512:
-			return 2
-		default:
-			return 3
-		}
+	switch opts.GroupSize {
+	case 128:
+		return 0
+	case 256:
+		return 1
+	case 512:
+		return 2
+	case 1024:
+		return 3
+	default:
+		return 1
 	}
-	if opts.GroupSizeShift > 0 && opts.GroupSizeShift <= 3 {
-		return uint8(opts.GroupSizeShift)
-	}
-	return 1
 }
 
 // resolveUpsampling 将上采样倍率规范化为JXL支持的1、2、4或8倍
@@ -1507,17 +1674,34 @@ func buildModularEncodeConfig(raster *Raster, hdr *codestreamHeader, opts Encode
 	}
 	ds := max(0, min(4, opts.DecodingSpeed))
 	useSqueeze := (opts.Progressive || (ds < 4 && lossy && effort >= 5 && (raster.Width > 8 || raster.Height > 8))) && !hasWideOrFloat
+	maDepth := 3
+	maGain := 180.0
+	if effort >= 9 {
+		maDepth = 5
+		maGain = 60.0
+	} else if effort >= 8 {
+		maDepth = 4
+		maGain = 100.0
+	}
+	pred := uint8(5)
+	if effort <= 2 {
+		pred = 1
+	}
 	cfg := modularEncodeConfig{
-		useRCT:         raster.ColorChannels == 3 && !hasWideOrFloat,
-		autoRCT:        !hasWideOrFloat && effort >= 7 && ds < 3,
-		usePalette:     !lossy && !hasWideOrFloat && !opts.Progressive && effort >= 5,
-		useSqueeze:     useSqueeze,
-		useWP:          !hasWideIntOrF32 && !useSqueeze && effort >= 6 && ds < 2,
-		useMultiLeafMA: !hasWideIntOrF32 && effort >= 5 && ds < 2,
-		useLZ77:        effort >= 6 && ds < 3,
-		predictor:      5,
-		quantSteps:     qSteps,
-		useANS:         true,
+		useRCT:          raster.ColorChannels == 3 && !hasWideOrFloat,
+		autoRCT:         !hasWideOrFloat && effort >= 7 && ds < 3,
+		usePalette:      !lossy && !hasWideOrFloat && !opts.Progressive && effort >= 4,
+		useDeltaPalette: !lossy && !hasWideOrFloat && !opts.Progressive && effort >= 8 && ds < 2,
+		useSqueeze:      useSqueeze,
+		useWP:           !hasWideIntOrF32 && !useSqueeze && effort >= 6 && ds < 2,
+		useMultiLeafMA:  !hasWideIntOrF32 && effort >= 5 && ds < 2,
+		useCrossChannel: !hasWideIntOrF32 && !lossy && !useSqueeze && effort >= 8 && ds < 2,
+		useLZ77:         effort >= 6 && ds < 3,
+		maMaxDepth:      maDepth,
+		maSplitGain:     maGain,
+		predictor:       pred,
+		quantSteps:      qSteps,
+		useANS:          effort >= 3,
 	}
 	if hasWideIntOrF32 {
 		cfg.predictor = 0
@@ -1573,6 +1757,9 @@ func encodeModularFrameSections(
 	}
 	numSections := 2 + numLFGroups + numGroups*np
 	sections := make([][]byte, numSections)
+	if cfg.useSqueeze && (w > h*gd/2 || h > w*gd/2) {
+		cfg.useSqueeze = false
+	}
 	gmi, globalTransforms, rootCount, usedPalette, globalSqueeze := prepareModularForwardTransforms(channels, cfg)
 	globalCount := 0
 	for i := range gmi.channels {
@@ -1681,63 +1868,64 @@ func encodeModularFrameSections(
 			}
 		}
 	}
+	type taskStage struct {
+		minStream int
+		maxStream int
+		repIdx    int
+	}
+	var stages []taskStage
 	canShareGlobal := len(tasks) > 1
-	uniformRemQ := int32(1)
 	if canShareGlobal {
-		if globalSqueeze {
-			uniformRemQ = tasks[0].quant[0]
-			for _, tk := range tasks {
-				for _, q := range tk.quant {
-					if q != uniformRemQ {
-						canShareGlobal = false
-						break
-					}
-				}
-				if !canShareGlobal {
-					break
+		sameShape := func(a, b groupSubTask) bool {
+			if len(a.chans) != len(b.chans) || len(a.quant) != len(b.quant) {
+				return false
+			}
+			for i := range a.quant {
+				if a.quant[i] != b.quant[i] {
+					return false
 				}
 			}
-		} else {
-			baseLen := len(tasks[0].chans)
-			baseQ := tasks[0].quant
-			for _, tk := range tasks[1:] {
-				if len(tk.chans) != baseLen {
+			return true
+		}
+		for i, tk := range tasks {
+			if len(stages) > 0 && sameShape(tasks[stages[len(stages)-1].repIdx], tk) {
+				st := &stages[len(stages)-1]
+				if tk.streamIdx > st.maxStream {
+					st.maxStream = tk.streamIdx
+				}
+				repArea := 0
+				for _, ch := range tasks[st.repIdx].chans {
+					repArea += ch.w * ch.h
+				}
+				curArea := 0
+				for _, ch := range tk.chans {
+					curArea += ch.w * ch.h
+				}
+				if curArea > repArea {
+					st.repIdx = i
+				}
+			} else {
+				if len(stages) > 0 && tk.streamIdx <= stages[len(stages)-1].maxStream {
 					canShareGlobal = false
 					break
 				}
-				for i, q := range tk.quant {
-					if q != baseQ[i] {
-						canShareGlobal = false
-						break
-					}
-				}
-				if !canShareGlobal {
+				stages = append(stages, taskStage{minStream: tk.streamIdx, maxStream: tk.streamIdx, repIdx: i})
+				if len(stages) > 8 {
+					canShareGlobal = false
 					break
 				}
 			}
 		}
 	}
-	if canShareGlobal {
-		var nonGlobalRoot *maTreeBuildNode
-		if globalSqueeze {
-			bestIdx := 0
-			bestArea := 0
-			for i, ch := range tasks[len(tasks)-1].chans {
-				if ch.w*ch.h > bestArea {
-					bestArea = ch.w * ch.h
-					bestIdx = i
-				}
-			}
-			if cfg.useMultiLeafMA {
-				nonGlobalRoot = buildChannelDataDrivenSubtree(&tasks[len(tasks)-1].chans[bestIdx], 0, uniformRemQ, false, gmi.wp)
-			} else {
-				nonGlobalRoot = &maTreeBuildNode{prop: -1, pred: 0, mul: uniformRemQ}
-			}
-		} else {
-			rep := tasks[0]
+	if canShareGlobal && len(stages) > 0 {
+		stageTrees := make([]*maTreeBuildNode, len(stages))
+		for si, st := range stages {
+			rep := tasks[st.repIdx]
 			repPreds := make([]uint8, len(rep.chans))
 			for i := range repPreds {
-				if usedPalette {
+				if globalSqueeze {
+					repPreds[i] = 0
+				} else if usedPalette {
 					repPreds[i] = 1
 				} else if cfg.useWP {
 					repPreds[i] = 6
@@ -1746,8 +1934,22 @@ func encodeModularFrameSections(
 				}
 			}
 			repMI := &modularImage{channels: rep.chans, wp: gmi.wp}
-			nonGlobalRoot = buildChannelSubtreeMerged(repMI, len(rep.chans), repPreds, rep.quant, cfg.useWP && !usedPalette, cfg.useMultiLeafMA && !usedPalette)
+			stageTrees[si] = buildChannelSubtreeMerged(repMI, len(rep.chans), repPreds, rep.quant, cfg.useWP && !globalSqueeze && !usedPalette, cfg.useMultiLeafMA && !usedPalette, cfg)
 		}
+		var mergeStages func(lo, hi int) *maTreeBuildNode
+		mergeStages = func(lo, hi int) *maTreeBuildNode {
+			if lo == hi {
+				return stageTrees[lo]
+			}
+			mid := (lo + hi) / 2
+			return &maTreeBuildNode{
+				prop:  1,
+				val:   int32(stages[mid].maxStream),
+				left:  mergeStages(mid+1, hi),
+				right: mergeStages(lo, mid),
+			}
+		}
+		nonGlobalRoot := mergeStages(0, len(stages)-1)
 		var treeRoot *maTreeBuildNode
 		activeGlobal := 0
 		for i := range globalCount {
@@ -1781,7 +1983,7 @@ func encodeModularFrameSections(
 					gQuant[i] = max(int32(1), gmi.channels[i].quantStep)
 				}
 			}
-			globalRoot := buildChannelSubtreeMerged(gmi, globalCount, gPreds, gQuant, cfg.useWP && !globalSqueeze && !usedPalette, cfg.useMultiLeafMA && !usedPalette)
+			globalRoot := buildChannelSubtreeMerged(gmi, globalCount, gPreds, gQuant, cfg.useWP && !globalSqueeze && !usedPalette, cfg.useMultiLeafMA && !usedPalette, cfg)
 			treeRoot = &maTreeBuildNode{
 				prop:  1,
 				val:   0,
@@ -2728,4 +2930,116 @@ func encodeVarDCTCodestream(ctx context.Context, raster *Raster, opts EncodeOpti
 		return nil, nil, err
 	}
 	return bw.bytes(), hdr, nil
+}
+
+// cloneEncodeOptions 深拷贝EncodeOptions结构体中的所有切片与指针字段，防止帧副本修改污染原始配置
+// 入参: src 待拷贝的编码选项
+// 返回: EncodeOptions 深拷贝后的独立编码选项副本
+func cloneEncodeOptions(src EncodeOptions) EncodeOptions {
+	cp := src
+	if len(src.ECDistance) > 0 {
+		cp.ECDistance = append([]float32(nil), src.ECDistance...)
+	}
+	if len(src.ECUpsampling) > 0 {
+		cp.ECUpsampling = append([]uint32(nil), src.ECUpsampling...)
+	}
+	if src.UpsamplingWeights != nil {
+		uw := *src.UpsamplingWeights
+		cp.UpsamplingWeights = &uw
+	}
+	if src.ColorEncoding != nil {
+		ce := *src.ColorEncoding
+		cp.ColorEncoding = &ce
+	}
+	if len(src.ICCProfile) > 0 {
+		cp.ICCProfile = append([]byte(nil), src.ICCProfile...)
+	}
+	if src.ToneMapping != nil {
+		tm := *src.ToneMapping
+		cp.ToneMapping = &tm
+	}
+	if src.OpsinInverseMatrix != nil {
+		oim := *src.OpsinInverseMatrix
+		cp.OpsinInverseMatrix = &oim
+	}
+	if src.RestorationFilter != nil {
+		rf := *src.RestorationFilter
+		cp.RestorationFilter = &rf
+	}
+	if src.Preview != nil {
+		cp.Preview = src.Preview.Clone()
+	}
+	if src.CenterPoint != nil {
+		pt := *src.CenterPoint
+		cp.CenterPoint = &pt
+	}
+	if src.NoiseLUT != nil {
+		nl := *src.NoiseLUT
+		cp.NoiseLUT = &nl
+	}
+	if len(src.Splines) > 0 {
+		cp.Splines = make([]Spline, len(src.Splines))
+		for i, sp := range src.Splines {
+			spCopy := sp
+			if len(sp.Points) > 0 {
+				spCopy.Points = append([][2]float64(nil), sp.Points...)
+			}
+			cp.Splines[i] = spCopy
+		}
+	}
+	if len(src.Patches) > 0 {
+		cp.Patches = make([]PatchSpec, len(src.Patches))
+		for i, ps := range src.Patches {
+			psCopy := ps
+			if ps.Source != nil {
+				psCopy.Source = ps.Source.Clone()
+			}
+			if len(ps.Placements) > 0 {
+				psCopy.Placements = append([]PatchPlacement(nil), ps.Placements...)
+			}
+			cp.Patches[i] = psCopy
+		}
+	}
+	if len(src.Exif) > 0 {
+		cp.Exif = append([]byte(nil), src.Exif...)
+	}
+	if len(src.Exifs) > 0 {
+		cp.Exifs = make([][]byte, len(src.Exifs))
+		for i, b := range src.Exifs {
+			cp.Exifs[i] = append([]byte(nil), b...)
+		}
+	}
+	if len(src.ExifTIFFOffsets) > 0 {
+		cp.ExifTIFFOffsets = append([]uint32(nil), src.ExifTIFFOffsets...)
+	}
+	if len(src.XML) > 0 {
+		cp.XML = make([][]byte, len(src.XML))
+		for i, b := range src.XML {
+			cp.XML[i] = append([]byte(nil), b...)
+		}
+	}
+	if len(src.JUMBF) > 0 {
+		cp.JUMBF = make([][]byte, len(src.JUMBF))
+		for i, b := range src.JUMBF {
+			cp.JUMBF[i] = append([]byte(nil), b...)
+		}
+	}
+	if src.GainMap != nil {
+		gm := *src.GainMap
+		gm.Metadata = append([]byte(nil), gm.Metadata...)
+		gm.AltICC = append([]byte(nil), gm.AltICC...)
+		gm.Codestream = append([]byte(nil), gm.Codestream...)
+		cp.GainMap = &gm
+	}
+	if len(src.ExtraBoxes) > 0 {
+		cp.ExtraBoxes = make([]Box, len(src.ExtraBoxes))
+		for i, b := range src.ExtraBoxes {
+			cp.ExtraBoxes[i] = Box{
+				Type:       b.Type,
+				Compressed: b.Compressed,
+				Data:       append([]byte(nil), b.Data...),
+			}
+		}
+	}
+	return cp
 }

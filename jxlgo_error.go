@@ -31,13 +31,14 @@ var ErrUnsupported = errors.New("unsupported jxl feature")
 // ErrLimit 表示输入、像素或工作内存超出用户配置的上限
 var ErrLimit = errors.New("jxl resource limit exceeded")
 
-// ErrClosed 表示解码器已关闭
-var ErrClosed = errors.New("jxl decoder is closed")
+// ErrClosed 表示解码器、流式编码器或帧迭代器已关闭
+var ErrClosed = errors.New("jxl stream is closed")
 
 // FormatError 表示码流、容器或参数格式错误
 type FormatError struct {
 	Op     string
 	Detail string
+	err    error
 }
 
 // UnsupportedError 表示不支持的格式特性或处理能力
@@ -46,12 +47,22 @@ type UnsupportedError struct {
 	Detail string
 }
 
-// LimitError 表示输入、像素或工作内存超出上限
+// LimitError 表示输入、输出、像素或工作内存超出上限
 type LimitError struct {
 	Resource string
 	Limit    uint64
 	Required uint64
 	Detail   string
+}
+
+// DefaultLimits 返回默认安全资源上限配置（256MiB输入、Level5上限268M像素、512MiB工作内存）
+// 返回: Limits 默认资源上限结构体
+func DefaultLimits() Limits {
+	return Limits{
+		MaxInputBytes:  256 << 20,
+		MaxPixels:      1 << 28,
+		MaxMemoryBytes: 512 << 20,
+	}
 }
 
 // Error 返回格式错误描述
@@ -72,11 +83,21 @@ func (e *FormatError) Error() string {
 	return ErrInvalid.Error()
 }
 
-// Unwrap 返回底层哨兵错误ErrInvalid
+// Is 判断目标错误是否为哨兵错误ErrInvalid
+// 入参: target 目标比较错误
+// 返回: bool 是否匹配ErrInvalid
+func (e *FormatError) Is(target error) bool {
+	return e != nil && target == ErrInvalid
+}
+
+// Unwrap 返回底层原因错误或通用哨兵错误ErrInvalid
 // 返回: error 底层错误（接收者为nil时返回nil）
 func (e *FormatError) Unwrap() error {
 	if e == nil {
 		return nil
+	}
+	if e.err != nil {
+		return e.err
 	}
 	return ErrInvalid
 }
@@ -99,8 +120,15 @@ func (e *UnsupportedError) Error() string {
 	return ErrUnsupported.Error()
 }
 
-// Unwrap 返回底层哨兵错误ErrUnsupported
-// 返回: error 底层错误（接收者为nil时返回nil）
+// Is 判断目标错误是否为哨兵错误ErrUnsupported
+// 入参: target 目标比较错误
+// 返回: bool 是否匹配ErrUnsupported
+func (e *UnsupportedError) Is(target error) bool {
+	return e != nil && target == ErrUnsupported
+}
+
+// Unwrap 返回通用哨兵错误ErrUnsupported
+// 返回: error 哨兵错误（接收者为nil时返回nil）
 func (e *UnsupportedError) Unwrap() error {
 	if e == nil {
 		return nil
@@ -132,8 +160,15 @@ func (e *LimitError) Error() string {
 	return ErrLimit.Error()
 }
 
-// Unwrap 返回底层哨兵错误ErrLimit
-// 返回: error 底层错误（接收者为nil时返回nil）
+// Is 判断目标错误是否为哨兵错误ErrLimit
+// 入参: target 目标比较错误
+// 返回: bool 是否匹配ErrLimit
+func (e *LimitError) Is(target error) bool {
+	return e != nil && target == ErrLimit
+}
+
+// Unwrap 返回通用哨兵错误ErrLimit
+// 返回: error 哨兵错误（接收者为nil时返回nil）
 func (e *LimitError) Unwrap() error {
 	if e == nil {
 		return nil
@@ -146,6 +181,21 @@ func (e *LimitError) Unwrap() error {
 // 返回: error 格式错误实例
 func formatErr(op, detail string) error {
 	return &FormatError{Op: op, Detail: detail}
+}
+
+// wrapFormatErr 构造包装底层原因错误的FormatError
+// 入参: op 发生错误的操作名, detail 具体格式错误说明, err 底层原因错误
+// 返回: error 格式错误实例
+func wrapFormatErr(op, detail string, err error) error {
+	if err == nil {
+		return formatErr(op, detail)
+	}
+	if detail == "" {
+		detail = err.Error()
+	} else {
+		detail = detail + ": " + err.Error()
+	}
+	return &FormatError{Op: op, Detail: detail, err: err}
 }
 
 // formatErrf 按格式化模板构造FormatError
@@ -179,11 +229,36 @@ func normalizeContext(ctx context.Context) context.Context {
 	return ctx
 }
 
+// normalizeLimits 将零值字段填充为DefaultLimits安全默认上限，LimitsUnlimited字段保持放开
+// 入参: limits 调用方传入的资源上限配置
+// 返回: Limits 规范化后的有效资源上限
+func normalizeLimits(limits Limits) Limits {
+	def := DefaultLimits()
+	if limits.MaxInputBytes == 0 {
+		limits.MaxInputBytes = def.MaxInputBytes
+	}
+	if limits.MaxPixels == 0 {
+		limits.MaxPixels = def.MaxPixels
+	}
+	if limits.MaxMemoryBytes == 0 {
+		limits.MaxMemoryBytes = def.MaxMemoryBytes
+	}
+	return limits
+}
+
+// limitActive 判断规范化后的单个上限值是否启用有限约束
+// 入参: lim 规范化后的单项上限值
+// 返回: bool 为真表示启用有限上限校验
+func limitActive(lim uint64) bool {
+	return lim > 0 && lim != LimitsUnlimited
+}
+
 // checkLimitsPixels 校验图像总像素数是否超出Limits.MaxPixels上限
 // 入参: limits 资源上限配置, width 图像宽度, height 图像高度
 // 返回: error 超限时返回LimitError，否则返回nil
 func checkLimitsPixels(limits Limits, width, height uint64) error {
-	if limits.MaxPixels == 0 {
+	limits = normalizeLimits(limits)
+	if !limitActive(limits.MaxPixels) {
 		return nil
 	}
 	hi, lo := bits.Mul64(width, height)
@@ -201,7 +276,8 @@ func checkLimitsPixels(limits Limits, width, height uint64) error {
 // 入参: limits 资源上限配置, required 预计内存字节数, detail 超限错误说明
 // 返回: error 超限时返回LimitError，否则返回nil
 func checkLimitsMemory(limits Limits, required uint64, detail string) error {
-	if limits.MaxMemoryBytes == 0 || required <= limits.MaxMemoryBytes {
+	limits = normalizeLimits(limits)
+	if !limitActive(limits.MaxMemoryBytes) || required <= limits.MaxMemoryBytes {
 		return nil
 	}
 	return limitErr("memory", limits.MaxMemoryBytes, required, detail)
@@ -211,7 +287,8 @@ func checkLimitsMemory(limits Limits, required uint64, detail string) error {
 // 入参: limits 资源上限配置, required 输入字节数
 // 返回: error 超限时返回LimitError，否则返回nil
 func checkLimitsInput(limits Limits, required uint64) error {
-	if limits.MaxInputBytes == 0 || required <= limits.MaxInputBytes {
+	limits = normalizeLimits(limits)
+	if !limitActive(limits.MaxInputBytes) || required <= limits.MaxInputBytes {
 		return nil
 	}
 	return limitErr("input", limits.MaxInputBytes, required, "input size exceeds limit")
