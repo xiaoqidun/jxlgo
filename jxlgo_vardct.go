@@ -21,7 +21,7 @@ import (
 	"sync"
 )
 
-// defaultBlockCtxMapValues、coeffFreqContext、coeffNumNonzeroContext与defaultQuantOnce保存VarDCT默认块上下文映射、高频系数上下文与默认反量化矩阵缓存
+// defaultQuantOnce、defaultQuantCached、defaultQuantErr、defaultBlockCtxMapValues、coeffFreqContext与coeffNumNonzeroContext保存VarDCT默认反量化矩阵缓存与高频上下文映射表
 var (
 	defaultQuantOnce   sync.Once
 	defaultQuantCached [17][3][]float64
@@ -1301,6 +1301,37 @@ func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
 		wAdj    = 0.20345139757231578
 		wDiag   = 0.0334829185968739
 	)
+	if vd.anySub {
+		var out [3][]float64
+		for c := range 3 {
+			cw, ch := vd.lfBlocksW[c], vd.lfBlocksH[c]
+			p := vd.lfPlanes[c]
+			if cw < 3 || ch < 3 {
+				out[c] = p
+				continue
+			}
+			oc := make([]float64, cw*ch)
+			copy(oc, p)
+			ic := invDC[c]
+			for y := 1; y < ch-1; y++ {
+				rowOff := y * cw
+				for x := 1; x < cw-1; x++ {
+					idx := rowOff + x
+					s := p[idx]
+					adj := p[idx-1] + p[idx+1] + p[idx-cw] + p[idx+cw]
+					diag := p[idx-cw-1] + p[idx-cw+1] + p[idx+cw-1] + p[idx+cw+1]
+					wa := wCenter*s + wAdj*adj + wDiag*diag
+					gap := max(0.5, math.Abs(wa-s)*ic)
+					if f := 3.0 - 4.0*gap; f > 0 {
+						oc[idx] = (wa-s)*f + s
+					}
+				}
+			}
+			out[c] = oc
+		}
+		vd.lfPlanes = out
+		return
+	}
 	w, h := vd.lfBlocksW[0], vd.lfBlocksH[0]
 	if w < 3 || h < 3 {
 		return
@@ -1417,7 +1448,7 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 						qdc[cc] = vd.lfQuant[cc][qcy*vd.lfBlocksW[cc]+qcx]
 					}
 				}
-				qfMul := vd.blockMeta[(by0+by)*vd.blocksW+(bx0+cbx)].hfMul
+				qfMul := meta.hfMul
 				bCtx := vd.bctx.blockContext(c, info.orderID, qfMul, qdc, useLF)
 				nw := nzW[c]
 				var predNZ int
@@ -1643,9 +1674,9 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 					}
 					dCoeffs[c] = dc
 				}
-				cflX := dCoeffs[0] != nil && vd.chanHShift[0] == vd.chanHShift[1] && vd.chanVShift[0] == vd.chanVShift[1]
-				cflB := dCoeffs[2] != nil && vd.chanHShift[2] == vd.chanHShift[1] && vd.chanVShift[2] == vd.chanVShift[1]
-				if dCoeffs[1] != nil && (cflX || cflB) {
+				if !vd.anySub && dCoeffs[1] != nil && (dCoeffs[0] != nil || dCoeffs[2] != nil) {
+					cflX := dCoeffs[0] != nil
+					cflB := dCoeffs[2] != nil
 					cIdx := (gby/8)*vd.corrW + (gbx / 8)
 					kX := float64(vd.corr.baseCorrX) + float64(vd.xFromY[cIdx])/float64(vd.corr.colourFactor)
 					kB := float64(vd.corr.baseCorrB) + float64(vd.bFromY[cIdx])/float64(vd.corr.colourFactor)

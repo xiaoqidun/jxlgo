@@ -221,19 +221,6 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return StreamNeedMoreInput, err
 	}
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return StreamNeedMoreInput, ErrClosed
-	}
-	closeCtx := p.closeCtx
-	p.mu.Unlock()
-	stepCtx, cancel := context.WithCancel(ctx)
-	stopAfter := context.AfterFunc(closeCtx, cancel)
-	defer func() {
-		stopAfter()
-		cancel()
-	}()
 	p.stepMu.Lock()
 	defer func() {
 		p.mu.Lock()
@@ -246,6 +233,21 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		p.mu.Unlock()
 		p.stepMu.Unlock()
 	}()
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return StreamNeedMoreInput, ErrClosed
+	}
+	closeCtx := p.closeCtx
+	eof := p.eof
+	opts := p.opts
+	ext := p.ext
+	stepCtx, cancel := context.WithCancel(ctx)
+	stopAfter := context.AfterFunc(closeCtx, cancel)
+	defer func() {
+		stopAfter()
+		cancel()
+	}()
 	checkClosed := func() error {
 		p.mu.Lock()
 		cl := p.closed
@@ -255,17 +257,9 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		}
 		return stepCtx.Err()
 	}
-	if err := checkClosed(); err != nil {
-		return StreamNeedMoreInput, err
+	containerWaitMore := func() bool {
+		return ext.format == FormatContainer && !eof && (ext.rawLen() > 0 || ext.inCSBox || (ext.seenJxlp && !ext.seenJxlpEnd))
 	}
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return StreamNeedMoreInput, ErrClosed
-	}
-	eof := p.eof
-	opts := p.opts
-	ext := p.ext
 	sigOK, pumpErr := ext.pump(eof, opts)
 	var warnings []Diagnostic
 	if len(ext.pendingWarnings) > 0 {
@@ -293,7 +287,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		p.lastMetaBoxes = len(ext.pc.boxes)
 	}
 	if p.done {
-		if ext.format == FormatContainer && !eof && ext.rawLen() > 0 {
+		if containerWaitMore() {
 			p.mu.Unlock()
 			emitWarnings()
 			return StreamNeedMoreInput, nil
@@ -359,7 +353,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		return StreamBasicInfo, nil
 	}
 	if p.allFramesEmitted {
-		if ext.format == FormatContainer && !eof && ext.rawLen() > 0 {
+		if containerWaitMore() {
 			p.mu.Unlock()
 			emitWarnings()
 			return StreamNeedMoreInput, nil
@@ -531,6 +525,12 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 			if len(csAvail) == 0 {
 				p.mu.Unlock()
 				if eof {
+					if !opts.AllowPartialFiles {
+						if emittedSnap > 0 || hasRasterSnap {
+							return StreamNeedMoreInput, formatErr("bitstream", "unexpected end of bitstream")
+						}
+						return StreamNeedMoreInput, formatErr("decoder", "codestream produced no visible frames")
+					}
 					if emittedSnap > 0 || hasRasterSnap {
 						p.mu.Lock()
 						if p.closed {
@@ -640,11 +640,14 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 				frameROI = nil
 			}
 			decOpts := opts
-			decOpts.AllowPartialFiles = partialTrunc
+			decOpts.AllowPartialFiles = eof && opts.AllowPartialFiles
 			var raster *Raster
 			var derr error
 			if inf.lfGlobalDone && !partialTrunc && frameROI == nil {
 				raster, derr = finalizeInFlightFrame(stepCtx, inf, payload, decodeFH, hdr, &p.st, decOpts, outROI)
+				if derr != nil && decOpts.AllowPartialFiles && canStopPartialOnErr(stepCtx, derr) {
+					raster, derr = decodeSingleFrame(stepCtx, payload, decodeFH, inf.toc, inf.numGroups, inf.numLFGroups, inf.numSections, hdr, &p.st, decOpts, frameROI, outROI)
+				}
 			} else {
 				raster, derr = decodeSingleFrame(stepCtx, payload, decodeFH, inf.toc, inf.numGroups, inf.numLFGroups, inf.numSections, hdr, &p.st, decOpts, frameROI, outROI)
 			}
@@ -652,7 +655,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 				if cerr := checkClosed(); cerr != nil {
 					return StreamNeedMoreInput, cerr
 				}
-				if partialTrunc && emittedSnap > 0 && canStopPartialOnErr(stepCtx, derr) {
+				if (partialTrunc || (eof && opts.AllowPartialFiles)) && emittedSnap > 0 && canStopPartialOnErr(stepCtx, derr) {
 					p.mu.Lock()
 					if p.closed {
 						p.mu.Unlock()
@@ -711,7 +714,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 					return StreamFrame, nil
 				}
 				if streamDone {
-					if ext.format == FormatContainer && !eof && ext.rawLen() > 0 {
+					if containerWaitMore() {
 						p.allFramesEmitted = true
 						p.mu.Unlock()
 						return StreamNeedMoreInput, nil
@@ -729,7 +732,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 					p.mu.Unlock()
 					return StreamNeedMoreInput, ErrClosed
 				}
-				if ext.format == FormatContainer && !eof && ext.rawLen() > 0 {
+				if containerWaitMore() {
 					p.allFramesEmitted = true
 					p.mu.Unlock()
 					return StreamNeedMoreInput, nil
@@ -742,7 +745,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		}
 		payloadSnap := csAvail[:avail:avail]
 		p.mu.Unlock()
-		if isAnim || opts.ProgressiveDetail == 1 || inf.fh.frameType == FrameLF || inf.fh.frameType == FrameReferenceOnly || inf.numSections == 1 || (!inf.fh.isLast && inf.fh.duration == 0) {
+		if isAnim || opts.ProgressiveDetail == 1 || inf.fh.frameType == FrameLF || inf.fh.frameType == FrameReferenceOnly || inf.fh.frameType == FrameSkipProgressive || inf.numSections == 1 || (!inf.fh.isLast && inf.fh.duration == 0) {
 			return StreamNeedMoreInput, nil
 		}
 		progRaster, progReady, perr := stepInFlightProgressive(stepCtx, inf, payloadSnap, hdr, &p.st, opts, outROI)
@@ -798,6 +801,7 @@ func (p *PushDecoder) Frame() *Frame {
 		return nil
 	}
 	cp := *p.curFrame
+	cp.ECBlend = append([]BlendingInfo(nil), p.curFrame.ECBlend...)
 	return &cp
 }
 
@@ -922,7 +926,7 @@ func NewStreamEncoder(w io.Writer, info Info, opts *EncodeOptions) (*StreamEncod
 		}
 	}
 	if o.GainMap != nil {
-		if err := validateGainMap(o.GainMap); err != nil {
+		if err := validateGainMap(o.GainMap, o.Limits); err != nil {
 			return nil, err
 		}
 	}
@@ -1025,19 +1029,30 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 		effW *= int(up)
 		effH *= int(up)
 	}
+	if err := checkLimitsPixels(se.opts.Limits, uint64(effW), uint64(effH)); err != nil {
+		return err
+	}
+	if err := checkCanvasMemoryLimit(se.opts.Limits, uint64(r.Width), uint64(r.Height), uint64(r.ColorChannels+len(r.ExtraChannels)), "stream encoder frame"); err != nil {
+		return err
+	}
 	haveCrop := frame.X0 != 0 || frame.Y0 != 0 || effW != se.canvasW || effH != se.canvasH
 	numExtra := len(se.hdr.extraChannels)
 	if len(frame.ECBlend) > numExtra {
 		return formatErrf("encoder", "frame %d extra channel blend count exceeds extra channels", se.frameCount)
 	}
-	pickAutoSlot := func() uint8 {
+	pickAutoSlot := func() (uint8, bool) {
 		for _, s := range [3]uint8{1, 2, 3} {
 			if !se.userSlot[s] {
-				return s
+				return s, true
 			}
 		}
-		return 1
+		return 0, false
 	}
+	var pendingSaveRef uint8
+	if se.pending != nil {
+		pendingSaveRef = se.pending.saveRef
+	}
+	pendingSaved := se.savedSlot
 	resolveBlend := func(bi BlendingInfo) (BlendingInfo, error) {
 		if bi.Source > 3 {
 			return bi, formatErrf("encoder", "frame %d blend source out of range", se.frameCount)
@@ -1056,16 +1071,24 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 		if (haveCrop || bi.Mode != BlendReplace) && se.pending != nil {
 			autoSrc := false
 			if bi.Source == 0 && se.pending.frame.Duration > 0 {
-				if se.pending.saveRef != 0 {
-					bi.Source = se.pending.saveRef
+				if pendingSaveRef != 0 {
+					bi.Source = pendingSaveRef
 				} else {
-					bi.Source = pickAutoSlot()
+					slot, ok := pickAutoSlot()
+					if !ok {
+						return bi, formatErrf("encoder", "frame %d has no available reference slot for automatic blending", se.frameCount)
+					}
+					bi.Source = slot
 					autoSrc = true
 				}
 			}
-			if bi.Source != 0 && se.pending.saveRef == 0 && (autoSrc || !se.savedSlot[bi.Source]) {
-				se.pending.saveRef = bi.Source
-				se.savedSlot[bi.Source] = true
+			if bi.Source != 0 {
+				if pendingSaveRef == 0 && (autoSrc || !pendingSaved[bi.Source]) {
+					pendingSaveRef = bi.Source
+					pendingSaved[bi.Source] = true
+				} else if !pendingSaved[bi.Source] && pendingSaveRef != bi.Source {
+					return bi, formatErrf("encoder", "frame %d blend source references unsaved slot %d", se.frameCount, bi.Source)
+				}
 			}
 		}
 		return bi, nil
@@ -1089,6 +1112,8 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 		}
 	}
 	if se.pending != nil {
+		se.pending.saveRef = pendingSaveRef
+		se.savedSlot = pendingSaved
 		if err := se.flushPending(ctx, false); err != nil {
 			return se.fail(err)
 		}
@@ -1407,6 +1432,12 @@ func (e *pushBoxExtractor) pump(eof bool, opts DecodeOptions) (bool, error) {
 			idxVal := binary.BigEndian.Uint32(raw[hdrLen : hdrLen+4])
 			isLast := (idxVal & 0x80000000) != 0
 			seqIdx := idxVal & 0x7fffffff
+			if !isLast && seqIdx == 0x7fffffff {
+				return false, formatErr("container", "jxlp index overflow")
+			}
+			if unbounded && !isLast && (e.minorVersion == 0 || !e.seenJxlpEnd) && !opts.AllowPartialFiles {
+				return false, formatErr("container", "unbounded jxlp box must be terminating")
+			}
 			if e.minorVersion == 0 {
 				if seqIdx != e.nextJxlpIdx {
 					return false, formatErrf("container", "non-sequential jxlp index %d (want %d)", seqIdx, e.nextJxlpIdx)
@@ -1758,8 +1789,17 @@ func advanceInFlightSections(
 			if err != nil {
 				return 0, err
 			}
-			if opts.StrictLevel && st.strictLevel == 5 && len(inf.splines.splines) > 10000 {
-				return 0, formatErr("decoder", "spline count exceeds Level 5 limits")
+			if opts.StrictLevel && st.strictLevel == 5 {
+				if len(inf.splines.splines) > 10000 {
+					return 0, formatErr("decoder", "spline count exceeds Level 5 limits")
+				}
+				var totalPts int
+				for _, sp := range inf.splines.splines {
+					totalPts += len(sp.points)
+					if totalPts > 1<<20 {
+						return 0, formatErr("decoder", "spline point count exceeds Level 5 limits")
+					}
+				}
 			}
 		}
 		if fh.flags&FlagNoise != 0 {
@@ -1820,7 +1860,7 @@ func advanceInFlightSections(
 			return 0, err
 		}
 		if fh.flags&FlagUseLFFrame != 0 {
-			if err := applyLFFrameToChannels(inf.vd, inf.gmod, fh, hdr, inf.lfDequant, st); err != nil {
+			if err := applyLFFrameToChannels(inf.vd, fh, st); err != nil {
 				return 0, err
 			}
 		}
@@ -1899,7 +1939,8 @@ func advanceInFlightSections(
 			if len(readyGroups) == 0 {
 				continue
 			}
-			if err := runWorkers(ctx, opts.Workers, len(readyGroups), func(runCtx context.Context, idx int) error {
+			done := make([]bool, len(readyGroups))
+			err := runWorkers(ctx, opts.Workers, len(readyGroups), func(runCtx context.Context, idx int) error {
 				if err := runCtx.Err(); err != nil {
 					return err
 				}
@@ -1910,15 +1951,22 @@ func advanceInFlightSections(
 						return err
 					}
 				}
-				return decodeModularGroup(pbr, inf.gmod, inf.globalTree, fh, p, g, inf.numGroups, inf.numLFGroups)
-			}); err != nil {
+				if err := decodeModularGroup(pbr, inf.gmod, inf.globalTree, fh, p, g, inf.numGroups, inf.numLFGroups); err != nil {
+					return err
+				}
+				done[idx] = true
+				return nil
+			})
+			for idx, g := range readyGroups {
+				if done[idx] {
+					inf.passGroupsDone[p][g] = true
+					inf.passDoneCount[p]++
+					inf.totalACDone++
+				}
+			}
+			if err != nil {
 				return maxPasses, err
 			}
-			for _, g := range readyGroups {
-				inf.passGroupsDone[p][g] = true
-			}
-			inf.passDoneCount[p] += len(readyGroups)
-			inf.totalACDone += len(readyGroups)
 		}
 	}
 	return maxPasses, nil
@@ -2193,6 +2241,7 @@ func renderInFlightPlanes(
 		}
 	}
 	convertedXYBToICC := false
+	spotRenderedEarly := false
 	if hdr.xybEncoded {
 		applyXYBToLinearTarget(planes, hdr)
 		if hdr.colorEncoding.ColorSpace == ColorSpaceGray {
@@ -2201,6 +2250,16 @@ func renderInFlightPlanes(
 			copy(nextPlanes[1:], planes[3:])
 			planes = nextPlanes
 			numColor = 1
+		}
+		if opts.RenderSpotColor && !hdr.colorEncoding.WantICC && fh.normalFrame && (opts.Uncoalesced || (fh.resetsCanvas && (fh.duration > 0 || fh.isLast) && !fh.canReference)) {
+			for _, ec := range hdr.extraChannels {
+				if ec.Type == ExtraChannelSpotColor {
+					renderSpotColors(planes, hdr, true)
+					spotRenderedEarly = true
+					rawIntPlanes = nil
+					break
+				}
+			}
 		}
 		applyTargetTransferOETF(planes, hdr)
 		needPreBlendICC := hdr.colorEncoding.WantICC && len(hdr.iccProfile) > 0 &&
@@ -2273,11 +2332,11 @@ func renderInFlightPlanes(
 	if commitRefs && !(opts.Uncoalesced || fh.duration > 0 || fh.isLast) {
 		return nil, nil
 	}
-	return finishOutputRaster(canvas, rawIntPlanes, outW, outH, fh, hdr, opts, convertedXYBToICC, outROI)
+	return finishOutputRaster(canvas, rawIntPlanes, outW, outH, fh, hdr, opts, convertedXYBToICC, spotRenderedEarly, outROI)
 }
 
 // finishOutputRaster 执行专色叠加、目标色彩空间转换、解预乘、方向变换与输出裁剪生成最终Raster
-// 入参: canvas 画布通道平面, rawIntPlanes 可选无损整数平面, outW 当前宽度, outH 当前高度, fh 帧头, hdr 码流头, opts 解码选项, convertedXYBToICC 是否已提前执行XYB到ICC转换, outROI 可选输出裁剪矩形
+// 入参: canvas 画布通道平面, rawIntPlanes 可选无损整数平面, outW 当前宽度, outH 当前高度, fh 帧头, hdr 码流头, opts 解码选项, convertedXYBToICC 是否已提前执行XYB到ICC转换, spotRenderedEarly 是否已在线性阶段完成专色渲染, outROI 可选输出裁剪矩形
 // 返回: *Raster 最终输出光栅图像, error 裁剪越界错误
 func finishOutputRaster(
 	canvas [][]float32,
@@ -2287,10 +2346,11 @@ func finishOutputRaster(
 	hdr *codestreamHeader,
 	opts DecodeOptions,
 	convertedXYBToICC bool,
+	spotRenderedEarly bool,
 	outROI *image.Rectangle,
 ) (*Raster, error) {
 	isLinear := hdr.xybEncoded && hdr.colorEncoding.WantICC && !convertedXYBToICC
-	if opts.RenderSpotColor {
+	if opts.RenderSpotColor && !spotRenderedEarly {
 		hasSpot := false
 		for _, ec := range hdr.extraChannels {
 			if ec.Type == ExtraChannelSpotColor {
@@ -2428,7 +2488,7 @@ func renderLFFramePreview(lfBuf *refFrameBuffer, hdr *codestreamHeader, opts Dec
 	}
 	outW, outH := int(hdr.width), int(hdr.height)
 	numColor := hdr.colorChannels()
-	if hdr.xybEncoded {
+	if hdr.xybEncoded || lfBuf.doYCbCr {
 		numColor = 3
 	}
 	numExtra := len(hdr.extraChannels)
@@ -2437,7 +2497,11 @@ func renderLFFramePreview(lfBuf *refFrameBuffer, hdr *codestreamHeader, opts Dec
 	}
 	planes := make([][]float32, numColor+numExtra)
 	for c := range numColor {
-		planes[c] = upsampleBilinearPlane(lfBuf.planes[c], lfBuf.width, lfBuf.height, outW, outH)
+		sw, sh := lfBuf.width, lfBuf.height
+		if c < len(lfBuf.widths) && c < len(lfBuf.heights) && lfBuf.widths[c] > 0 && lfBuf.heights[c] > 0 {
+			sw, sh = lfBuf.widths[c], lfBuf.heights[c]
+		}
+		planes[c] = upsampleBilinearPlane(lfBuf.planes[c], sw, sh, outW, outH)
 	}
 	for e := range numExtra {
 		srcIdx := lfBuf.numColor + e
@@ -2466,8 +2530,16 @@ func renderLFFramePreview(lfBuf *refFrameBuffer, hdr *codestreamHeader, opts Dec
 			planes = nextPlanes
 		}
 		applyTargetTransferOETF(planes, hdr)
+	} else if lfBuf.doYCbCr {
+		ycbcrToRGB(planes[0], planes[1], planes[2])
+		if hdr.colorEncoding.ColorSpace == ColorSpaceGray {
+			nextPlanes := make([][]float32, 1+numExtra)
+			nextPlanes[0] = planes[0]
+			copy(nextPlanes[1:], planes[3:])
+			planes = nextPlanes
+		}
 	}
-	r, err := finishOutputRaster(planes, nil, outW, outH, nil, hdr, opts, false, outROI)
+	r, err := finishOutputRaster(planes, nil, outW, outH, nil, hdr, opts, false, false, outROI)
 	if err != nil {
 		return nil
 	}
@@ -2644,9 +2716,9 @@ func (se *StreamEncoder) initHeader(ctx context.Context, r *Raster, firstFrame F
 	se.protoBitDepth = r.BitDepth
 	se.protoExtra = append([]ExtraChannelInfo(nil), r.ExtraChannels...)
 	se.alphaIdx = r.AlphaIndex()
-	se.useModular = shouldUseModular(r, se.opts)
-	se.useXYB = shouldUseXYB(r, se.opts, se.useModular)
-	hdr := buildCodestreamHeaderFromRaster(r, se.opts, se.useXYB)
+	se.useModular = shouldUseModular(r, fo)
+	se.useXYB = shouldUseXYB(r, fo, se.useModular)
+	hdr := buildCodestreamHeaderFromRaster(r, fo, se.useXYB)
 	hdr.width = uint32(canvasW)
 	hdr.height = uint32(canvasH)
 	if se.info.HaveAnimation || se.info.Animation != (AnimationHeader{}) || firstFrame.Duration > 0 || firstFrame.Timecode > 0 {
@@ -2900,6 +2972,9 @@ func (se *StreamEncoder) writeRawChunk(chunk []byte, isLast bool) error {
 			sub := chunk[pos:end]
 			pos = end
 			idx := se.jxlpIdx
+			if idx > 0x7fffffff || (!(isLast && pos >= len(chunk)) && idx == 0x7fffffff) {
+				return formatErr("container", "jxlp index overflow")
+			}
 			if isLast && pos >= len(chunk) {
 				idx |= 0x80000000
 			}
@@ -2944,6 +3019,12 @@ func streamFrameExceedsLevel5(effW, effH uint64, name string, frameUseModular bo
 	}
 	if (frameUseModular && resolveGroupSizeShift(fo) > 1) || (!frameUseModular && fo.ProgressiveDC > 2) {
 		return true
+	}
+	if len(fo.Patches) > 0 {
+		maxL5Patches := min(uint64(1<<16), uint64(1024)+framePix/4)
+		if uint64(len(fo.Patches)) > maxL5Patches {
+			return true
+		}
 	}
 	if len(fo.Splines) > 10000 {
 		return true

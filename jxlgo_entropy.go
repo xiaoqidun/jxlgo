@@ -1004,17 +1004,14 @@ func newEntropyDecoderInternal(br *bitReader, numDist int, allowLZ77 bool) (*ent
 			}
 		}
 	}
-	if ed.lz77.enabled {
-		ed.window = make([]uint32, lz77WinSize)
-	}
 	return ed, nil
 }
 
 // cloneForStream 共享只读码表并克隆独立解码状态以供单个子流使用
 // 入参: distMultiplier LZ77二维特殊距离行跨度乘数
-// 返回: *entropyDecoder 带有独立状态与滑动窗口的熵解码器副本
+// 返回: *entropyDecoder 带有独立状态与延迟分配滑动窗口的熵解码器副本
 func (ed *entropyDecoder) cloneForStream(distMultiplier uint32) *entropyDecoder {
-	cp := &entropyDecoder{
+	return &entropyDecoder{
 		numDist:         ed.numDist,
 		numClusters:     ed.numClusters,
 		lz77:            ed.lz77,
@@ -1030,10 +1027,6 @@ func (ed *entropyDecoder) cloneForStream(distMultiplier uint32) *entropyDecoder 
 		ans:             ed.ans,
 		distMultiplier:  distMultiplier,
 	}
-	if cp.lz77.enabled {
-		cp.window = make([]uint32, lz77WinSize)
-	}
-	return cp
 }
 
 // readSymbol 按指定聚类从位读取器解码单个哈夫曼或rANS原始符号
@@ -1162,6 +1155,9 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 		if d64 > maxDist {
 			d64 = maxDist
 		}
+		if ed.window == nil {
+			ed.window = make([]uint32, lz77WinSize)
+		}
 		ed.copyPos = ed.numDecoded - uint64(d64)
 		r := ed.window[ed.copyPos&lz77WinMask]
 		ed.copyPos++
@@ -1175,6 +1171,9 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 		return 0, err
 	}
 	if ed.lz77.enabled {
+		if ed.window == nil {
+			ed.window = make([]uint32, lz77WinSize)
+		}
 		ed.window[ed.numDecoded&lz77WinMask] = r
 		ed.numDecoded++
 	}
@@ -1282,18 +1281,41 @@ func buildOptimalPrefixLengths(freqs []uint64, maxBits int) []uint8 {
 		lengths[nodes[active[0]].sym] = 1
 		return lengths
 	}
-	for len(active) > 1 {
-		sort.Slice(active, func(i, j int) bool {
-			if nodes[active[i]].freq != nodes[active[j]].freq {
-				return nodes[active[i]].freq < nodes[active[j]].freq
-			}
-			return active[i] < active[j]
-		})
-		a := active[0]
-		b := active[1]
-		nodes = append(nodes, node{freq: nodes[a].freq + nodes[b].freq, sym: -1, left: a, right: b})
-		active = append(active[2:], len(nodes)-1)
+	sort.Slice(active, func(i, j int) bool {
+		if nodes[active[i]].freq != nodes[active[j]].freq {
+			return nodes[active[i]].freq < nodes[active[j]].freq
+		}
+		return active[i] < active[j]
+	})
+	mergedQ := make([]int, 0, len(active))
+	i1, i2 := 0, 0
+	popMin := func() int {
+		if i1 >= len(active) {
+			v := mergedQ[i2]
+			i2++
+			return v
+		}
+		if i2 >= len(mergedQ) {
+			v := active[i1]
+			i1++
+			return v
+		}
+		if nodes[active[i1]].freq <= nodes[mergedQ[i2]].freq {
+			v := active[i1]
+			i1++
+			return v
+		}
+		v := mergedQ[i2]
+		i2++
+		return v
 	}
+	for (len(active)-i1)+(len(mergedQ)-i2) > 1 {
+		a := popMin()
+		b := popMin()
+		nodes = append(nodes, node{freq: nodes[a].freq + nodes[b].freq, sym: -1, left: a, right: b})
+		mergedQ = append(mergedQ, len(nodes)-1)
+	}
+	root := popMin()
 	var walk func(idx, depth int)
 	maxDepth := 0
 	walk = func(idx, depth int) {
@@ -1308,7 +1330,7 @@ func buildOptimalPrefixLengths(freqs []uint64, maxBits int) []uint8 {
 		walk(nd.left, depth+1)
 		walk(nd.right, depth+1)
 	}
-	walk(active[0], 0)
+	walk(root, 0)
 	if maxDepth > maxBits {
 		limitPrefixLengths(lengths, freqs, maxBits)
 	}
@@ -1339,12 +1361,17 @@ func limitPrefixLengths(lengths []uint8, freqs []uint64, maxBits int) {
 		used += 1 << (maxBits - int(lengths[s]))
 	}
 	for used > maxSpace {
+		changed := false
 		for i := len(syms) - 1; i >= 0 && used > maxSpace; i-- {
 			s := syms[i]
 			if int(lengths[s]) < maxBits {
 				used -= 1 << (maxBits - int(lengths[s]) - 1)
 				lengths[s]++
+				changed = true
 			}
+		}
+		if !changed {
+			break
 		}
 	}
 	for used < maxSpace {
@@ -1443,7 +1470,6 @@ func writePrefixCode(bw *bitWriter, lengths []uint8, alphabetSize int) {
 			if len(s2) == 2 {
 				bw.writeBits(1, 2)
 				bw.writeBits(2, 2)
-				abits := int(ceilLog2(uint32(alphabetSize)))
 				bw.writeBits(uint64(s1), abits)
 				bw.writeBits(uint64(s2[0]), abits)
 				bw.writeBits(uint64(s2[1]), abits)
@@ -1461,7 +1487,6 @@ func writePrefixCode(bw *bitWriter, lengths []uint8, alphabetSize int) {
 			if all2 {
 				bw.writeBits(1, 2)
 				bw.writeBits(3, 2)
-				abits := int(ceilLog2(uint32(alphabetSize)))
 				for _, s := range used {
 					bw.writeBits(uint64(s), abits)
 				}
@@ -1486,7 +1511,6 @@ func writePrefixCode(bw *bitWriter, lengths []uint8, alphabetSize int) {
 			if c1 == 1 && c2 == 1 && len(s3) == 2 {
 				bw.writeBits(1, 2)
 				bw.writeBits(3, 2)
-				abits := int(ceilLog2(uint32(alphabetSize)))
 				bw.writeBits(uint64(s1), abits)
 				bw.writeBits(uint64(s2), abits)
 				bw.writeBits(uint64(s3[0]), abits)
@@ -1621,9 +1645,16 @@ func encodeEntropyStreamPrefix(bw *bitWriter, numDist int, tokens []entropyToken
 		}
 	}
 	if len(configs) != numClusters {
+		var maxVal uint32
+		for _, t := range tokens {
+			if t.val > maxVal {
+				maxVal = t.val
+			}
+		}
+		defCfg := defaultHybridUintConfig(maxVal)
 		configs = make([]hybridUintConfig, numClusters)
 		for i := range configs {
-			configs[i] = hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+			configs[i] = defCfg
 		}
 	}
 	bw.writeBool(false)
@@ -1895,23 +1926,47 @@ func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, s
 		}
 	}
 	if len(configs) != numClusters {
+		var maxVal uint32
+		for _, st := range streams {
+			for _, t := range st {
+				if t.val > maxVal {
+					maxVal = t.val
+				}
+			}
+		}
+		defCfg := defaultHybridUintConfig(maxVal)
 		configs = make([]hybridUintConfig, numClusters)
 		for i := range configs {
-			configs[i] = hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+			configs[i] = defCfg
 		}
 	}
 	maxSym := make([]int, numClusters)
 	globalMaxSym := 0
+	freqs := make([][]uint64, numClusters)
+	for c := range numClusters {
+		freqs[c] = make([]uint64, 256)
+	}
 	for _, st := range streams {
 		for _, t := range st {
 			cl := clusters[t.ctx]
 			tok, _, _ := encodeHybridUintToken(configs[cl], t.val)
-			if int(tok)+1 > maxSym[cl] {
-				maxSym[cl] = int(tok) + 1
+			ti := int(tok)
+			if ti+1 > maxSym[cl] {
+				maxSym[cl] = ti + 1
 			}
-			if int(tok)+1 > globalMaxSym {
-				globalMaxSym = int(tok) + 1
+			if ti+1 > globalMaxSym {
+				globalMaxSym = ti + 1
 			}
+			if ti >= len(freqs[cl]) {
+				ns := len(freqs[cl]) * 2
+				for ns <= ti {
+					ns *= 2
+				}
+				nf := make([]uint64, ns)
+				copy(nf, freqs[cl])
+				freqs[cl] = nf
+			}
+			freqs[cl][ti]++
 		}
 	}
 	logAlpha := uint32(5)
@@ -1931,7 +1986,6 @@ func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, s
 			break
 		}
 	}
-	freqs := make([][]uint64, numClusters)
 	for c := range numClusters {
 		sz := maxSym[c]
 		if sz < 1 {
@@ -1940,13 +1994,12 @@ func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, s
 		if useANS && sz < maxAlpha {
 			sz = maxAlpha
 		}
-		freqs[c] = make([]uint64, sz)
-	}
-	for _, st := range streams {
-		for _, t := range st {
-			cl := clusters[t.ctx]
-			tok, _, _ := encodeHybridUintToken(configs[cl], t.val)
-			freqs[cl][tok]++
+		if len(freqs[c]) < sz {
+			nf := make([]uint64, sz)
+			copy(nf, freqs[c])
+			freqs[c] = nf
+		} else {
+			freqs[c] = freqs[c][:sz]
 		}
 	}
 	bw.writeBool(false)
@@ -2150,9 +2203,16 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 		return nil
 	}
 	if len(configs) != numClusters {
+		var maxVal uint32
+		for _, t := range tokens {
+			if t.val > maxVal {
+				maxVal = t.val
+			}
+		}
+		defCfg := defaultHybridUintConfig(maxVal)
 		configs = make([]hybridUintConfig, numClusters)
 		for i := range configs {
-			configs[i] = hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+			configs[i] = defCfg
 		}
 	}
 	minSymbol := uint32(224)
@@ -2160,7 +2220,11 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 	lzLenConf := hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
 	distConf := hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
 	var maxTok uint32
+	var maxTokenVal uint32
 	for _, t := range tokens {
+		if t.val > maxTokenVal {
+			maxTokenVal = t.val
+		}
 		cl := clusters[t.ctx]
 		tok, _, _ := encodeHybridUintToken(configs[cl], t.val)
 		if uint32(tok) > maxTok {
@@ -2176,12 +2240,18 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 	}
 	origConfigs := configs
 	if maxTok >= minSymbol && preferANS {
+		tightMSB := uint32(1)
+		maxTightTok := uint32(65)
+		if maxTokenVal >= 1<<30 {
+			tightMSB = 2
+			maxTightTok = 123
+		}
 		tightCfgs := make([]hybridUintConfig, numClusters)
 		for i := range numClusters {
-			tightCfgs[i] = hybridUintConfig{splitExponent: 3, split: 8, msbInToken: 1, lsbInToken: 0}
+			tightCfgs[i] = hybridUintConfig{splitExponent: 3, split: 8, msbInToken: tightMSB, lsbInToken: 0}
 		}
 		configs = tightCfgs
-		maxTok = 65
+		maxTok = maxTightTok
 	}
 	maxLZSym := uint32(256)
 	if maxTok >= minSymbol {
@@ -2409,6 +2479,352 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 	return nil
 }
 
+// defaultHybridUintConfig 按最大令牌值选择不超29位尾数宽度的默认混合无符号整数配置
+// 入参: maxVal 令牌流中的最大无符号值
+// 返回: hybridUintConfig 合规的混合无符号整数配置
+func defaultHybridUintConfig(maxVal uint32) hybridUintConfig {
+	msb := uint32(1)
+	if maxVal >= 1<<30 {
+		msb = 2
+	}
+	return hybridUintConfig{splitExponent: 4, split: 16, msbInToken: msb, lsbInToken: 0}
+}
+
+// buildAndWriteEntropyEncoderWithLZ77 支持多条令牌流联合统计并按需启用LZ77共享码表的熵编码器构建函数
+// 入参: bw 目标位写入器, numDist 上下文数量, clusters 上下文到聚类映射表, streams 参与联合统计的令牌流集合, streamMults 各流对应的LZ77二维行跨度乘数, configs 各聚类混合无符号整数配置, preferANS 是否优先使用rANS编码, useLZ77 是否尝试启用共享LZ77匹配
+// 返回: *entropyEncoder 构建好的共享熵编码器, [][]rawEncSym 启用LZ77时各流对应的原始符号序列（未启用为nil）, error 编码错误
+func buildAndWriteEntropyEncoderWithLZ77(
+	bw *bitWriter,
+	numDist int,
+	clusters []uint8,
+	streams [][]entropyToken,
+	streamMults []uint32,
+	configs []hybridUintConfig,
+	preferANS bool,
+	useLZ77 bool,
+) (*entropyEncoder, [][]rawEncSym, error) {
+	if numDist <= 0 {
+		numDist = 1
+	}
+	if !useLZ77 || len(streams) == 0 {
+		ee, err := buildAndWriteEntropyEncoder(bw, numDist, clusters, streams, configs, preferANS)
+		return ee, nil, err
+	}
+	if len(clusters) != numDist {
+		clusters = make([]uint8, numDist)
+	}
+	numClusters := 1
+	for _, c := range clusters {
+		if int(c)+1 > numClusters {
+			numClusters = int(c) + 1
+		}
+	}
+	if numClusters >= 255 {
+		ee, err := buildAndWriteEntropyEncoder(bw, numDist, clusters, streams, configs, preferANS)
+		return ee, nil, err
+	}
+	var maxTokenVal uint32
+	totalTokens := 0
+	for _, st := range streams {
+		totalTokens += len(st)
+		for _, t := range st {
+			if t.val > maxTokenVal {
+				maxTokenVal = t.val
+			}
+		}
+	}
+	if totalTokens < 64 {
+		ee, err := buildAndWriteEntropyEncoder(bw, numDist, clusters, streams, configs, preferANS)
+		return ee, nil, err
+	}
+	origConfigs := configs
+	if len(configs) != numClusters {
+		defCfg := defaultHybridUintConfig(maxTokenVal)
+		configs = make([]hybridUintConfig, numClusters)
+		for i := range configs {
+			configs[i] = defCfg
+		}
+	}
+	var maxTok uint32
+	for _, st := range streams {
+		for _, t := range st {
+			cl := clusters[t.ctx]
+			tok, _, _ := encodeHybridUintToken(configs[cl], t.val)
+			if uint32(tok) > maxTok {
+				maxTok = uint32(tok)
+			}
+		}
+	}
+	if maxTok >= 256 {
+		ee, err := buildAndWriteEntropyEncoder(bw, numDist, clusters, streams, origConfigs, preferANS)
+		return ee, nil, err
+	}
+	minSymbol := uint32(224)
+	const minLength = uint32(3)
+	lzLenConf := hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+	distConf := hybridUintConfig{splitExponent: 4, split: 16, msbInToken: 1, lsbInToken: 0}
+	if maxTok >= minSymbol && preferANS {
+		tightMSB := uint32(1)
+		maxTightTok := uint32(65)
+		if maxTokenVal >= 1<<30 {
+			tightMSB = 2
+			maxTightTok = 123
+		}
+		tightCfgs := make([]hybridUintConfig, numClusters)
+		for i := range numClusters {
+			tightCfgs[i] = hybridUintConfig{splitExponent: 3, split: 8, msbInToken: tightMSB, lsbInToken: 0}
+		}
+		configs = tightCfgs
+		maxTok = maxTightTok
+	}
+	maxLZSym := uint32(256)
+	if maxTok >= minSymbol {
+		minSymbol = 256
+		maxLZSym = 512
+	}
+	distCluster := uint8(numClusters)
+	totalClusters := numClusters + 1
+	allClusters := make([]uint8, numDist+1)
+	copy(allClusters, clusters)
+	allClusters[numDist] = distCluster
+	allConfigs := make([]hybridUintConfig, totalClusters)
+	copy(allConfigs, configs)
+	allConfigs[distCluster] = distConf
+	const hashBits = 15
+	const hashSize = 1 << hashBits
+	head := make([]int32, hashSize)
+	hash3 := func(a, b, c uint32) uint32 {
+		h := a*2654435761 ^ b*2246822519 ^ c*3266489917
+		return (h >> (32 - hashBits)) & (hashSize - 1)
+	}
+	allSyms := make([][]rawEncSym, len(streams))
+	totalMatched := 0
+	for sIdx, tokens := range streams {
+		n := len(tokens)
+		if n == 0 {
+			continue
+		}
+		var mult uint32
+		if sIdx < len(streamMults) {
+			mult = streamMults[sIdx]
+		}
+		specialDistMap := buildLZ77SpecialDistMap(mult)
+		for i := range head {
+			head[i] = -1
+		}
+		syms := make([]rawEncSym, 0, n)
+		for i := 0; i < n; {
+			bestLen := 0
+			bestDist := uint32(0)
+			if i+int(minLength) <= n {
+				h := hash3(tokens[i].val, tokens[i+1].val, tokens[i+2].val)
+				prev := int(head[h])
+				head[h] = int32(i)
+				if prev >= 0 && i-prev <= lz77WinSize {
+					maxL := min(n-i, 4096)
+					l := 0
+					for l < maxL && tokens[prev+l].val == tokens[i+l].val {
+						l++
+					}
+					if l >= int(minLength) {
+						bestLen = l
+						bestDist = uint32(i - prev)
+					}
+				}
+				if bestLen == 0 && i > 0 && tokens[i-1].val == tokens[i].val {
+					maxL := min(n-i, 4096)
+					l := 0
+					for l < maxL && tokens[i-1+l].val == tokens[i+l].val {
+						l++
+					}
+					if l >= int(minLength) {
+						bestLen = l
+						bestDist = 1
+					}
+				}
+			}
+			if bestLen >= int(minLength) {
+				cl := allClusters[tokens[i].ctx]
+				lTok, lNb, lEb := encodeHybridUintToken(lzLenConf, uint32(bestLen)-minLength)
+				dCode := encodeLZ77DistCode(bestDist, mult, specialDistMap)
+				dTok, dNb, dEb := encodeHybridUintToken(distConf, dCode)
+				if minSymbol+uint32(lTok) < maxLZSym && uint32(dTok) < 256 {
+					syms = append(syms, rawEncSym{cluster: cl, sym: minSymbol + uint32(lTok), nb: lNb, eb: lEb})
+					syms = append(syms, rawEncSym{cluster: distCluster, sym: uint32(dTok), nb: dNb, eb: dEb})
+					totalMatched += bestLen
+					end := min(i+bestLen, n-2)
+					for k := i + 1; k < end; k++ {
+						head[hash3(tokens[k].val, tokens[k+1].val, tokens[k+2].val)] = int32(k)
+					}
+					i += bestLen
+					continue
+				}
+			}
+			cl := allClusters[tokens[i].ctx]
+			tok, nb, eb := encodeHybridUintToken(allConfigs[cl], tokens[i].val)
+			syms = append(syms, rawEncSym{cluster: cl, sym: uint32(tok), nb: nb, eb: eb})
+			i++
+		}
+		allSyms[sIdx] = syms
+	}
+	if totalMatched*10 < totalTokens*2 {
+		ee, err := buildAndWriteEntropyEncoder(bw, numDist, clusters, streams, origConfigs, preferANS)
+		return ee, nil, err
+	}
+	const logAlpha = 8
+	const maxAlpha = 1 << logAlpha
+	useANS := preferANS
+	for i := range totalClusters {
+		if allConfigs[i].splitExponent > logAlpha {
+			useANS = false
+			break
+		}
+	}
+	maxSym := make([]int, totalClusters)
+	for _, syms := range allSyms {
+		for _, s := range syms {
+			if int(s.sym)+1 > maxSym[s.cluster] {
+				maxSym[s.cluster] = int(s.sym) + 1
+			}
+			if int(s.sym) >= maxAlpha {
+				useANS = false
+			}
+		}
+	}
+	freqs := make([][]uint64, totalClusters)
+	for c := range totalClusters {
+		sz := max(maxSym[c], 1)
+		if useANS && sz < maxAlpha {
+			sz = maxAlpha
+		}
+		freqs[c] = make([]uint64, sz)
+	}
+	for _, syms := range allSyms {
+		for _, s := range syms {
+			freqs[s.cluster][s.sym]++
+		}
+	}
+	bw.writeBool(true)
+	if err := bw.writeU32(minSymbol, 224, 0, 512, 0, 4096, 0, 8, 15); err != nil {
+		return nil, nil, err
+	}
+	if err := bw.writeU32(minLength, 3, 0, 4, 0, 5, 2, 9, 8); err != nil {
+		return nil, nil, err
+	}
+	writeHybridUintConfig(bw, lzLenConf, 8)
+	writeContextMap(bw, allClusters, totalClusters)
+	ee := &entropyEncoder{
+		clusters:  allClusters,
+		configs:   allConfigs,
+		usePrefix: !useANS,
+	}
+	if !useANS {
+		bw.writeBool(true)
+		for i := range totalClusters {
+			writeHybridUintConfig(bw, allConfigs[i], 15)
+		}
+		for c := range totalClusters {
+			cnt := max(maxSym[c], 1)
+			if cnt <= 1 {
+				bw.writeBool(false)
+			} else {
+				bw.writeBool(true)
+				nBits := uint32(bits.Len32(uint32(cnt-1)) - 1)
+				bw.writeBits(uint64(nBits), 4)
+				bw.writeBits(uint64(uint32(cnt-1)-(1<<nBits)), int(nBits))
+			}
+		}
+		ee.huffEnc = make([][]huffEncCode, totalClusters)
+		for c := range totalClusters {
+			cnt := max(maxSym[c], 1)
+			lens := buildOptimalPrefixLengths(freqs[c][:cnt], 15)
+			writePrefixCode(bw, lens, cnt)
+			ee.huffEnc[c] = buildCanonicalHuffEnc(lens)
+		}
+		return ee, allSyms, nil
+	}
+	bw.writeBool(false)
+	bw.writeBits(logAlpha-5, 2)
+	for i := range totalClusters {
+		writeHybridUintConfig(bw, allConfigs[i], logAlpha)
+	}
+	ee.allCounts = make([][]uint32, totalClusters)
+	ee.invAlias = make([][][]uint16, totalClusters)
+	const logBucket = ansLogTabSize - logAlpha
+	const bucketMask = (1 << logBucket) - 1
+	for c := range totalClusters {
+		counts, alphaSz := normalizeANSCounts(freqs[c], maxAlpha)
+		writeANSDistribution(bw, counts, alphaSz)
+		ee.allCounts[c] = counts
+		dist, err := buildAliasTable(counts, alphaSz, logAlpha)
+		if err != nil {
+			return nil, nil, err
+		}
+		inv := make([][]uint16, maxAlpha)
+		for s := range alphaSz {
+			if counts[s] > 0 {
+				inv[s] = make([]uint16, counts[s])
+			}
+		}
+		for x := range ansTabSize {
+			bi := uint32(x) >> logBucket
+			pos := uint32(x) & bucketMask
+			var sym, off uint32
+			if pos >= uint32(dist.cutoffs[bi]) {
+				sym = uint32(dist.symbols[bi])
+				off = uint32(dist.offsets[bi]) + pos
+			} else {
+				sym = bi
+				off = pos
+			}
+			inv[sym][off] = uint16(x)
+		}
+		ee.invAlias[c] = inv
+	}
+	return ee, allSyms, nil
+}
+
+// encodeRawSyms 使用共享哈夫曼或rANS码表将预先LZ77匹配转换的原始符号序列编码写入位写入器
+// 入参: bw 目标位写入器, syms 预先转换的原始符号序列
+func (ee *entropyEncoder) encodeRawSyms(bw *bitWriter, syms []rawEncSym) {
+	if ee.usePrefix {
+		for _, s := range syms {
+			hc := ee.huffEnc[s.cluster][s.sym]
+			if hc.bits > 0 {
+				bw.writeBits(uint64(hc.code), int(hc.bits))
+			}
+			if s.nb > 0 {
+				bw.writeBits(uint64(s.eb), int(s.nb))
+			}
+		}
+		return
+	}
+	type bitChunk struct {
+		val  uint32
+		bits uint8
+	}
+	stack := make([]bitChunk, 0, len(syms)*2)
+	state := uint32(ansSignature)
+	for i := len(syms) - 1; i >= 0; i-- {
+		s := syms[i]
+		if s.nb > 0 {
+			stack = append(stack, bitChunk{val: s.eb, bits: s.nb})
+		}
+		freq := ee.allCounts[s.cluster][s.sym]
+		if uint64(state) >= (uint64(freq) << 20) {
+			stack = append(stack, bitChunk{val: state & 0xffff, bits: 16})
+			state >>= 16
+		}
+		q := state / freq
+		r := state % freq
+		state = (q << ansLogTabSize) | uint32(ee.invAlias[s.cluster][s.sym][r])
+	}
+	bw.writeBits(uint64(state), 32)
+	for i := len(stack) - 1; i >= 0; i-- {
+		bw.writeBits(uint64(stack[i].val), int(stack[i].bits))
+	}
+}
+
 // clusterHistograms 基于香农熵与分布头开销增量对初始聚类执行贪心合并以压缩熵流体积
 // 入参: clusters 初始上下文到聚类映射表, streams 参与联合统计的令牌流集合, cfg 混合无符号整数配置, maxClusters 目标最大聚类数
 // 返回: []uint8 合并重编号后的上下文聚类映射表, int 合并后的活跃聚类总数
@@ -2488,14 +2904,38 @@ func clusterHistograms(clusters []uint8, streams [][]entropyToken, cfg hybridUin
 		return entropy + hdr
 	}
 	costs := make([]float64, k)
+	maxBins := make([]int, k)
 	active := make([]bool, k)
 	parent := make([]int, k)
 	for i := range k {
-		costs[i] = histCost(hists[i], totals[i])
+		mb := 0
+		for b := bins - 1; b >= 0; b-- {
+			if hists[i][b] > 0 {
+				mb = b + 1
+				break
+			}
+		}
+		maxBins[i] = mb
+		costs[i] = histCost(hists[i][:mb], totals[i])
 		active[i] = true
 		parent[i] = i
 	}
 	merged := make([]uint64, bins)
+	pairDelta := make([]float64, k*k)
+	calcPair := func(i, j int) float64 {
+		hi := hists[i]
+		hj := hists[j]
+		lim := max(maxBins[i], maxBins[j])
+		for b := range lim {
+			merged[b] = hi[b] + hj[b]
+		}
+		return histCost(merged[:lim], totals[i]+totals[j]) - costs[i] - costs[j]
+	}
+	for i := range k {
+		for j := i + 1; j < k; j++ {
+			pairDelta[i*k+j] = calcPair(i, j)
+		}
+	}
 	activeCount := k
 	for activeCount > 1 {
 		bestI, bestJ := -1, -1
@@ -2504,16 +2944,13 @@ func clusterHistograms(clusters []uint8, streams [][]entropyToken, cfg hybridUin
 			if !active[i] {
 				continue
 			}
+			row := i * k
 			for j := i + 1; j < k; j++ {
 				if !active[j] {
 					continue
 				}
-				for b := range bins {
-					merged[b] = hists[i][b] + hists[j][b]
-				}
-				delta := histCost(merged, totals[i]+totals[j]) - costs[i] - costs[j]
-				if delta < bestDelta {
-					bestDelta = delta
+				if d := pairDelta[row+j]; d < bestDelta {
+					bestDelta = d
 					bestI = i
 					bestJ = j
 				}
@@ -2522,15 +2959,27 @@ func clusterHistograms(clusters []uint8, streams [][]entropyToken, cfg hybridUin
 		if bestI < 0 || (activeCount <= maxClusters && bestDelta >= 0) {
 			break
 		}
-		for b := range bins {
+		lim := max(maxBins[bestI], maxBins[bestJ])
+		for b := range lim {
 			hists[bestI][b] += hists[bestJ][b]
 		}
+		maxBins[bestI] = lim
 		totals[bestI] += totals[bestJ]
-		costs[bestI] = histCost(hists[bestI], totals[bestI])
+		costs[bestI] = histCost(hists[bestI][:lim], totals[bestI])
 		active[bestJ] = false
 		for m := range k {
 			if parent[m] == bestJ {
 				parent[m] = bestI
+			}
+		}
+		for m := range k {
+			if !active[m] || m == bestI {
+				continue
+			}
+			if m < bestI {
+				pairDelta[m*k+bestI] = calcPair(m, bestI)
+			} else {
+				pairDelta[bestI*k+m] = calcPair(bestI, m)
 			}
 		}
 		activeCount--

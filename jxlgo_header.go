@@ -132,6 +132,9 @@ type codestreamHeader struct {
 	up2Weights    [15]float32
 	up4Weights    [55]float32
 	up8Weights    [210]float32
+	hasCustomUp2  bool
+	hasCustomUp4  bool
+	hasCustomUp8  bool
 	iccProfile    []byte
 }
 
@@ -1144,6 +1147,7 @@ func readCodestreamHeader(br *bitReader, limits Limits) (*codestreamHeader, erro
 			return nil, err
 		}
 		if cwMask&1 != 0 {
+			hdr.hasCustomUp2 = true
 			for i := range 15 {
 				hdr.up2Weights[i], err = br.readF16()
 				if err != nil {
@@ -1152,6 +1156,7 @@ func readCodestreamHeader(br *bitReader, limits Limits) (*codestreamHeader, erro
 			}
 		}
 		if cwMask&2 != 0 {
+			hdr.hasCustomUp4 = true
 			for i := range 55 {
 				hdr.up4Weights[i], err = br.readF16()
 				if err != nil {
@@ -1160,6 +1165,7 @@ func readCodestreamHeader(br *bitReader, limits Limits) (*codestreamHeader, erro
 			}
 		}
 		if cwMask&4 != 0 {
+			hdr.hasCustomUp8 = true
 			for i := range 210 {
 				hdr.up8Weights[i], err = br.readF16()
 				if err != nil {
@@ -1341,20 +1347,20 @@ func writeCodestreamHeader(bw *bitWriter, hdr *codestreamHeader) error {
 	}
 	customOM := hdr.xybEncoded && om != defaultOpsinInverseMatrix
 	up2 := hdr.up2Weights
-	if up2 == ([15]float32{}) {
+	if !hdr.hasCustomUp2 && up2 == ([15]float32{}) {
 		up2 = defaultUp2Weights
 	}
 	up4 := hdr.up4Weights
-	if up4 == ([55]float32{}) {
+	if !hdr.hasCustomUp4 && up4 == ([55]float32{}) {
 		up4 = defaultUp4Weights
 	}
 	up8 := hdr.up8Weights
-	if up8 == ([210]float32{}) {
+	if !hdr.hasCustomUp8 && up8 == ([210]float32{}) {
 		up8 = defaultUp8Weights
 	}
-	customUp2 := up2 != defaultUp2Weights
-	customUp4 := up4 != defaultUp4Weights
-	customUp8 := up8 != defaultUp8Weights
+	customUp2 := hdr.hasCustomUp2 || up2 != defaultUp2Weights
+	customUp4 := hdr.hasCustomUp4 || up4 != defaultUp4Weights
+	customUp8 := hdr.hasCustomUp8 || up8 != defaultUp8Weights
 	defaultTransform := !customOM && !customUp2 && !customUp4 && !customUp8
 	bw.writeBool(defaultTransform)
 	if !defaultTransform {

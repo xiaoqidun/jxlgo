@@ -233,11 +233,11 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 	if opts != nil {
 		o = *opts
 	}
-	raw, err := readAllWithLimit(r, o.Limits.MaxInputBytes)
+	raw, err := readAllWithLimits(ctx, r, o.Limits)
 	if err != nil {
 		return err
 	}
-	pj, err := parseJPEGForTranscode(raw, o.Limits)
+	pj, err := parseJPEGForTranscode(raw, o.Limits, o.SkipReconstruction)
 	if err != nil {
 		return err
 	}
@@ -246,6 +246,13 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 			return unsupportedErr("jpeg", "4-component CMYK/YCCK JPEG requires SkipReconstruction")
 		}
 		return transcodeCMYKJPEG(ctx, w, pj, o)
+	}
+	hasWideSub := false
+	for c := range pj.jd.numComp {
+		if pj.hSamp[c] > 2 || pj.vSamp[c] > 2 {
+			hasWideSub = true
+			break
+		}
 	}
 	if !o.SkipReconstruction && len(pj.jd.quantTables) > 3 {
 		return unsupportedErr("jpeg", "jbrd supports at most 3 quantization tables")
@@ -270,7 +277,14 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 			if usedQT[qi] {
 				continue
 			}
-			if qi == 0 || pj.quantVals[qt.index] != pj.quantVals[pj.jd.quantTables[qi-1].index] {
+			matchedByID := false
+			for uj, uqt := range pj.jd.quantTables {
+				if usedQT[uj] && uqt.index == qt.index {
+					matchedByID = true
+					break
+				}
+			}
+			if !matchedByID && (qi == 0 || pj.quantVals[qt.index] != pj.quantVals[pj.jd.quantTables[qi-1].index]) {
 				return unsupportedErr("jpeg", "JPEG contains non-trivial unused quantization table")
 			}
 		}
@@ -284,6 +298,16 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 		}
 	}
 	doYCbCr := !isRGB
+	if hasWideSub || (!doYCbCr && o.SkipReconstruction && func() bool {
+		for c := range pj.jd.numComp {
+			if pj.hSamp[c] != 1 || pj.vSamp[c] != 1 {
+				return true
+			}
+		}
+		return false
+	}()) {
+		return transcodeDecodedJPEG(ctx, w, pj, isRGB, o)
+	}
 	if !doYCbCr {
 		for c := range pj.jd.numComp {
 			if pj.hSamp[c] != 1 || pj.vSamp[c] != 1 {
@@ -493,6 +517,15 @@ func TranscodeJPEG(ctx context.Context, w io.Writer, r io.Reader, opts *JPEGTran
 	q := vardctQuantizer{globalScale: globalScale, quantLF: quantLF}
 	bctx := blockCtxMap{ctxMap: defaultBlockCtxMapValues, numBlockCtx: 15}
 	corr := lfChannelCorr{colourFactor: 84, baseCorrX: 0, baseCorrB: 0, xFactorLF: 128, bFactorLF: 128}
+	bwEst := uint64((pj.width + 7) / 8)
+	bhEst := uint64((pj.height + 7) / 8)
+	hiVD, vdMem := bits.Mul64(bwEst*bhEst, 3*256+32)
+	if hiVD != 0 {
+		vdMem = math.MaxUint64
+	}
+	if err := checkLimitsMemory(o.Limits, vdMem, "JPEG transcode VarDCT buffers"); err != nil {
+		return err
+	}
 	vd := initVarDCTFrameData(fh, lfDequant, q, bctx, corr)
 	for i := range vd.blockMeta {
 		vd.blockMeta[i] = vardctBlockMeta{dctType: dct8x8, hfMul: 1, isStart: true}
@@ -621,125 +654,9 @@ func transcodeCMYKJPEG(ctx context.Context, w io.Writer, pj *parsedJPEG, o JPEGT
 			return formatErrf("jpeg", "missing quantization table %d", tq)
 		}
 	}
-	maxHS, maxVS := 1, 1
-	for c := range 4 {
-		if pj.hSamp[c] > maxHS {
-			maxHS = pj.hSamp[c]
-		}
-		if pj.vSamp[c] > maxVS {
-			maxVS = pj.vSamp[c]
-		}
-	}
-	var totalMem uint64
-	nPix64 := uint64(pj.width) * uint64(pj.height)
-	for c := range 4 {
-		if pj.hSamp[c] == maxHS && pj.vSamp[c] == maxVS {
-			totalMem += nPix64 * 4
-		} else {
-			totalMem += uint64(pj.compBlocksW[c]*8)*uint64(pj.compBlocksH[c]*8)*4 + nPix64*4
-		}
-	}
-	totalMem += nPix64 * 4 * 8
-	if err := checkLimitsMemory(o.Limits, totalMem, "CMYK JPEG transcode buffers"); err != nil {
+	compFull, err := decodeJPEGComponentsToFullPlanes(ctx, pj, qVals[:], 4, o.Workers, o.Limits, "CMYK JPEG transcode buffers")
+	if err != nil {
 		return err
-	}
-	compFull := make([][]float32, 4)
-	for c := range 4 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		bw, bh := pj.compBlocksW[c], pj.compBlocksH[c]
-		cw, ch := bw*8, bh*8
-		sameRes := pj.hSamp[c] == maxHS && pj.vSamp[c] == maxVS
-		var dst []float32
-		dstW := cw
-		if sameRes {
-			dst = make([]float32, pj.width*pj.height)
-			dstW = pj.width
-		} else {
-			dst = make([]float32, cw*ch)
-		}
-		if err := runWorkers(ctx, o.Workers, bh, func(_ context.Context, by int) error {
-			var deq, spat [64]float64
-			for bx := range bw {
-				blk := &pj.compCoeffs[c][by*bw+bx]
-				for y := range 8 {
-					for x := range 8 {
-						deq[x*8+y] = float64(blk[y*8+x]) * float64(qVals[c][x*8+y])
-					}
-				}
-				idct2DInto(deq[:], spat[:], 8, 8, nil)
-				maxDY := 8
-				maxDX := 8
-				if sameRes {
-					maxDY = min(8, pj.height-by*8)
-					maxDX = min(8, pj.width-bx*8)
-					if maxDY <= 0 || maxDX <= 0 {
-						continue
-					}
-				}
-				for dy := range maxDY {
-					rowOff := (by*8+dy)*dstW + bx*8
-					for dx := range maxDX {
-						v := spat[dy*8+dx]/8.0 + 128.0
-						if v < 0 {
-							v = 0
-						} else if v > 255 {
-							v = 255
-						}
-						dst[rowOff+dx] = float32(v)
-					}
-				}
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-		if sameRes {
-			compFull[c] = dst
-			continue
-		}
-		full := make([]float32, pj.width*pj.height)
-		sxRatio := float64(pj.hSamp[c]) / float64(maxHS)
-		syRatio := float64(pj.vSamp[c]) / float64(maxVS)
-		srcW := (pj.width*pj.hSamp[c] + maxHS - 1) / maxHS
-		srcH := (pj.height*pj.vSamp[c] + maxVS - 1) / maxVS
-		if err := runWorkers(ctx, o.Workers, pj.height, func(_ context.Context, y int) error {
-			fy := (float64(y)+0.5)*syRatio - 0.5
-			if fy < 0 {
-				fy = 0
-			}
-			y0 := int(math.Floor(fy))
-			y1 := min(y0+1, srcH-1)
-			wy := fy - float64(y0)
-			if y0 >= srcH {
-				y0 = srcH - 1
-				wy = 0
-			}
-			rowDst := full[y*pj.width : (y+1)*pj.width]
-			row0 := dst[y0*cw : (y0+1)*cw]
-			row1 := dst[y1*cw : (y1+1)*cw]
-			for x := range pj.width {
-				fx := (float64(x)+0.5)*sxRatio - 0.5
-				if fx < 0 {
-					fx = 0
-				}
-				x0 := int(math.Floor(fx))
-				x1 := min(x0+1, srcW-1)
-				wx := fx - float64(x0)
-				if x0 >= srcW {
-					x0 = srcW - 1
-					wx = 0
-				}
-				v0 := float64(row0[x0])*(1-wx) + float64(row0[x1])*wx
-				v1 := float64(row1[x0])*(1-wx) + float64(row1[x1])*wx
-				rowDst[x] = float32(v0*(1-wy) + v1*wy)
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-		compFull[c] = full
 	}
 	isYCCK := pj.hasAdobeAPP14 && pj.adobeTransform == 2
 	nPix := pj.width * pj.height
@@ -773,7 +690,7 @@ func transcodeCMYKJPEG(ctx context.Context, w io.Writer, pj *parsedJPEG, o JPEGT
 				cb := float64(compFull[1][i]) - 128.0
 				cr := float64(compFull[2][i]) - 128.0
 				c0 = clampByte(yv + 1.402*cr)
-				c1 = clampByte(yv - 0.344136*cb - 0.714136*cr)
+				c1 = clampByte(yv - 0.34413628620102214*cb - 0.71413628620102214*cr)
 				c2 = clampByte(yv + 1.772*cb)
 				c3 = clampByte(float64(compFull[3][i]))
 			} else {
@@ -809,6 +726,9 @@ func transcodeCMYKJPEG(ctx context.Context, w io.Writer, pj *parsedJPEG, o JPEGT
 			icc = p
 		}
 	}
+	if len(icc) == 0 {
+		icc = createDefaultCMYKICCProfile()
+	}
 	orient := OrientationIdentity
 	if len(pj.exifs) > 0 {
 		orient = parseExifOrientation(pj.exifs[0])
@@ -833,6 +753,400 @@ func transcodeCMYKJPEG(ctx context.Context, w io.Writer, pj *parsedJPEG, o JPEGT
 		encOpts.Format = FormatContainer
 	}
 	return EncodeRaster(ctx, w, r, encOpts)
+}
+
+// transcodeDecodedJPEG 将含非原生子采样因子的1或3通道JPEG按IDCT重建像素并无损编码为Modular JXL
+// 入参: ctx 控制取消的Context, w JXL输出写入器, pj 已解析的JPEG数据, isRGB 源3分量是否直接为RGB而非YCbCr, o JPEG转码选项
+// 返回: error 编码或写入错误
+func transcodeDecodedJPEG(ctx context.Context, w io.Writer, pj *parsedJPEG, isRGB bool, o JPEGTranscodeOptions) error {
+	nc := pj.jd.numComp
+	var qVals [3][64]int32
+	for c := range nc {
+		qVals[c] = pj.quantVals[pj.jd.quantTables[pj.jd.compQIdx[c]].index]
+	}
+	compFull, err := decodeJPEGComponentsToFullPlanes(ctx, pj, qVals[:nc], nc, o.Workers, o.Limits, "decoded JPEG transcode buffers")
+	if err != nil {
+		return err
+	}
+	nPix := pj.width * pj.height
+	r, err := NewRaster(pj.width, pj.height, nc, nil)
+	if err != nil {
+		return err
+	}
+	r.BitDepth = BitDepth{BitsPerSample: 8}
+	r.IntPlanes = make([][]int32, nc)
+	for c := range nc {
+		r.IntPlanes[c] = make([]int32, nPix)
+	}
+	clampByte := func(v float64) int32 {
+		iv := int32(math.Round(v))
+		if iv < 0 {
+			return 0
+		}
+		if iv > 255 {
+			return 255
+		}
+		return iv
+	}
+	if err := runWorkers(ctx, o.Workers, pj.height, func(_ context.Context, y int) error {
+		rowStart := y * pj.width
+		rowEnd := rowStart + pj.width
+		for i := rowStart; i < rowEnd; i++ {
+			if nc == 1 {
+				v0 := clampByte(float64(compFull[0][i]))
+				r.IntPlanes[0][i] = v0
+				r.Planes[0][i] = float32(v0) / 255.0
+				continue
+			}
+			var r0, g0, b0 int32
+			if isRGB {
+				r0 = clampByte(float64(compFull[0][i]))
+				g0 = clampByte(float64(compFull[1][i]))
+				b0 = clampByte(float64(compFull[2][i]))
+			} else {
+				yv := float64(compFull[0][i])
+				cb := float64(compFull[1][i]) - 128.0
+				cr := float64(compFull[2][i]) - 128.0
+				r0 = clampByte(yv + 1.402*cr)
+				g0 = clampByte(yv - 0.34413628620102214*cb - 0.71413628620102214*cr)
+				b0 = clampByte(yv + 1.772*cb)
+			}
+			r.IntPlanes[0][i], r.IntPlanes[1][i], r.IntPlanes[2][i] = r0, g0, b0
+			r.Planes[0][i] = float32(r0) / 255.0
+			r.Planes[1][i] = float32(g0) / 255.0
+			r.Planes[2][i] = float32(b0) / 255.0
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	var icc []byte
+	if !pj.iccInvalid && pj.iccTotal > 0 {
+		var ib bytes.Buffer
+		ok := true
+		for i := 1; i <= pj.iccTotal; i++ {
+			ch, exists := pj.iccChunks[i]
+			if !exists {
+				ok = false
+				break
+			}
+			ib.Write(ch)
+		}
+		p := ib.Bytes()
+		if ok && len(p) >= 128 && string(p[36:40]) == "acsp" {
+			cs := string(p[16:20])
+			if (nc == 1 && cs == "GRAY") || (nc == 3 && cs == "RGB ") {
+				icc = p
+			}
+		}
+	}
+	orient := OrientationIdentity
+	if len(pj.exifs) > 0 {
+		orient = parseExifOrientation(pj.exifs[0])
+	}
+	encOpts := &EncodeOptions{
+		Lossless:              true,
+		Modular:               true,
+		Orientation:           orient,
+		ICCProfile:            icc,
+		Exifs:                 pj.exifs,
+		XML:                   pj.xmls,
+		JUMBF:                 pj.jumbfs,
+		CompressMeta:          o.CompressMeta,
+		BrotliEffort:          o.BrotliEffort,
+		ExtraBoxes:            o.ExtraBoxes,
+		PartialCodestreamSize: o.PartialCodestreamSize,
+		Workers:               o.Workers,
+		Limits:                o.Limits,
+	}
+	if len(pj.exifs) > 0 || len(pj.xmls) > 0 || len(pj.jumbfs) > 0 || len(o.ExtraBoxes) > 0 || o.PartialCodestreamSize > 0 {
+		encOpts.Format = FormatContainer
+	}
+	return EncodeRaster(ctx, w, r, encOpts)
+}
+
+// decodeJPEGComponentsToFullPlanes 对已解析JPEG各分量执行8x8反量化IDCT并按采样因子双线性上采样至整图分辨率
+// 入参: ctx 控制取消的Context, pj 已解析的JPEG数据, qVals 各分量8x8量化表切片, nc 分量数量, workers 并行工作线程数, limits 资源上限配置, detail 内存超限提示说明
+// 返回: [][]float32 全分辨率各分量像素平面, error 取消或内存超限错误
+func decodeJPEGComponentsToFullPlanes(ctx context.Context, pj *parsedJPEG, qVals [][64]int32, nc int, workers int, limits Limits, detail string) ([][]float32, error) {
+	maxHS, maxVS := 1, 1
+	for c := range nc {
+		if pj.hSamp[c] > maxHS {
+			maxHS = pj.hSamp[c]
+		}
+		if pj.vSamp[c] > maxVS {
+			maxVS = pj.vSamp[c]
+		}
+	}
+	var totalMem uint64
+	nPix64 := uint64(pj.width) * uint64(pj.height)
+	for c := range nc {
+		if pj.hSamp[c] == maxHS && pj.vSamp[c] == maxVS {
+			totalMem += nPix64 * 4
+		} else {
+			totalMem += uint64(pj.compBlocksW[c]*8)*uint64(pj.compBlocksH[c]*8)*4 + nPix64*4
+		}
+	}
+	totalMem += nPix64 * uint64(nc) * 8
+	if err := checkLimitsMemory(limits, totalMem, detail); err != nil {
+		return nil, err
+	}
+	compFull := make([][]float32, nc)
+	for c := range nc {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		bw, bh := pj.compBlocksW[c], pj.compBlocksH[c]
+		cw, ch := bw*8, bh*8
+		sameRes := pj.hSamp[c] == maxHS && pj.vSamp[c] == maxVS
+		var dst []float32
+		dstW := cw
+		if sameRes {
+			dst = make([]float32, pj.width*pj.height)
+			dstW = pj.width
+		} else {
+			dst = make([]float32, cw*ch)
+		}
+		if err := runWorkers(ctx, workers, bh, func(_ context.Context, by int) error {
+			var deq, spat [64]float64
+			for bx := range bw {
+				blk := &pj.compCoeffs[c][by*bw+bx]
+				for y := range 8 {
+					for x := range 8 {
+						deq[x*8+y] = float64(blk[y*8+x]) * float64(qVals[c][x*8+y])
+					}
+				}
+				idct2DInto(deq[:], spat[:], 8, 8, nil)
+				maxDY := 8
+				maxDX := 8
+				if sameRes {
+					maxDY = min(8, pj.height-by*8)
+					maxDX = min(8, pj.width-bx*8)
+					if maxDY <= 0 || maxDX <= 0 {
+						continue
+					}
+				}
+				for dy := range maxDY {
+					rowOff := (by*8+dy)*dstW + bx*8
+					for dx := range maxDX {
+						v := spat[dy*8+dx]/8.0 + 128.0
+						if v < 0 {
+							v = 0
+						} else if v > 255 {
+							v = 255
+						}
+						dst[rowOff+dx] = float32(v)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if sameRes {
+			compFull[c] = dst
+			continue
+		}
+		full := make([]float32, pj.width*pj.height)
+		sxRatio := float64(pj.hSamp[c]) / float64(maxHS)
+		syRatio := float64(pj.vSamp[c]) / float64(maxVS)
+		srcW := (pj.width*pj.hSamp[c] + maxHS - 1) / maxHS
+		srcH := (pj.height*pj.vSamp[c] + maxVS - 1) / maxVS
+		if err := runWorkers(ctx, workers, pj.height, func(_ context.Context, y int) error {
+			fy := (float64(y)+0.5)*syRatio - 0.5
+			if fy < 0 {
+				fy = 0
+			}
+			y0 := int(math.Floor(fy))
+			y1 := min(y0+1, srcH-1)
+			wy := fy - float64(y0)
+			if y0 >= srcH {
+				y0 = srcH - 1
+				wy = 0
+			}
+			rowDst := full[y*pj.width : (y+1)*pj.width]
+			row0 := dst[y0*cw : (y0+1)*cw]
+			row1 := dst[y1*cw : (y1+1)*cw]
+			for x := range pj.width {
+				fx := (float64(x)+0.5)*sxRatio - 0.5
+				if fx < 0 {
+					fx = 0
+				}
+				x0 := int(math.Floor(fx))
+				x1 := min(x0+1, srcW-1)
+				wx := fx - float64(x0)
+				if x0 >= srcW {
+					x0 = srcW - 1
+					wx = 0
+				}
+				v0 := float64(row0[x0])*(1-wx) + float64(row0[x1])*wx
+				v1 := float64(row1[x0])*(1-wx) + float64(row1[x1])*wx
+				rowDst[x] = float32(v0*(1-wy) + v1*wy)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		compFull[c] = full
+	}
+	return compFull, nil
+}
+
+// createDefaultCMYKICCProfile 合成最小合规ICC v2 CMYK配置文件，使无内嵌ICC的CMYK JXL符合标准并兼容主流解码器
+// 返回: []byte 合成的CMYK ICC配置字节
+func createDefaultCMYKICCProfile() []byte {
+	s15 := func(v float64) uint32 { return uint32(int32(math.Round(v * 65536.0))) }
+	u1f15 := func(v float64) uint16 {
+		x := math.Round(v * 32768.0)
+		if x < 0 {
+			return 0
+		}
+		if x > 65535 {
+			return 65535
+		}
+		return uint16(x)
+	}
+	u16 := func(v float64) uint16 {
+		return uint16(math.Round(clamp01(v) * 65535.0))
+	}
+	descStr := "Default CMYK\x00"
+	desc := make([]byte, 8+4+len(descStr)+4+4+2+1+67)
+	copy(desc[:4], "desc")
+	binary.BigEndian.PutUint32(desc[8:12], uint32(len(descStr)))
+	copy(desc[12:12+len(descStr)], descStr)
+	cprt := append([]byte("text\x00\x00\x00\x00"), "None\x00"...)
+	wtpt := make([]byte, 20)
+	copy(wtpt[:4], "XYZ ")
+	binary.BigEndian.PutUint32(wtpt[8:12], s15(iccD50WhiteXYZ[0]))
+	binary.BigEndian.PutUint32(wtpt[12:16], s15(iccD50WhiteXYZ[1]))
+	binary.BigEndian.PutUint32(wtpt[16:20], s15(iccD50WhiteXYZ[2]))
+	srgbD50, _ := mat3Inv(xyzD50ToSRGBMat)
+	const a2bGrid = 9
+	a2bNodes := a2bGrid * a2bGrid * a2bGrid * a2bGrid
+	a2b := make([]byte, 52+4*4+a2bNodes*3*2+3*4)
+	copy(a2b[:4], "mft2")
+	a2b[8], a2b[9], a2b[10] = 4, 3, a2bGrid
+	binary.BigEndian.PutUint32(a2b[12:16], 0x00010000)
+	binary.BigEndian.PutUint32(a2b[28:32], 0x00010000)
+	binary.BigEndian.PutUint32(a2b[44:48], 0x00010000)
+	binary.BigEndian.PutUint16(a2b[48:50], 2)
+	binary.BigEndian.PutUint16(a2b[50:52], 2)
+	pos := 52
+	for range 4 {
+		binary.BigEndian.PutUint16(a2b[pos:pos+2], 0)
+		binary.BigEndian.PutUint16(a2b[pos+2:pos+4], 0xffff)
+		pos += 4
+	}
+	invA2B := 1.0 / float64(a2bGrid-1)
+	for ic := range a2bGrid {
+		cv := float64(ic) * invA2B
+		for im := range a2bGrid {
+			mv := float64(im) * invA2B
+			for iy := range a2bGrid {
+				yv := float64(iy) * invA2B
+				for ik := range a2bGrid {
+					kv := float64(ik) * invA2B
+					rv := srgbToLinear((1.0 - cv) * (1.0 - kv))
+					gv := srgbToLinear((1.0 - mv) * (1.0 - kv))
+					bv := srgbToLinear((1.0 - yv) * (1.0 - kv))
+					x, y, z := mat3Vec(srgbD50, rv, gv, bv)
+					binary.BigEndian.PutUint16(a2b[pos:pos+2], u1f15(x))
+					binary.BigEndian.PutUint16(a2b[pos+2:pos+4], u1f15(y))
+					binary.BigEndian.PutUint16(a2b[pos+4:pos+6], u1f15(z))
+					pos += 6
+				}
+			}
+		}
+	}
+	for range 3 {
+		binary.BigEndian.PutUint16(a2b[pos:pos+2], 0)
+		binary.BigEndian.PutUint16(a2b[pos+2:pos+4], 0xffff)
+		pos += 4
+	}
+	const b2aInEnt = 256
+	const b2aGrid = 9
+	b2aNodes := b2aGrid * b2aGrid * b2aGrid
+	b2a := make([]byte, 52+3*b2aInEnt*2+b2aNodes*4*2+4*4)
+	copy(b2a[:4], "mft2")
+	b2a[8], b2a[9], b2a[10] = 3, 4, b2aGrid
+	const pcsXYZScale = 65535.0 / 32768.0
+	for i := range 9 {
+		binary.BigEndian.PutUint32(b2a[12+i*4:16+i*4], s15(xyzD50ToSRGBMat[i]*pcsXYZScale))
+	}
+	binary.BigEndian.PutUint16(b2a[48:50], b2aInEnt)
+	binary.BigEndian.PutUint16(b2a[50:52], 2)
+	pos = 52
+	for range 3 {
+		for i := range b2aInEnt {
+			binary.BigEndian.PutUint16(b2a[pos:pos+2], u16(linearToSRGB(float64(i)/float64(b2aInEnt-1))))
+			pos += 2
+		}
+	}
+	invB2A := 1.0 / float64(b2aGrid-1)
+	for ir := range b2aGrid {
+		sr := float64(ir) * invB2A
+		for ig := range b2aGrid {
+			sg := float64(ig) * invB2A
+			for ib := range b2aGrid {
+				sb := float64(ib) * invB2A
+				kv := 1.0 - max(sr, max(sg, sb))
+				var cv, mv, yv float64
+				if kv < 1.0-1e-6 {
+					inv := 1.0 / (1.0 - kv)
+					cv = (1.0 - sr - kv) * inv
+					mv = (1.0 - sg - kv) * inv
+					yv = (1.0 - sb - kv) * inv
+				}
+				binary.BigEndian.PutUint16(b2a[pos:pos+2], u16(cv))
+				binary.BigEndian.PutUint16(b2a[pos+2:pos+4], u16(mv))
+				binary.BigEndian.PutUint16(b2a[pos+4:pos+6], u16(yv))
+				binary.BigEndian.PutUint16(b2a[pos+6:pos+8], u16(kv))
+				pos += 8
+			}
+		}
+	}
+	for range 4 {
+		binary.BigEndian.PutUint16(b2a[pos:pos+2], 0)
+		binary.BigEndian.PutUint16(b2a[pos+2:pos+4], 0xffff)
+		pos += 4
+	}
+	type iccTag struct {
+		sig  string
+		data []byte
+	}
+	tags := []iccTag{
+		{"desc", desc},
+		{"cprt", cprt},
+		{"wtpt", wtpt},
+		{"A2B0", a2b},
+		{"B2A0", b2a},
+	}
+	headLen := 132 + len(tags)*12
+	out := make([]byte, headLen)
+	out[8], out[9] = 0x02, 0x40
+	copy(out[12:16], "prtr")
+	copy(out[16:20], "CMYK")
+	copy(out[20:24], "XYZ ")
+	copy(out[36:40], "acsp")
+	binary.BigEndian.PutUint32(out[64:68], uint32(IntentRelative))
+	binary.BigEndian.PutUint32(out[68:72], s15(iccD50WhiteXYZ[0]))
+	binary.BigEndian.PutUint32(out[72:76], s15(iccD50WhiteXYZ[1]))
+	binary.BigEndian.PutUint32(out[76:80], s15(iccD50WhiteXYZ[2]))
+	binary.BigEndian.PutUint32(out[128:132], uint32(len(tags)))
+	for i, tg := range tags {
+		for len(out)%4 != 0 {
+			out = append(out, 0)
+		}
+		off := uint32(len(out))
+		out = append(out, tg.data...)
+		e := 132 + i*12
+		copy(out[e:e+4], tg.sig)
+		binary.BigEndian.PutUint32(out[e+4:e+8], off)
+		binary.BigEndian.PutUint32(out[e+8:e+12], uint32(len(tg.data)))
+	}
+	binary.BigEndian.PutUint32(out[0:4], uint32(len(out)))
+	finalizeICCHeader(out)
+	return out
 }
 
 // applyJPEGForwardCfL 对3分量4:4:4 JPEG量化交流系数估计并就地减去精确可逆的11位定点CfL预测值
@@ -1885,6 +2199,9 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 	compQRaw := make([][64]int32, numComp)
 	var coeffMem uint64
 	for c := range numComp {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		jxlCh := jpegCompToJXLChan(c, numComp, fh.doYCbCr)
 		compQRaw[c] = vd.dequant.rawMats[jxlCh]
 		dcQF := compQRaw[c][0]
@@ -2012,6 +2329,9 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 		padBits:    jd.paddingBits,
 	}
 	for _, m := range jd.markers {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		switch {
 		case m == 0xC9 || m == 0xCA:
 			return nil, unsupportedErr("jbrd", "arithmetic-coded JPEG reconstruction is not supported")
@@ -2087,6 +2407,15 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 						qvals = compQRaw[c]
 						found = true
 						break
+					}
+				}
+				if !found {
+					for c := range numComp {
+						if jd.quantTables[jd.compQIdx[c]].index == qt.index {
+							qvals = compQRaw[c]
+							found = true
+							break
+						}
 					}
 				}
 				if !found {
@@ -2208,6 +2537,13 @@ func reconstructJPEGBytes(ctx context.Context, pc *parsedContainer, hdr *codestr
 				curRI = jd.restartInterval
 			}
 			if err := encodeJPEGScan(&bw, si, sm, isProgressive, curRI, int(hdr.width), int(hdr.height), mcuCols, mcuRows, maxHS, maxVS, hSamp, vSamp, compBlocksW, compBlocksH, compCoeffs, dcHuff, acHuff); err != nil {
+				return nil, err
+			}
+			needMem, carry := bits.Add64(coeffMem, uint64(out.Len()), 0)
+			if carry != 0 {
+				needMem = math.MaxUint64
+			}
+			if err := checkLimitsMemory(opts.Limits, needMem, "reconstructed JPEG buffer"); err != nil {
 				return nil, err
 			}
 		default:
@@ -2814,9 +3150,9 @@ func jpegExtend(v uint32, cat int) int32 {
 }
 
 // parseJPEGForTranscode 解析Baseline或Progressive JPEG字节流并提取重建元数据与全部DCT量化系数
-// 入参: raw 原始JPEG文件字节切片, limits 像素与内存资源上限配置
+// 入参: raw 原始JPEG文件字节切片, limits 像素与内存资源上限配置, allowArbitrarySampling 是否允许非1/2采样因子用于跳过重建转码
 // 返回: *parsedJPEG 解析结果及jbrd重建数据, error 格式、能力或限额错误
-func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
+func parseJPEGForTranscode(raw []byte, limits Limits, allowArbitrarySampling bool) (*parsedJPEG, error) {
 	if len(raw) < 4 || raw[0] != 0xFF || raw[1] != 0xD8 {
 		return nil, formatErr("jpeg", "missing SOI marker")
 	}
@@ -2837,7 +3173,19 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 	sofSeen := false
 	mcuCols, mcuRows := 0, 0
 	maxHS, maxVS := 1, 1
-	appendIntermarker := func(chunk []byte) {
+	var usedMem uint64
+	addMem := func(n uint64, detail string) error {
+		nextMem, carry := bits.Add64(usedMem, n, 0)
+		if carry != 0 {
+			nextMem = math.MaxUint64
+		}
+		usedMem = nextMem
+		return checkLimitsMemory(limits, usedMem, detail)
+	}
+	appendIntermarker := func(chunk []byte) error {
+		if err := addMem(uint64(len(chunk)), "JPEG intermarker metadata"); err != nil {
+			return err
+		}
 		for len(chunk) > 0 {
 			n := min(len(chunk), 65535)
 			jd.markers = append(jd.markers, 0xFF)
@@ -2845,6 +3193,7 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			jd.intermarkerData = append(jd.intermarkerData, chunk[:n])
 			chunk = chunk[n:]
 		}
+		return nil
 	}
 	for pos < len(raw) {
 		if raw[pos] != 0xFF {
@@ -2852,7 +3201,9 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			for pos < len(raw) && raw[pos] != 0xFF {
 				pos++
 			}
-			appendIntermarker(raw[start:pos])
+			if err := appendIntermarker(raw[start:pos]); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		ffStart := pos
@@ -2863,7 +3214,9 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			break
 		}
 		if pos-ffStart > 1 {
-			appendIntermarker(raw[ffStart : pos-1])
+			if err := appendIntermarker(raw[ffStart : pos-1]); err != nil {
+				return nil, err
+			}
 		}
 		m := raw[pos]
 		pos++
@@ -2879,7 +3232,9 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			break
 		}
 		if m == 0x01 {
-			appendIntermarker([]byte{0xFF, 0x01})
+			if err := appendIntermarker([]byte{0xFF, 0x01}); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if m == 0xD8 {
@@ -2947,7 +3302,10 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 					return nil, formatErr("jpeg", "duplicate SOF component id")
 				}
 				seenCID[cid] = true
-				if (hs != 1 && hs != 2) || (vs != 1 && vs != 2) || qi > 3 {
+				if hs < 1 || hs > 4 || vs < 1 || vs > 4 || qi > 3 {
+					return nil, formatErr("jpeg", "invalid sampling factor or quant table index")
+				}
+				if !allowArbitrarySampling && ((hs != 1 && hs != 2) || (vs != 1 && vs != 2)) {
 					return nil, unsupportedErr("jpeg", "unsupported sampling factor or quant table index")
 				}
 				jd.compIDs[i] = cid
@@ -2987,7 +3345,7 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 				pj.compBlocksH[i] = bh
 				totalBlocks += uint64(bw) * uint64(bh)
 			}
-			if err := checkLimitsMemory(limits, totalBlocks*256, "JPEG DCT coefficients"); err != nil {
+			if err := addMem(totalBlocks*256, "JPEG DCT coefficients"); err != nil {
 				return nil, err
 			}
 			pj.compCoeffs = make([][][64]int32, nc)
@@ -3134,6 +3492,9 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			jd.restartInterval = riVal
 			pos += segLen
 		case m >= 0xE0 && m <= 0xEF:
+			if err := addMem(uint64(1+segLen), "JPEG APP metadata"); err != nil {
+				return nil, err
+			}
 			jd.markers = append(jd.markers, m)
 			fullApp := make([]byte, 1+segLen)
 			fullApp[0] = m
@@ -3191,6 +3552,9 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			}
 			pos += segLen
 		case m == 0xFE:
+			if err := addMem(uint64(1+segLen), "JPEG COM metadata"); err != nil {
+				return nil, err
+			}
 			jd.markers = append(jd.markers, 0xFE)
 			comBytes := make([]byte, 1+segLen)
 			comBytes[0] = 0xFE
@@ -3299,7 +3663,9 @@ func parseJPEGForTranscode(raw []byte, limits Limits) (*parsedJPEG, error) {
 			rawSeg[0] = 0xFF
 			rawSeg[1] = m
 			copy(rawSeg[2:], raw[pos:pos+segLen])
-			appendIntermarker(rawSeg)
+			if err := appendIntermarker(rawSeg); err != nil {
+				return nil, err
+			}
 			pos += segLen
 		}
 	}
@@ -3805,22 +4171,4 @@ func parseExifOrientation(exif []byte) Orientation {
 		break
 	}
 	return OrientationIdentity
-}
-
-// readAllWithLimit 从输入读取器读取全部字节并在超出上限时返回限额错误
-// 入参: r 输入数据读取器, maxBytes 允许读取的最大字节数（0表示不限制）
-// 返回: []byte 读取到的字节切片, error 读取或超限错误
-func readAllWithLimit(r io.Reader, maxBytes uint64) ([]byte, error) {
-	if maxBytes > 0 && maxBytes < uint64(math.MaxInt64) {
-		lr := io.LimitReader(r, int64(maxBytes)+1)
-		data, err := io.ReadAll(lr)
-		if err != nil {
-			return nil, err
-		}
-		if uint64(len(data)) > maxBytes {
-			return nil, limitErr("input", maxBytes, uint64(len(data)), "input stream exceeds limit")
-		}
-		return data, nil
-	}
-	return io.ReadAll(r)
 }

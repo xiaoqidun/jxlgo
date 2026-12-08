@@ -660,29 +660,23 @@ func (bw *bitWriter) bytes() []byte {
 	return bw.data
 }
 
-// readVarint 从字节切片解码小端LEB128无符号变长整数（最多64位）
+// readVarint 按ISO/IEC 18181-1 Annex C.1从字节切片解码最多9字节63位小端无符号变长整数
 // 入参: b 源字节切片
 // 返回: uint64 解码数值, int 消费字节数, error 数据截断或位宽超限时返回错误
 func readVarint(b []byte) (uint64, int, error) {
 	var val uint64
-	for shift := uint(0); ; shift += 7 {
+	for shift := uint(0); shift < 63; shift += 7 {
 		idx := int(shift / 7)
 		if idx >= len(b) {
 			return 0, 0, formatErr("varint", "unexpected end of data")
 		}
 		c := b[idx]
-		if shift == 63 {
-			if c > 1 {
-				return 0, 0, formatErr("varint", "varint exceeds 64 bits")
-			}
-			val |= uint64(c) << 63
-			return val, idx + 1, nil
-		}
 		val |= uint64(c&0x7f) << shift
 		if c < 0x80 {
 			return val, idx + 1, nil
 		}
 	}
+	return 0, 0, formatErr("varint", "varint exceeds 63 bits")
 }
 
 // readVarint63 按ISO/IEC 18181-2规范解码最多9字节63位规范化小端变长整数

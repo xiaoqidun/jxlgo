@@ -288,6 +288,22 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 		bw.writeBool(true)
 		return nil
 	}
+	const validFrameFlags = FlagNoise | FlagPatches | FlagSplines | FlagUseLFFrame | FlagSkipAdaptiveLFSmoothing
+	if fh.frameType > FrameSkipProgressive {
+		return formatErr("frame", "invalid frame type")
+	}
+	if fh.encoding > EncodingModular {
+		return formatErr("frame", "invalid frame encoding")
+	}
+	if fh.flags&^validFrameFlags != 0 {
+		return formatErr("frame", "unknown frame flags")
+	}
+	if fh.groupSizeShift > 3 {
+		return formatErr("frame", "invalid group size shift")
+	}
+	if fh.saveAsReference > 3 {
+		return formatErr("frame", "invalid reference frame slot")
+	}
 	bw.writeBool(false)
 	bw.writeBits(uint64(fh.frameType), 2)
 	bw.writeBits(uint64(fh.encoding), 1)
@@ -296,15 +312,11 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 		bw.writeBool(fh.doYCbCr)
 	}
 	if !hdr.xybEncoded && fh.doYCbCr && (fh.flags&FlagUseLFFrame) == 0 {
-		anySub := false
 		for i := range 3 {
-			if fh.jpegUpsampling[i] != 0 {
-				anySub = true
+			if fh.jpegUpsampling[i] > 3 {
+				return formatErr("frame", "invalid JPEG upsampling factor")
 			}
 			bw.writeBits(uint64(fh.jpegUpsampling[i]), 2)
-		}
-		if fh.encoding == EncodingVarDCT && anySub && (fh.flags&FlagSkipAdaptiveLFSmoothing) == 0 {
-			return formatErr("frame", "subsampled VarDCT frame must skip adaptive LF smoothing")
 		}
 	}
 	if (fh.flags & FlagUseLFFrame) == 0 {
@@ -496,13 +508,13 @@ func writeDctParams(bw *bitWriter, dp [3][]float64) error {
 	bw.writeBits(uint64(np-1), 4)
 	for c := range 3 {
 		base := float32(dp[c][0] / 64.0)
-		if math.IsNaN(float64(base)) || math.IsInf(float64(base), 0) || f16ToF32(f32ToF16(base)) < 1e-8 {
+		if err := validateF16(base); err != nil || f16ToF32(f32ToF16(base)) < 1e-8 {
 			return formatErr("vardct", "invalid dct dequant base parameter")
 		}
 		bw.writeF16(base)
 		for i := 1; i < np; i++ {
 			v := float32(dp[c][i])
-			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			if err := validateF16(v); err != nil {
 				return formatErr("vardct", "invalid dct dequant parameter")
 			}
 			bw.writeF16(v)
@@ -547,7 +559,7 @@ func writeDequantMatricesSpec(bw *bitWriter, entries *[17]customDequantEntry) er
 			for c := range 3 {
 				for j := range 3 {
 					f := float32(e.hornuss[c][j] / 64.0)
-					if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) || f16ToF32(f32ToF16(f)) < 1e-8 {
+					if err := validateF16(f); err != nil || f16ToF32(f32ToF16(f)) < 1e-8 {
 						return formatErr("vardct", "invalid mode 1 dequant parameter")
 					}
 					bw.writeF16(f)
@@ -560,7 +572,7 @@ func writeDequantMatricesSpec(bw *bitWriter, entries *[17]customDequantEntry) er
 			for c := range 3 {
 				for j := range 6 {
 					f := float32(e.dct2[c][j] / 64.0)
-					if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) || f16ToF32(f32ToF16(f)) < 1e-8 {
+					if err := validateF16(f); err != nil || f16ToF32(f32ToF16(f)) < 1e-8 {
 						return formatErr("vardct", "invalid mode 2 dequant parameter")
 					}
 					bw.writeF16(f)
@@ -573,7 +585,7 @@ func writeDequantMatricesSpec(bw *bitWriter, entries *[17]customDequantEntry) er
 			for c := range 3 {
 				for j := range 2 {
 					f := float32(e.dct4Scale[c][j])
-					if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) || f16ToF32(f32ToF16(f)) < 1e-8 {
+					if err := validateF16(f); err != nil || f16ToF32(f32ToF16(f)) < 1e-8 {
 						return formatErr("vardct", "invalid mode 3 dequant scale")
 					}
 					bw.writeF16(f)
@@ -588,7 +600,7 @@ func writeDequantMatricesSpec(bw *bitWriter, entries *[17]customDequantEntry) er
 			}
 			for c := range 3 {
 				f := float32(e.dct4x8Scale[c])
-				if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) || f16ToF32(f32ToF16(f)) < 1e-8 {
+				if err := validateF16(f); err != nil || f16ToF32(f32ToF16(f)) < 1e-8 {
 					return formatErr("vardct", "invalid mode 4 dequant scale")
 				}
 				bw.writeF16(f)
@@ -607,7 +619,7 @@ func writeDequantMatricesSpec(bw *bitWriter, entries *[17]customDequantEntry) er
 						v /= 64.0
 					}
 					f := float32(v)
-					if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) || (j < 6 && f16ToF32(f32ToF16(f)) < 1e-8) {
+					if err := validateF16(f); err != nil || (j < 6 && f16ToF32(f32ToF16(f)) < 1e-8) {
 						return formatErr("vardct", "invalid mode 5 dequant parameter")
 					}
 					bw.writeF16(f)
@@ -624,7 +636,7 @@ func writeDequantMatricesSpec(bw *bitWriter, entries *[17]customDequantEntry) er
 				return err
 			}
 		case 7:
-			if math.IsNaN(float64(e.rawDenom)) || math.IsInf(float64(e.rawDenom), 0) || float64(f16ToF32(f32ToF16(e.rawDenom))) < 1e-8 {
+			if err := validateF16(e.rawDenom); err != nil || float64(f16ToF32(f32ToF16(e.rawDenom))) < 1e-8 {
 				return formatErr("vardct", "invalid raw dequant denominator")
 			}
 			bw.writeF16(e.rawDenom)
@@ -1488,7 +1500,7 @@ func collectPassGroupTokens(vd *vardctFrameData, fh *frameHeader, groupIdx int, 
 						qdc[cc] = vd.lfQuant[cc][qcy*vd.lfBlocksW[cc]+qcx]
 					}
 				}
-				qfMul := vd.blockMeta[(by0+by)*vd.blocksW+(bx0+cbx)].hfMul
+				qfMul := meta.hfMul
 				bCtx := vd.bctx.blockContext(c, info.orderID, qfMul, qdc, useLF)
 				nw := nzW[c]
 				var predNZ int
@@ -1717,7 +1729,7 @@ func encodeVarDCTLFGroupStream(bw *bitWriter, vd *vardctFrameData, fh *frameHead
 			return err
 		}
 	}
-	if fh.flags&FlagUseLFFrame == 0 && len(extraChans) > 0 {
+	if len(extraChans) > 0 {
 		var lfSub []modularChannel
 		var lfQ []int32
 		for ci, ch := range extraChans {
@@ -2228,6 +2240,15 @@ func encodeVarDCTFrameDataEx(
 		srcP[0] = append([]float32(nil), colorRaster.Planes[0]...)
 		srcP[1] = append([]float32(nil), colorRaster.Planes[1]...)
 		srcP[2] = append([]float32(nil), colorRaster.Planes[2]...)
+	} else if !hdr.xybEncoded {
+		rP := colorRaster.Planes[0]
+		gP, bP := rP, rP
+		if colorRaster.ColorChannels >= 3 {
+			gP, bP = colorRaster.Planes[1], colorRaster.Planes[2]
+		}
+		srcP[0] = append([]float32(nil), rP...)
+		srcP[1] = append([]float32(nil), gP...)
+		srcP[2] = append([]float32(nil), bP...)
 	} else {
 		srcP[0], srcP[1], srcP[2] = rasterToXYBPlanes(colorRaster, hdr.colorEncoding, hdr.iccProfile, oim, hdr.toneMapping.IntensityTarget)
 	}
@@ -2265,7 +2286,7 @@ func encodeVarDCTFrameDataEx(
 	lfDequant := [3]float32{1.0 / 4096.0, 1.0 / 512.0, 1.0 / 256.0}
 	corr := lfChannelCorr{colourFactor: 84, baseCorrX: 0.0, baseCorrB: 1.0, xFactorLF: 128, bFactorLF: 128}
 	lfDef, corrDef := true, true
-	if fh.doYCbCr {
+	if fh.doYCbCr || !hdr.xybEncoded {
 		lfDequant = [3]float32{1.0 / 512.0, 1.0 / 512.0, 1.0 / 512.0}
 		corr.baseCorrB = 0.0
 		lfDef, corrDef = false, false
@@ -2279,7 +2300,7 @@ func encodeVarDCTFrameDataEx(
 	}
 	dm := &dequantMatrices{mats: *defMats}
 	var raw8 *rawDequant8x8
-	if fh.doYCbCr {
+	if fh.doYCbCr || !hdr.xybEncoded {
 		raw8 = &rawDequant8x8{denom: f16ToF32(0x1004)}
 		raw8.mats[1] = [64]int32{
 			16, 11, 10, 16, 24, 40, 51, 61,
@@ -2291,15 +2312,18 @@ func encodeVarDCTFrameDataEx(
 			49, 64, 78, 87, 103, 121, 120, 101,
 			72, 92, 95, 98, 112, 100, 103, 99,
 		}
-		cBase := [64]int32{
-			17, 18, 24, 47, 99, 99, 99, 99,
-			18, 21, 26, 66, 99, 99, 99, 99,
-			24, 26, 56, 99, 99, 99, 99, 99,
-			47, 66, 99, 99, 99, 99, 99, 99,
-			99, 99, 99, 99, 99, 99, 99, 99,
-			99, 99, 99, 99, 99, 99, 99, 99,
-			99, 99, 99, 99, 99, 99, 99, 99,
-			99, 99, 99, 99, 99, 99, 99, 99,
+		cBase := raw8.mats[1]
+		if fh.doYCbCr {
+			cBase = [64]int32{
+				17, 18, 24, 47, 99, 99, 99, 99,
+				18, 21, 26, 66, 99, 99, 99, 99,
+				24, 26, 56, 99, 99, 99, 99, 99,
+				47, 66, 99, 99, 99, 99, 99, 99,
+				99, 99, 99, 99, 99, 99, 99, 99,
+				99, 99, 99, 99, 99, 99, 99, 99,
+				99, 99, 99, 99, 99, 99, 99, 99,
+				99, 99, 99, 99, 99, 99, 99, 99,
+			}
 		}
 		raw8.mats[0] = cBase
 		raw8.mats[2] = cBase
@@ -2409,19 +2433,21 @@ func encodeVarDCTFrameDataEx(
 					qdc := roundClampInt32(coeffs[0] / mDC[c])
 					vd.lfQuant[c][bi] = qdc
 					vd.lfPlanes[c][bi] = float64(qdc) * mDC[c]
-					qArr := make([]int32, 64)
+					var qBuf [64]int32
 					anyAC := false
 					for pos := 1; pos < 64; pos++ {
 						qv := quantizeACCoeff(coeffs[pos], mulC*dqC[pos], qbC, qbn)
 						if qv != 0 {
-							qArr[pos] = qv
+							qBuf[pos] = qv
 							anyAC = true
 						}
 					}
 					if anyAC && effort >= 6 {
-						anyAC = pruneTailACCoeffs(coeffs, dqC, qArr, ord8, 1, mulC, qbC)
+						anyAC = pruneTailACCoeffs(coeffs, dqC, qBuf[:], ord8, 1, mulC, qbC)
 					}
 					if anyAC {
+						qArr := make([]int32, 64)
+						copy(qArr, qBuf[:])
 						vd.blockCoeffs[c][bi] = qArr
 					}
 				}
@@ -2471,7 +2497,7 @@ func encodeVarDCTFrameDataEx(
 				cx, cy := 1, 1
 				rectVar := func(rx, ry int) float64 {
 					vy := blockRectVariance(padded[1], padW, bx*8, by*8, rx, ry)
-					if fh.doYCbCr {
+					if fh.doYCbCr || !hdr.xybEncoded {
 						vcb := blockRectVariance(padded[0], padW, bx*8, by*8, rx, ry)
 						vcr := blockRectVariance(padded[2], padW, bx*8, by*8, rx, ry)
 						return max(vy, max(vcb, vcr))
@@ -2480,7 +2506,7 @@ func encodeVarDCTFrameDataEx(
 					vb := blockRectVariance(padded[2], padW, bx*8, by*8, rx, ry) * 1.5
 					return max(vy, max(vx, vb))
 				}
-				if effort >= 5 && !fh.doYCbCr && !force8x8 && ds < 4 {
+				if effort >= 5 && !fh.doYCbCr && hdr.xybEncoded && !force8x8 && ds < 4 {
 					switch {
 					case ds == 0 && effort >= 9 && isFreeRect(bx, by, 32, 32) && rectVar(256, 256) < 0.000008*dist:
 						dt, cx, cy = dct256x256, 32, 32
@@ -2538,7 +2564,7 @@ func encodeVarDCTFrameDataEx(
 		if fh.restoration.Gaborish {
 			applyInverseGaborish(padded, padW, padH, fh.restoration)
 		}
-		if !fh.doYCbCr && effort >= 8 && !force8x8 && ds < 2 {
+		if !fh.doYCbCr && hdr.xybEncoded && effort >= 8 && !force8x8 && ds < 2 {
 			for by := range bh {
 				for bx := range bw {
 					bi := by*bw + bx
@@ -3128,19 +3154,10 @@ func encodeVarDCTFrameWithOptionalLF(
 	}
 	canUseLF := dcLevel >= 1 && fh.upsampling == 1 && !fh.doYCbCr && !fh.haveCrop && hdr.xybEncoded
 	if canUseLF {
-		gd := fh.groupDim()
-		for e, ec := range hdr.extraChannels {
+		for e := range hdr.extraChannels {
 			if e < len(fh.ecUpsampling) && fh.ecUpsampling[e] > 1 {
 				canUseLF = false
 				break
-			}
-			if ec.DimShift >= 3 {
-				ecW := (int(fh.width) + (1 << ec.DimShift) - 1) >> ec.DimShift
-				ecH := (int(fh.height) + (1 << ec.DimShift) - 1) >> ec.DimShift
-				if ecW > gd || ecH > gd {
-					canUseLF = false
-					break
-				}
 			}
 		}
 	}

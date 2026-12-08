@@ -468,6 +468,7 @@ func ApplyGainMapWithColor(base, gainMap *Raster, meta GainMapMetadata, displayH
 	workCE := base.ColorEncoding
 	var baseMTRC *iccMatrixTRC
 	baseInLinearSRGB := false
+	droppedBlack := false
 	if base.ColorEncoding.ColorSpace == ColorSpaceXYB {
 		oim := base.OpsinInverseMatrix
 		if oim == (OpsinInverseMatrix{}) {
@@ -507,61 +508,74 @@ func ApplyGainMapWithColor(base, gainMap *Raster, meta GainMapMetadata, displayH
 				}
 			}
 		} else if base.ColorEncoding.WantICC && len(base.ICCProfile) > 0 {
-			linSRGB := defaultColorEncoding(false)
-			linSRGB.TransferFunction = TransferLinear
-			cmsSrc := basePlanes
-			if premulAlpha != nil {
-				cmsSrc = make([][]float32, len(basePlanes))
-				copy(cmsSrc, basePlanes)
-				if base.ColorChannels == 1 {
-					cmsSrc[0] = r
-				} else {
-					cmsSrc[0], cmsSrc[1], cmsSrc[2] = r, g, b
-				}
-				for e, ec := range base.ExtraChannels {
-					if ec.Type == ExtraChannelBlack && base.ColorChannels+e < len(basePlanes) && len(basePlanes[base.ColorChannels+e]) >= nPix {
-						bk := append([]float32(nil), basePlanes[base.ColorChannels+e][:nPix]...)
-						for i := range nPix {
-							if a := premulAlpha[i]; a > 1e-6 {
-								bk[i] /= a
-							} else {
-								bk[i] = 0
-							}
+			baseProf := parseFullICCProfile(base.ICCProfile)
+			if baseProf != nil && baseProf.hasCICP && (isHDRTransfer(baseProf.cicpCE) || (baseProf.mtrc == nil && pickICCLUT(baseProf.a2b, baseProf.intent) == nil)) {
+				cicpCE := baseProf.cicpCE
+				cicpNits := float32(255.0)
+				cicpScale := float32(1.0)
+				if cicpCE.TransferFunction == TransferHLG {
+					hlgNits := base.ToneMapping.IntensityTarget
+					if hlgNits <= 0 {
+						if meta.BaseHDRHeadroom > 0 {
+							hlgNits = float32(255.0 * math.Exp2(meta.BaseHDRHeadroom))
+						} else {
+							hlgNits = 1000.0
 						}
-						cmsSrc[base.ColorChannels+e] = bk
 					}
+					cicpNits = hlgNits
+					cicpScale = hlgNits / 255.0
+				} else if cicpCE.TransferFunction == TransferLinear && base.ToneMapping.IntensityTarget > 255.0 {
+					cicpNits = base.ToneMapping.IntensityTarget
+					cicpScale = cicpNits / 255.0
 				}
-			}
-			cmsIn, _ := prepareCMYKPlanesForCMS(cmsSrc, base.ExtraChannels, base.ColorChannels, base.ICCProfile)
-			cmsSrcNits := baseNits
-			cmsHLGScale := float32(1.0)
-			if prof := parseFullICCProfile(base.ICCProfile); prof != nil && prof.hasCICP && prof.cicpCE.TransferFunction == TransferHLG {
-				hlgNits := base.ToneMapping.IntensityTarget
-				if hlgNits <= 0 {
-					if meta.BaseHDRHeadroom > 0 {
-						hlgNits = float32(255.0 * math.Exp2(meta.BaseHDRHeadroom))
-					} else {
-						hlgNits = 1000.0
-					}
-				}
-				cmsSrcNits = hlgNits
-				cmsHLGScale = hlgNits / 255.0
-			}
-			if conv, ok := (builtinCMS{}).transformWithContext(base.ColorEncoding, base.ICCProfile, linSRGB, nil, cmsIn, base.ColorChannels, cmsSrcNits, 255.0, defaultOpsinInverseMatrix); ok && len(conv) >= 3 {
-				copy(r, conv[0])
-				copy(g, conv[1])
-				copy(b, conv[2])
-				if cmsHLGScale != 1.0 {
+				applyTransferEOTF(r, g, b, cicpCE, cicpNits)
+				if cicpScale != 1.0 {
 					for i := range nPix {
-						r[i] *= cmsHLGScale
-						g[i] *= cmsHLGScale
-						b[i] *= cmsHLGScale
+						r[i] *= cicpScale
+						g[i] *= cicpScale
+						b[i] *= cicpScale
 					}
 				}
-				workCE = linSRGB
-				baseInLinearSRGB = true
+				workCE = cicpCE
 			} else {
-				applyTransferEOTF(r, g, b, base.ColorEncoding, baseNits)
+				linSRGB := defaultColorEncoding(false)
+				linSRGB.TransferFunction = TransferLinear
+				cmsSrc := basePlanes
+				if premulAlpha != nil {
+					cmsSrc = make([][]float32, len(basePlanes))
+					copy(cmsSrc, basePlanes)
+					if base.ColorChannels == 1 {
+						cmsSrc[0] = r
+					} else {
+						cmsSrc[0], cmsSrc[1], cmsSrc[2] = r, g, b
+					}
+					for e, ec := range base.ExtraChannels {
+						if ec.Type == ExtraChannelBlack && base.ColorChannels+e < len(basePlanes) && len(basePlanes[base.ColorChannels+e]) >= nPix {
+							bk := append([]float32(nil), basePlanes[base.ColorChannels+e][:nPix]...)
+							for i := range nPix {
+								if a := premulAlpha[i]; a > 1e-6 {
+									bk[i] /= a
+								} else {
+									bk[i] = 0
+								}
+							}
+							cmsSrc[base.ColorChannels+e] = bk
+						}
+					}
+				}
+				cmsIn, _ := prepareCMYKPlanesForCMS(cmsSrc, base.ExtraChannels, base.ColorChannels, base.ICCProfile)
+				if conv, ok := (builtinCMS{}).transformWithProfiles(base.ColorEncoding, baseProf, linSRGB, nil, cmsIn, base.ColorChannels, baseNits, 255.0, defaultOpsinInverseMatrix); ok && len(conv) >= 3 {
+					copy(r, conv[0])
+					copy(g, conv[1])
+					copy(b, conv[2])
+					workCE = linSRGB
+					baseInLinearSRGB = true
+					if baseProf != nil && baseProf.colorSpace == "CMYK" {
+						droppedBlack = true
+					}
+				} else {
+					applyTransferEOTF(r, g, b, base.ColorEncoding, baseNits)
+				}
 			}
 		} else {
 			applyTransferEOTF(r, g, b, base.ColorEncoding, baseNits)
@@ -593,17 +607,16 @@ func ApplyGainMapWithColor(base, gainMap *Raster, meta GainMapMetadata, displayH
 			}
 			if !useAltICC {
 				fullProf = parseFullICCProfile(altICC)
-				if fullProf != nil && fullProf.mtrc != nil && !fullProf.mtrc.isGray {
+				if fullProf != nil && fullProf.hasCICP {
+					altCICPCE = fullProf.cicpCE
+					useAltCICP = true
+				} else if fullProf != nil && fullProf.mtrc != nil && !fullProf.mtrc.isGray {
 					if invM, ok := mat3Inv(fullProf.mtrc.iccToSRGB); ok {
 						altMTRC = fullProf.mtrc
 						altInvM = invM
 						useAltICC = true
 					}
 				}
-			}
-			if !useAltICC && fullProf != nil && fullProf.hasCICP {
-				altCICPCE = fullProf.cicpCE
-				useAltCICP = true
 			}
 			if !useAltICC && !useAltCICP && fullProf != nil {
 				if fullProf.colorSpace == "RGB " {
@@ -751,23 +764,31 @@ func ApplyGainMapWithColor(base, gainMap *Raster, meta GainMapMetadata, displayH
 	if numColor != 1 || meta.MultiChannel || (!meta.UseBaseColorSpace && workCE.ColorSpace != ColorSpaceGray) {
 		numColor = 3
 	}
-	numExtra := len(base.ExtraChannels)
-	planes := make([][]float32, numColor+numExtra)
+	var outExtra []ExtraChannelInfo
+	planes := make([][]float32, numColor, numColor+len(base.ExtraChannels))
 	if numColor == 1 {
 		planes[0] = r
 	} else {
 		planes[0], planes[1], planes[2] = r, g, b
 	}
-	for e := range numExtra {
-		if base.ColorChannels+e < len(basePlanes) {
-			planes[numColor+e] = append([]float32(nil), basePlanes[base.ColorChannels+e]...)
+	for e, ec := range base.ExtraChannels {
+		if droppedBlack && ec.Type == ExtraChannelBlack {
+			continue
 		}
+		outExtra = append(outExtra, ec)
+		var ep []float32
+		if base.ColorChannels+e < len(basePlanes) {
+			ep = append([]float32(nil), basePlanes[base.ColorChannels+e]...)
+		}
+		planes = append(planes, ep)
 	}
 	outCE := workCE
 	outCE.WantICC = false
 	outCE.HaveGamma = false
 	outCE.TransferFunction = TransferLinear
-	if numColor == 3 && outCE.ColorSpace == ColorSpaceGray {
+	if numColor == 1 {
+		outCE.ColorSpace = ColorSpaceGray
+	} else if numColor == 3 && outCE.ColorSpace == ColorSpaceGray {
 		outCE.ColorSpace = ColorSpaceRGB
 		if outCE.Primaries == 0 {
 			outCE.Primaries = PrimariesSRGB
@@ -780,7 +801,7 @@ func ApplyGainMapWithColor(base, gainMap *Raster, meta GainMapMetadata, displayH
 		BitDepth:      BitDepth{FloatSample: true, BitsPerSample: 32, ExpBits: 8},
 		ColorEncoding: outCE,
 		ToneMapping:   ToneMapping{IntensityTarget: 255.0},
-		ExtraChannels: append([]ExtraChannelInfo(nil), base.ExtraChannels...),
+		ExtraChannels: outExtra,
 		Planes:        planes,
 	}, nil
 }
@@ -828,6 +849,13 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 	if o.BitDepth != 0 && (o.BitDepth < 8 || o.BitDepth > 16) {
 		return nil, formatErr("gainmap", "gain map bit depth must be in [8, 16]")
 	}
+	if math.IsNaN(o.Gamma) || math.IsInf(o.Gamma, 0) ||
+		math.IsNaN(o.BaseOffset) || math.IsInf(o.BaseOffset, 0) || o.BaseOffset < 0 ||
+		math.IsNaN(o.AltOffset) || math.IsInf(o.AltOffset, 0) || o.AltOffset < 0 ||
+		math.IsNaN(o.BaseHeadroom) || math.IsInf(o.BaseHeadroom, 0) ||
+		math.IsNaN(o.AltHeadroom) || math.IsInf(o.AltHeadroom, 0) {
+		return nil, formatErr("gainmap", "non-finite or negative gain map option")
+	}
 	if o.Gamma <= 0 {
 		o.Gamma = 1.0
 	}
@@ -839,6 +867,9 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 	}
 	if o.Downsample < 1 {
 		o.Downsample = 1
+	}
+	if o.Downsample > max(w, h) {
+		o.Downsample = max(w, h)
 	}
 	linearize := func(r *Raster, rPlanes [][]float32) [3][]float32 {
 		var p [3][]float32
@@ -926,26 +957,22 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 				}
 				cmsIn, _ := prepareCMYKPlanesForCMS(cmsSrc, r.ExtraChannels, r.ColorChannels, r.ICCProfile)
 				cmsSrcNits := float32(255.0)
-				cmsHLGScale := float32(1.0)
-				if prof := parseFullICCProfile(r.ICCProfile); prof != nil && prof.hasCICP && prof.cicpCE.TransferFunction == TransferHLG {
-					hlgNits := r.ToneMapping.IntensityTarget
-					if hlgNits <= 0 {
-						hlgNits = 1000.0
+				if prof := parseFullICCProfile(r.ICCProfile); prof != nil && prof.hasCICP {
+					switch prof.cicpCE.TransferFunction {
+					case TransferHLG:
+						hlgNits := r.ToneMapping.IntensityTarget
+						if hlgNits <= 0 {
+							hlgNits = 1000.0
+						}
+						cmsSrcNits = hlgNits
+					case TransferPQ:
+						cmsSrcNits = 10000.0
 					}
-					cmsSrcNits = hlgNits
-					cmsHLGScale = hlgNits / 255.0
 				}
 				if conv, ok := (builtinCMS{}).transformWithContext(r.ColorEncoding, r.ICCProfile, linSRGB, nil, cmsIn, r.ColorChannels, cmsSrcNits, 255.0, defaultOpsinInverseMatrix); ok && len(conv) >= 3 {
 					copy(p[0], conv[0])
 					copy(p[1], conv[1])
 					copy(p[2], conv[2])
-					if cmsHLGScale != 1.0 {
-						for c := range 3 {
-							for i := range nPix {
-								p[c][i] *= cmsHLGScale
-							}
-						}
-					}
 				} else {
 					applyTransferEOTF(p[0], p[1], p[2], r.ColorEncoding, 255.0)
 				}
@@ -996,12 +1023,20 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 	needWorkMat := false
 	if workRaster.ColorEncoding.WantICC && len(workRaster.ICCProfile) > 0 {
 		mtrc := parseICCMatrixTRC(workRaster.ICCProfile)
+		var workProf *iccProfileParsed
 		if mtrc == nil {
-			if prof := parseFullICCProfile(workRaster.ICCProfile); prof != nil {
-				mtrc = prof.mtrc
+			workProf = parseFullICCProfile(workRaster.ICCProfile)
+			if workProf != nil {
+				mtrc = workProf.mtrc
 			}
 		}
-		if mtrc != nil && !mtrc.isGray {
+		if workProf != nil && workProf.hasCICP {
+			if m, need := linearSRGBToTargetMatrix(workProf.cicpCE); need {
+				workMat = m
+				needWorkMat = true
+			}
+			workCE = workProf.cicpCE
+		} else if mtrc != nil && !mtrc.isGray {
 			if invM, ok := mat3Inv(mtrc.iccToSRGB); ok {
 				workMat = invM
 				needWorkMat = true
@@ -1057,8 +1092,8 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 			}
 		} else {
 			for c := range 3 {
-				sv := float64(sdrLin[c][i])
-				hv := float64(hdrLin[c][i])
+				sv := max(0.0, float64(sdrLin[c][i]))
+				hv := max(0.0, float64(hdrLin[c][i]))
 				g := math.Log2(max(1e-9, hv+o.AltOffset) / max(1e-9, sv+o.BaseOffset))
 				if o.BackwardDirection {
 					g = -g
@@ -1082,8 +1117,8 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 		minG[1], minG[2] = minG[0], minG[0]
 		maxG[1], maxG[2] = maxG[0], maxG[0]
 	}
-	gw := (w + o.Downsample - 1) / o.Downsample
-	gh := (h + o.Downsample - 1) / o.Downsample
+	gw := 1 + (w-1)/o.Downsample
+	gh := 1 + (h-1)/o.Downsample
 	gmRaster, err := NewRaster(gw, gh, gmCh, nil)
 	if err != nil {
 		return nil, err
@@ -1127,18 +1162,19 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 			}
 		}
 	}
+	baseHeadroom := max(0.0, o.BaseHeadroom)
 	altHeadroom := max(0.0, o.AltHeadroom)
-	if o.AltHeadroom == 0 && o.BaseHeadroom == 0 {
-		altHeadroom = max(0.0, math.Log2(max(1.0, hdrPeak)))
-		if altHeadroom <= 0 {
-			altHeadroom = max(1.0, max(maxG[0], max(maxG[1], maxG[2])))
+	if o.AltHeadroom == 0 && !o.BackwardDirection {
+		altHeadroom = max(baseHeadroom, math.Log2(max(1.0, hdrPeak)))
+		if altHeadroom <= baseHeadroom {
+			altHeadroom = max(baseHeadroom+1.0, max(maxG[0], max(maxG[1], maxG[2])))
 		}
 	}
 	meta := GainMapMetadata{
 		MultiChannel:      o.MultiChannel,
 		UseBaseColorSpace: o.UseBaseColorSpace,
 		BackwardDirection: o.BackwardDirection,
-		BaseHDRHeadroom:   max(0.0, o.BaseHeadroom),
+		BaseHDRHeadroom:   baseHeadroom,
 		AltHDRHeadroom:    altHeadroom,
 		GainMapMin:        minG,
 		GainMapMax:        maxG,
@@ -1168,6 +1204,9 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 		Codestream: gmCS.Bytes(),
 	}
 	if !o.UseBaseColorSpace {
+		if hdr.ColorEncoding.WantICC && len(hdr.ICCProfile) == 0 {
+			return nil, formatErr("gainmap", "alternate HDR raster has WantICC without ICCProfile")
+		}
 		res.HasAltColor = true
 		res.AltColorEncoding = hdr.ColorEncoding
 		res.AltICC = append([]byte(nil), hdr.ICCProfile...)
@@ -2072,33 +2111,43 @@ func (c *iccCurve) fromLinear(y float64) float64 {
 			}
 			return math.Pow(y, invG)
 		case 1:
+			if a == 0 {
+				return 0
+			}
 			if y <= 0 {
 				return max(0.0, -b/a)
 			}
-			return (math.Pow(y, invG) - b) / a
+			return max(0.0, (math.Pow(y, invG)-b)/a)
 		case 2:
+			if a == 0 {
+				return 0
+			}
 			if y <= cc {
 				return max(0.0, -b/a)
 			}
-			return (math.Pow(y-cc, invG) - b) / a
+			return max(0.0, (math.Pow(y-cc, invG)-b)/a)
 		case 3:
-			if y < 0 && (d > 0 || (d == 0 && b == 0)) {
+			if y < 0 && ((d > 0 && cc > 0) || (d == 0 && b == 0)) {
 				return -c.fromLinear(-y)
 			}
 			yd := cc * d
-			if (cc >= 0 && y < yd) || (cc < 0 && y > yd) {
-				if math.Abs(cc) > 1e-12 {
-					return y / cc
-				}
-				return d
+			if (cc > 0 && y < yd) || (cc < 0 && y > yd) {
+				return y / cc
+			}
+			if cc == 0 && y <= 0 {
+				return max(0.0, d)
 			}
 			if a == 0 {
 				return d
 			}
 			if y <= 0 {
-				return -b / a
+				return max(d, -b/a)
 			}
-			return (math.Pow(y, invG) - b) / a
+			x := (math.Pow(y, invG) - b) / a
+			if a > 0 && x < d {
+				return d
+			}
+			return x
 		case 4:
 			yd := cc*d + f
 			asc := cc > 0 || (cc == 0 && a >= 0)
@@ -2113,9 +2162,16 @@ func (c *iccCurve) fromLinear(y float64) float64 {
 			}
 			v := y - e
 			if v <= 0 {
-				return max(0.0, -b/a)
+				if a > 0 {
+					return max(d, -b/a)
+				}
+				return d
 			}
-			return (math.Pow(v, invG) - b) / a
+			x := (math.Pow(v, invG) - b) / a
+			if a > 0 && x < d {
+				return d
+			}
+			return x
 		}
 	}
 	return y
@@ -2198,6 +2254,9 @@ func parseICCMatrixTRC(profile []byte) *iccMatrixTRC {
 		rXYZ[0], gXYZ[0], bXYZ[0],
 		rXYZ[1], gXYZ[1], bXYZ[1],
 		rXYZ[2], gXYZ[2], bXYZ[2],
+	}
+	if _, ok := mat3Inv(mICCToD50); !ok {
+		return nil
 	}
 	return &iccMatrixTRC{
 		iccToSRGB: mat3Mul(xyzD50ToSRGBMat, mICCToD50),
@@ -2304,12 +2363,18 @@ func linearToPQ(x, intensityTarget float64) float64 {
 	if x < 0 {
 		return -linearToPQ(-x, intensityTarget)
 	}
-	if x == 0 {
+	if x == 0 || math.IsNaN(x) {
 		return 0
+	}
+	if math.IsInf(x, 1) {
+		return 1.0
 	}
 	l := x * intensityTarget / 10000.0
 	if l <= 0 {
 		return 0
+	}
+	if math.IsInf(l, 1) {
+		return 1.0
 	}
 	const (
 		m1 = 2610.0 / 16384.0
@@ -2346,7 +2411,18 @@ func applyTransferOETF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 	}
 	it := float64(intensityTarget)
 	if it <= 0 {
-		it = 255.0
+		if !ce.HaveGamma {
+			switch ce.TransferFunction {
+			case TransferPQ:
+				it = 10000.0
+			case TransferHLG:
+				it = 1000.0
+			default:
+				it = 255.0
+			}
+		} else {
+			it = 255.0
+		}
 	}
 	n := len(rPlane)
 	if !ce.HaveGamma && ce.TransferFunction == TransferHLG {
@@ -2574,8 +2650,11 @@ func pqToLinear(x, intensityTarget float64) float64 {
 	if x < 0 {
 		return -pqToLinear(-x, intensityTarget)
 	}
-	if x == 0 {
+	if x == 0 || math.IsNaN(x) {
 		return 0
+	}
+	if x >= 1.0 {
+		return 10000.0 / intensityTarget
 	}
 	const (
 		m1 = 2610.0 / 16384.0
@@ -2620,7 +2699,18 @@ func applyTransferEOTF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 	}
 	it := float64(intensityTarget)
 	if it <= 0 {
-		it = 255.0
+		if !ce.WantICC && !ce.HaveGamma {
+			switch ce.TransferFunction {
+			case TransferPQ:
+				it = 10000.0
+			case TransferHLG:
+				it = 1000.0
+			default:
+				it = 255.0
+			}
+		} else {
+			it = 255.0
+		}
 	}
 	n := len(rPlane)
 	if !ce.WantICC && !ce.HaveGamma && ce.TransferFunction == TransferHLG {
@@ -2713,6 +2803,43 @@ func applyTransferEOTF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 // 返回: []float32 X通道平面, []float32 Y通道平面, []float32 B通道平面
 func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim OpsinInverseMatrix, intensityTarget float32) (xPlane, yPlane, bPlane []float32) {
 	n := raster.Width * raster.Height
+	if ce.WantICC && len(iccProfile) > 0 {
+		var mtrc *iccMatrixTRC
+		if ce.RenderingIntent != IntentAbsolute {
+			mtrc = parseICCMatrixTRC(iccProfile)
+		}
+		if mtrc != nil {
+			r := make([]float32, n)
+			g := make([]float32, n)
+			b := make([]float32, n)
+			if mtrc.isGray || raster.ColorChannels == 1 {
+				src := raster.Planes[0]
+				for i := range n {
+					lv := float32(mtrc.trc[0].toLinear(float64(src[i])))
+					r[i], g[i], b[i] = lv, lv, lv
+				}
+			} else {
+				sr0, sg0, sb0 := raster.Planes[0], raster.Planes[1], raster.Planes[2]
+				for i := range n {
+					lr := mtrc.trc[0].toLinear(float64(sr0[i]))
+					lg := mtrc.trc[1].toLinear(float64(sg0[i]))
+					lb := mtrc.trc[2].toLinear(float64(sb0[i]))
+					sr, sg, sb := mat3Vec(mtrc.iccToSRGB, lr, lg, lb)
+					r[i] = float32(sr)
+					g[i] = float32(sg)
+					b[i] = float32(sb)
+				}
+			}
+			return linearSRGBToXYB(r, g, b, oim, intensityTarget)
+		}
+		linSRGB := defaultColorEncoding(false)
+		linSRGB.TransferFunction = TransferLinear
+		linSRGB.RenderingIntent = ce.RenderingIntent
+		cmsIn, _ := prepareCMYKPlanesForCMS(raster.Planes, raster.ExtraChannels, raster.ColorChannels, iccProfile)
+		if conv, ok := (builtinCMS{}).transformWithContext(ce, iccProfile, linSRGB, nil, cmsIn, raster.ColorChannels, intensityTarget, intensityTarget, oim); ok && len(conv) >= 3 {
+			return linearSRGBToXYB(conv[0], conv[1], conv[2], oim, intensityTarget)
+		}
+	}
 	r := make([]float32, n)
 	g := make([]float32, n)
 	b := make([]float32, n)
@@ -2728,38 +2855,6 @@ func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim 
 	if !ce.WantICC && ce.ColorSpace == ColorSpaceXYB {
 		unscaleXYBPlanes(r, g, b)
 		return r, g, b
-	}
-	if ce.WantICC {
-		if mtrc := parseICCMatrixTRC(iccProfile); mtrc != nil {
-			if mtrc.isGray || raster.ColorChannels == 1 {
-				for i := range n {
-					lv := float32(mtrc.trc[0].toLinear(float64(r[i])))
-					r[i], g[i], b[i] = lv, lv, lv
-				}
-			} else {
-				for i := range n {
-					lr := mtrc.trc[0].toLinear(float64(r[i]))
-					lg := mtrc.trc[1].toLinear(float64(g[i]))
-					lb := mtrc.trc[2].toLinear(float64(b[i]))
-					sr, sg, sb := mat3Vec(mtrc.iccToSRGB, lr, lg, lb)
-					r[i] = float32(sr)
-					g[i] = float32(sg)
-					b[i] = float32(sb)
-				}
-			}
-			return linearSRGBToXYB(r, g, b, oim, intensityTarget)
-		}
-		if len(iccProfile) > 0 {
-			linSRGB := defaultColorEncoding(false)
-			linSRGB.TransferFunction = TransferLinear
-			cmsIn, _ := prepareCMYKPlanesForCMS(raster.Planes, raster.ExtraChannels, raster.ColorChannels, iccProfile)
-			if conv, ok := (builtinCMS{}).transformWithContext(ce, iccProfile, linSRGB, nil, cmsIn, raster.ColorChannels, intensityTarget, intensityTarget, oim); ok && len(conv) >= 3 {
-				copy(r, conv[0])
-				copy(g, conv[1])
-				copy(b, conv[2])
-				return linearSRGBToXYB(r, g, b, oim, intensityTarget)
-			}
-		}
 	}
 	applyTransferEOTF(r, g, b, ce, intensityTarget)
 	if !ce.WantICC && raster.ColorChannels >= 3 {
@@ -2967,7 +3062,7 @@ func applyToneMappingLinearEx(rPlane, gPlane, bPlane []float32, ce ColorEncoding
 	maxLumMinusKS := maxLum - ks
 	invMaxLum := 1.0 / max(1e-9, maxLum)
 	outNitsScale := 10000.0 / dstNits
-	useHyperbolic := maxLum < 1.0/6.0 || ks > ksMax
+	useHyperbolic := maxLum < 1.0/3.0 || ks > ksMax
 	mapLuma := func(lRel float64) float64 {
 		lNits := lRel * srcNits
 		if lNits <= minSrcNits {
@@ -3025,11 +3120,16 @@ func applyToneMappingLinearEx(rPlane, gPlane, bPlane []float32, ce ColorEncoding
 			b *= s
 			if clipGamut {
 				maxC := max(r, max(g, b))
-				if maxC > 1.0 && maxC > lOut {
-					t := (1.0 - lOut) / (maxC - lOut)
-					r = lOut + (r-lOut)*t
-					g = lOut + (g-lOut)*t
-					b = lOut + (b-lOut)*t
+				if maxC > 1.0 {
+					if lOut >= 1.0 {
+						r, g, b = 1.0, 1.0, 1.0
+						lOut = 1.0
+					} else if maxC > lOut {
+						t := (1.0 - lOut) / (maxC - lOut)
+						r = lOut + (r-lOut)*t
+						g = lOut + (g-lOut)*t
+						b = lOut + (b-lOut)*t
+					}
 				}
 				minC := min(r, min(g, b))
 				if minC < 0 && lOut > minC {
@@ -3046,6 +3146,19 @@ func applyToneMappingLinearEx(rPlane, gPlane, bPlane []float32, ce ColorEncoding
 		gPlane[i] = float32(g)
 		bPlane[i] = float32(b)
 	}
+}
+
+// iccOutputColorSpace 返回ICC配置文件的输出设备色彩空间签名（DeviceLink取头偏移20至24，其余取16至20）
+// 入参: icc ICC配置文件字节切片
+// 返回: string 4字节色彩空间签名，配置过短时返回空字符串
+func iccOutputColorSpace(icc []byte) string {
+	if len(icc) >= 24 && string(icc[12:16]) == "link" {
+		return string(icc[20:24])
+	}
+	if len(icc) >= 20 {
+		return string(icc[16:20])
+	}
+	return ""
 }
 
 // isHDRTransfer 判断目标色彩编码是否采用PQ或HLG高动态范围传递函数
@@ -3074,8 +3187,11 @@ func convertOutputColorSpace(
 	outICC := append([]byte(nil), srcICC...)
 	if len(dstICC) > 0 {
 		targetCE = defaultColorEncoding(false)
-		if len(dstICC) >= 20 && string(dstICC[16:20]) == "GRAY" {
+		if iccOutputColorSpace(dstICC) == "GRAY" {
 			targetCE = defaultColorEncoding(true)
+		}
+		if dstCE != nil {
+			targetCE.RenderingIntent = dstCE.RenderingIntent
 		}
 		targetCE.WantICC = true
 		outICC = append([]byte(nil), dstICC...)
@@ -3095,6 +3211,37 @@ func convertOutputColorSpace(
 			targetCE.TransferFunction = TransferSRGB
 		}
 	}
+	var srcMTRC *iccMatrixTRC
+	var srcProf *iccProfileParsed
+	if !srcLinear && srcCE.WantICC && len(srcICC) > 0 {
+		srcMTRC = parseICCMatrixTRC(srcICC)
+		if srcMTRC == nil {
+			srcProf = parseFullICCProfile(srcICC)
+		}
+	}
+	var dstMTRC *iccMatrixTRC
+	var dstProf *iccProfileParsed
+	if len(outICC) > 0 {
+		dstMTRC = parseICCMatrixTRC(outICC)
+		if dstCE == nil && len(outICC) >= 68 {
+			targetCE.RenderingIntent = RenderingIntent(binary.BigEndian.Uint32(outICC[64:68]) & 3)
+		}
+		if dstMTRC == nil || parseICCCICPOnly(outICC, targetCE.RenderingIntent) != nil {
+			dstProf = parseFullICCProfile(outICC)
+		}
+	}
+	srcEffCE := srcCE
+	if srcProf != nil && srcProf.hasCICP && (isHDRTransfer(srcProf.cicpCE) || (srcProf.mtrc == nil && pickICCLUT(srcProf.a2b, srcProf.intent) == nil)) {
+		srcEffCE = srcProf.cicpCE
+	}
+	dstEffCE := targetCE
+	if dstProf != nil && dstProf.hasCICP && (isHDRTransfer(dstProf.cicpCE) || (dstProf.mtrc == nil && pickICCLUT(dstProf.b2a, dstProf.intent) == nil)) {
+		dstEffCE = dstProf.cicpCE
+	}
+	srcIsPQ := !srcEffCE.WantICC && !srcEffCE.HaveGamma && srcEffCE.TransferFunction == TransferPQ
+	srcIsHLG := !srcEffCE.WantICC && !srcEffCE.HaveGamma && srcEffCE.TransferFunction == TransferHLG
+	dstIsHLG := dstEffCE.ColorSpace != ColorSpaceXYB && !dstEffCE.WantICC && !dstEffCE.HaveGamma && dstEffCE.TransferFunction == TransferHLG
+	dstIsPQ := dstEffCE.ColorSpace != ColorSpaceXYB && !dstEffCE.WantICC && !dstEffCE.HaveGamma && dstEffCE.TransferFunction == TransferPQ
 	cmsSrcCE := srcCE
 	cmsSrcICC := srcICC
 	if srcLinear {
@@ -3109,7 +3256,9 @@ func convertOutputColorSpace(
 	}
 	srcNits := float64(hdr.toneMapping.IntensityTarget)
 	if srcNits <= 0 {
-		if isHDRTransfer(srcCE) {
+		if srcIsPQ {
+			srcNits = 10000.0
+		} else if srcIsHLG {
 			srcNits = 1000.0
 		} else {
 			srcNits = 255.0
@@ -3118,33 +3267,23 @@ func convertOutputColorSpace(
 	outNits := float64(displayNits)
 	keepSrcICC := dstCE == nil && len(dstICC) == 0 && srcCE.WantICC
 	if outNits <= 0 {
-		if keepSrcICC {
+		if keepSrcICC || targetCE.ColorSpace == ColorSpaceXYB {
 			outNits = srcNits
-		} else if !isHDRTransfer(targetCE) && (isHDRTransfer(srcCE) || srcNits > 255.0) {
+		} else if !isHDRTransfer(dstEffCE) && (isHDRTransfer(srcEffCE) || srcNits > 255.0) {
 			outNits = 255.0
-		} else if !isHDRTransfer(srcCE) && !targetCE.WantICC && !targetCE.HaveGamma && targetCE.TransferFunction == TransferHLG && srcNits <= 255.0 {
+		} else if !isHDRTransfer(srcEffCE) && dstIsHLG && srcNits <= 255.0 {
 			outNits = 1000.0
+		} else if !isHDRTransfer(srcEffCE) && dstIsPQ && srcNits <= 255.0 {
+			outNits = 10000.0
 		} else {
 			outNits = srcNits
 		}
 	}
-	srcIsPQ := !srcCE.WantICC && !srcCE.HaveGamma && srcCE.TransferFunction == TransferPQ
-	srcIsHLG := !srcCE.WantICC && !srcCE.HaveGamma && srcCE.TransferFunction == TransferHLG
-	dstIsHLG := targetCE.ColorSpace != ColorSpaceXYB && !targetCE.WantICC && !targetCE.HaveGamma && targetCE.TransferFunction == TransferHLG
-	dstIsPQ := targetCE.ColorSpace != ColorSpaceXYB && !targetCE.WantICC && !targetCE.HaveGamma && targetCE.TransferFunction == TransferPQ
-	needToneMap := (srcNits > outNits && !srcIsHLG) || (outNits > srcNits && (dstIsPQ || dstIsHLG)) || (!isHDRTransfer(targetCE) && (srcIsPQ || srcIsHLG)) || (srcIsHLG && dstIsHLG && srcNits != outNits)
-	var srcMTRC *iccMatrixTRC
-	if !srcLinear && srcCE.WantICC && len(srcICC) > 0 {
-		srcMTRC = parseICCMatrixTRC(srcICC)
-	}
-	var dstMTRC *iccMatrixTRC
-	if len(outICC) > 0 {
-		dstMTRC = parseICCMatrixTRC(outICC)
-		if dstCE == nil {
-			if dstProf := parseFullICCProfile(outICC); dstProf != nil {
-				targetCE.RenderingIntent = dstProf.intent
-			}
-		}
+	needToneMap := false
+	if targetCE.ColorSpace == ColorSpaceXYB {
+		needToneMap = displayNits > 0 && srcNits > outNits
+	} else {
+		needToneMap = (srcNits > outNits && !srcIsHLG) || (outNits > srcNits && (dstIsPQ || dstIsHLG)) || (!isHDRTransfer(dstEffCE) && (srcIsPQ || srcIsHLG)) || (srcIsHLG && dstIsHLG && srcNits != outNits)
 	}
 	effCMS := cms
 	if effCMS == nil && (dstCE != nil || len(dstICC) > 0 || (srcLinear && srcCE.WantICC) || needToneMap) {
@@ -3155,16 +3294,36 @@ func convertOutputColorSpace(
 			effCMS = builtinCMS{}
 		}
 	}
-	callCMS := func(sCE ColorEncoding, sICC []byte, dCE ColorEncoding, dICC []byte, ps [][]float32, nc int, sNits, dNits float32) ([][]float32, bool) {
+	callCMS := func(sCE ColorEncoding, sICC []byte, sProf *iccProfileParsed, dCE ColorEncoding, dICC []byte, dProf *iccProfileParsed, ps [][]float32, nc int, sNits, dNits float32) ([][]float32, bool) {
 		if bc, ok := effCMS.(builtinCMS); ok {
-			return bc.transformWithContext(sCE, sICC, dCE, dICC, ps, nc, sNits, dNits, hdr.opsinMatrix)
+			if len(sICC) > 0 && sProf == nil {
+				sProf = parseFullICCProfile(sICC)
+				if sProf == nil {
+					return nil, false
+				}
+			}
+			if len(dICC) > 0 && dProf == nil {
+				dProf = parseFullICCProfile(dICC)
+				if dProf == nil {
+					return nil, false
+				}
+			}
+			return bc.transformWithProfiles(sCE, sProf, dCE, dProf, ps, nc, sNits, dNits, hdr.opsinMatrix)
 		}
 		return effCMS.Transform(sCE, sICC, dCE, dICC, ps, nc)
 	}
-	dstIsCMYK := len(outICC) >= 20 && string(outICC[16:20]) == "CMYK"
-	cmsPlanes, blackIdx := prepareCMYKPlanesForCMS(planes, hdr.extraChannels, numColor, cmsSrcICC)
+	dstIsCMYK := iccOutputColorSpace(outICC) == "CMYK"
+	cmsInputICC := cmsSrcICC
+	if len(cmsInputICC) == 0 && len(outICC) >= 24 && string(outICC[12:16]) == "link" {
+		cmsInputICC = outICC
+	}
+	cmsPlanes, blackIdx := prepareCMYKPlanesForCMS(planes, hdr.extraChannels, numColor, cmsInputICC)
 	if effCMS != nil && !needToneMap && (dstCE != nil || len(dstICC) > 0 || (srcLinear && srcCE.WantICC)) {
-		if converted, ok := callCMS(cmsSrcCE, cmsSrcICC, targetCE, outICC, cmsPlanes, numColor, float32(srcNits), float32(outNits)); ok {
+		var cmsSrcProf *iccProfileParsed
+		if len(cmsSrcICC) > 0 {
+			cmsSrcProf = srcProf
+		}
+		if converted, ok := callCMS(cmsSrcCE, cmsSrcICC, cmsSrcProf, targetCE, outICC, dstProf, cmsPlanes, numColor, float32(srcNits), float32(outNits)); ok {
 			outC := 3
 			if targetCE.ColorSpace == ColorSpaceGray {
 				outC = 1
@@ -3213,7 +3372,7 @@ func convertOutputColorSpace(
 		copy(b, planes[2])
 	}
 	if srcCE.ColorSpace == ColorSpaceXYB {
-		if targetCE.ColorSpace == ColorSpaceXYB {
+		if targetCE.ColorSpace == ColorSpaceXYB && !needToneMap {
 			numExtra := len(planes) - numColor
 			outPlanes := make([][]float32, 3+numExtra)
 			outPlanes[0], outPlanes[1], outPlanes[2] = r, g, b
@@ -3227,6 +3386,7 @@ func convertOutputColorSpace(
 	}
 	cmsUsed := false
 	srcHLGScene := false
+	srcWideGamutICC := false
 	if !srcLinear {
 		if srcCE.WantICC {
 			if srcMTRC != nil {
@@ -3243,6 +3403,13 @@ func convertOutputColorSpace(
 						sr, sg, sb := mat3Vec(srcMTRC.iccToSRGB, lr, lg, lb)
 						r[i], g[i], b[i] = float32(sr), float32(sg), float32(sb)
 					}
+					id := mat3{1, 0, 0, 0, 1, 0, 0, 0, 1}
+					for k := range 9 {
+						if math.Abs(srcMTRC.iccToSRGB[k]-id[k]) > 1e-3 {
+							srcWideGamutICC = true
+							break
+						}
+					}
 				}
 				srcCE.WantICC = false
 				srcCE.Primaries = PrimariesSRGB
@@ -3250,19 +3417,23 @@ func convertOutputColorSpace(
 			} else if effCMS != nil {
 				linSRGB := defaultColorEncoding(false)
 				linSRGB.TransferFunction = TransferLinear
-				if converted, ok := callCMS(srcCE, srcICC, linSRGB, nil, cmsPlanes, numColor, float32(srcNits), float32(srcNits)); ok && len(converted) >= 3 {
+				linSRGB.RenderingIntent = targetCE.RenderingIntent
+				if converted, ok := callCMS(srcCE, srcICC, srcProf, linSRGB, nil, nil, cmsPlanes, numColor, float32(srcNits), float32(srcNits)); ok && len(converted) >= 3 {
 					copy(r, converted[0])
 					copy(g, converted[1])
 					copy(b, converted[2])
 					srcCE = linSRGB
 					cmsUsed = true
+					if srcProf != nil && srcProf.hasCICP && srcProf.cicpCE.Primaries != PrimariesSRGB {
+						srcWideGamutICC = true
+					}
 				} else {
 					applyTransferEOTF(r, g, b, srcCE, float32(srcNits))
 				}
 			} else {
 				applyTransferEOTF(r, g, b, srcCE, float32(srcNits))
 			}
-		} else if srcIsHLG && (dstIsHLG || !isHDRTransfer(targetCE)) {
+		} else if srcIsHLG && (dstIsHLG || !isHDRTransfer(dstEffCE)) {
 			for i := range n {
 				r[i] = float32(hlgChannelToScene(float64(r[i])))
 				g[i] = float32(hlgChannelToScene(float64(g[i])))
@@ -3276,7 +3447,7 @@ func convertOutputColorSpace(
 		srcCE.WantICC = false
 		srcCE.Primaries = PrimariesSRGB
 		srcCE.WhitePoint = WhitePointD65
-	} else if srcIsHLG && (dstIsHLG || !isHDRTransfer(targetCE)) {
+	} else if srcIsHLG && (dstIsHLG || !isHDRTransfer(dstEffCE)) {
 		applyHLGOOTFLinear(r, g, b, srcCE, srcNits, true)
 		srcHLGScene = true
 	}
@@ -3303,7 +3474,7 @@ func convertOutputColorSpace(
 		}
 	}
 	tmSrcNits := srcNits
-	if srcIsPQ && !isHDRTransfer(targetCE) && tmSrcNits <= outNits {
+	if srcIsPQ && !isHDRTransfer(dstEffCE) && tmSrcNits <= outNits {
 		maxLin := 1.0
 		for i := range n {
 			if v := float64(r[i]); v > maxLin {
@@ -3330,6 +3501,9 @@ func convertOutputColorSpace(
 		}
 	}
 	if targetCE.ColorSpace == ColorSpaceXYB {
+		if !srcHLGApplied && displayNits > 0 && tmSrcNits > outNits {
+			applyToneMappingLinearEx(r, g, b, defaultColorEncoding(false), hdr.toneMapping, tmSrcNits, outNits, false)
+		}
 		xp, yp, bp := linearSRGBToXYB(r, g, b, hdr.opsinMatrix, float32(outNits))
 		scaleXYBPlanes(xp, yp, bp)
 		numExtra := len(planes) - numColor
@@ -3354,11 +3528,12 @@ func convertOutputColorSpace(
 		}
 		linSRGB := defaultColorEncoding(false)
 		linSRGB.TransferFunction = TransferLinear
+		linSRGB.RenderingIntent = targetCE.RenderingIntent
 		numExtra := len(planes) - numColor
 		tmpPlanes := make([][]float32, 3+numExtra)
 		tmpPlanes[0], tmpPlanes[1], tmpPlanes[2] = tr, tg, tb
 		copy(tmpPlanes[3:], planes[numColor:])
-		if converted, ok := callCMS(linSRGB, nil, targetCE, outICC, tmpPlanes, 3, float32(outNits), float32(outNits)); ok {
+		if converted, ok := callCMS(linSRGB, nil, nil, targetCE, outICC, dstProf, tmpPlanes, 3, float32(outNits), float32(outNits)); ok {
 			outC := 3
 			if targetCE.ColorSpace == ColorSpaceGray {
 				outC = 1
@@ -3396,9 +3571,9 @@ func convertOutputColorSpace(
 					tr, tg, tb := mat3Vec(m, float64(r[i]), float64(g[i]), float64(b[i]))
 					r[i], g[i], b[i] = float32(tr), float32(tg), float32(tb)
 				}
-				if !srcCE.WantICC && srcCE.Primaries != targetCE.Primaries && (targetCE.Primaries == PrimariesSRGB || (srcCE.Primaries == PrimariesBT2100 && targetCE.Primaries == PrimariesP3)) {
-					needGamutMap = true
-				}
+			}
+			if (srcWideGamutICC && targetCE.Primaries == PrimariesSRGB) || (!srcCE.WantICC && srcCE.Primaries != targetCE.Primaries && (targetCE.Primaries == PrimariesSRGB || (srcCE.Primaries == PrimariesBT2100 && targetCE.Primaries == PrimariesP3))) {
+				needGamutMap = true
 			}
 		}
 	}

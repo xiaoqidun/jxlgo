@@ -51,6 +51,8 @@ type packGrayPrep struct {
 	xybLW           [3]float64
 	mtrc            *iccMatrixTRC
 	mtrcLW          [3]float64
+	hasCICP         bool
+	cicpCE          ColorEncoding
 }
 
 // NewRaster 按指定宽高、色彩通道数和扩展通道信息分配浮点像素平面
@@ -1036,7 +1038,7 @@ func (f PixelFormat) BytesPerPixel() int {
 	}
 }
 
-// PackTo 将光栅平面按目标像素格式与行步长打包写入交错像素缓冲，dst.Data为空时自动分配
+// PackTo 将光栅平面按目标像素格式与行步长打包写入交错像素缓冲，dst.Data为nil时自动分配
 // 入参: dst 目标交错像素缓冲
 // 返回: error 光栅或缓冲参数无效时返回错误
 func (r *Raster) PackTo(dst *PixelBuffer) error {
@@ -1082,12 +1084,16 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 	if stride < rowBytes {
 		return formatErr("raster", "pixel buffer stride smaller than row bytes")
 	}
-	hi, totalBytes := bits.Mul(uint(stride), uint(r.Height))
-	if hi != 0 || totalBytes > maxIntU {
+	hiS, prefixBytes := bits.Mul(uint(stride), uint(r.Height-1))
+	minBytes, carry := bits.Add(prefixBytes, rowBytesU, 0)
+	if hiS != 0 || carry != 0 || minBytes > maxIntU {
 		return formatErr("raster", "pixel buffer size overflow")
 	}
-	minBytes := uint(stride)*uint(r.Height-1) + rowBytesU
 	if dst.Data == nil {
+		hi, totalBytes := bits.Mul(uint(stride), uint(r.Height))
+		if hi != 0 || totalBytes > maxIntU {
+			return formatErr("raster", "pixel buffer size overflow")
+		}
 		dst.Data = make([]byte, int(totalBytes))
 	} else if uint(len(dst.Data)) < minBytes {
 		return formatErr("raster", "pixel buffer data too small")
@@ -1127,9 +1133,9 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 			return 4
 		}
 	}
-	wr, wg, wb := hlgLumaWeights(r.ColorEncoding)
 	var grayPrep packGrayPrep
 	if r.ColorChannels >= 3 && (dst.Format.Layout == PixelGray || dst.Format.Layout == PixelGrayAlpha) {
+		wr, wg, wb := hlgLumaWeights(r.ColorEncoding)
 		grayPrep = initPackGrayPrep(r.ColorEncoding, r.ICCProfile, r.ToneMapping.IntensityTarget, wr, wg, wb, r.OpsinInverseMatrix)
 	}
 	isFloatDst := dst.Format.SampleType == SampleFloat16 || dst.Format.SampleType == SampleFloat32
@@ -1164,6 +1170,8 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 						ug *= inv
 						ub *= inv
 						uk *= inv
+					} else if kP != nil {
+						ur, ug, ub, uk = 1, 1, 1, 1
 					} else {
 						ur, ug, ub, uk = 0, 0, 0, 0
 					}
@@ -1669,7 +1677,7 @@ func (r *Raster) SetExtraChannelFromBuffer(info ExtraChannelInfo, src *PixelBuff
 	if bo == nil {
 		bo = binary.LittleEndian
 	}
-	if info.BitDepth.BitsPerSample == 0 {
+	if info.BitDepth.BitsPerSample == 0 && !info.BitDepth.FloatSample && info.BitDepth.ExpBits == 0 {
 		switch src.Format.SampleType {
 		case SampleUint8:
 			info.BitDepth = BitDepth{BitsPerSample: 8}
@@ -1680,12 +1688,49 @@ func (r *Raster) SetExtraChannelFromBuffer(info ExtraChannelInfo, src *PixelBuff
 		default:
 			info.BitDepth = BitDepth{FloatSample: true, BitsPerSample: 32, ExpBits: 8}
 		}
+	} else if !info.BitDepth.FloatSample {
+		if info.BitDepth.BitsPerSample == 0 || info.BitDepth.BitsPerSample > 31 || info.BitDepth.ExpBits != 0 {
+			return -1, formatErr("raster", "invalid extra channel integer bit depth")
+		}
+	} else {
+		mantBits := int(info.BitDepth.BitsPerSample) - int(info.BitDepth.ExpBits) - 1
+		if info.BitDepth.BitsPerSample < 5 || info.BitDepth.BitsPerSample > 32 || info.BitDepth.ExpBits < 2 || info.BitDepth.ExpBits > 8 || mantBits < 2 || mantBits > 23 {
+			return -1, formatErr("raster", "invalid extra channel float bit depth")
+		}
 	}
 	existingCh := r.ColorChannels + len(r.ExtraChannels)
-	if len(r.Planes) < existingCh {
+	needRebuild := len(r.Planes) < existingCh
+	if !needRebuild {
+		for c := range existingCh {
+			expPix := nPix
+			if c >= r.ColorChannels && r.ExtraChannels[c-r.ColorChannels].DimShift > 0 {
+				ds := r.ExtraChannels[c-r.ColorChannels].DimShift
+				ecW := (r.Width + (1 << ds) - 1) >> ds
+				ecH := (r.Height + (1 << ds) - 1) >> ds
+				expPix = ecW * ecH
+			}
+			if len(r.Planes[c]) < expPix {
+				needRebuild = true
+				break
+			}
+		}
+	}
+	if needRebuild {
 		r.Planes = append([][]float32(nil), r.floatPlanes(nPix)...)
 		if len(r.Planes) < existingCh {
 			return -1, formatErr("raster", "missing existing raster planes")
+		}
+		for c := range existingCh {
+			expPix := nPix
+			if c >= r.ColorChannels && r.ExtraChannels[c-r.ColorChannels].DimShift > 0 {
+				ds := r.ExtraChannels[c-r.ColorChannels].DimShift
+				ecW := (r.Width + (1 << ds) - 1) >> ds
+				ecH := (r.Height + (1 << ds) - 1) >> ds
+				expPix = ecW * ecH
+			}
+			if len(r.Planes[c]) < expPix {
+				return -1, formatErr("raster", "missing existing raster planes")
+			}
 		}
 	}
 	r.Planes = r.Planes[:existingCh]
@@ -1780,15 +1825,35 @@ func (r *Raster) ApplyOrientation(ori Orientation) error {
 		}
 		return 0, 0, false
 	}
-	for i := range r.Planes {
-		if pw, ph, ok := planeDims(i, len(r.Planes[i])); ok {
-			r.Planes[i], _, _ = applyOrientationPlane(r.Planes[i], pw, ph, ori)
+	for i, p := range r.Planes {
+		if len(p) == 0 {
+			continue
+		}
+		if _, _, ok := planeDims(i, len(p)); !ok {
+			return formatErr("raster", "truncated raster plane")
 		}
 	}
-	for i := range r.IntPlanes {
-		if pw, ph, ok := planeDims(i, len(r.IntPlanes[i])); ok {
-			r.IntPlanes[i], _, _ = applyOrientationPlane(r.IntPlanes[i], pw, ph, ori)
+	for i, p := range r.IntPlanes {
+		if len(p) == 0 {
+			continue
 		}
+		if _, _, ok := planeDims(i, len(p)); !ok {
+			return formatErr("raster", "truncated raster integer plane")
+		}
+	}
+	for i := range r.Planes {
+		if len(r.Planes[i]) == 0 {
+			continue
+		}
+		pw, ph, _ := planeDims(i, len(r.Planes[i]))
+		r.Planes[i], _, _ = applyOrientationPlane(r.Planes[i], pw, ph, ori)
+	}
+	for i := range r.IntPlanes {
+		if len(r.IntPlanes[i]) == 0 {
+			continue
+		}
+		pw, ph, _ := planeDims(i, len(r.IntPlanes[i]))
+		r.IntPlanes[i], _, _ = applyOrientationPlane(r.IntPlanes[i], pw, ph, ori)
 	}
 	r.Width = dstW
 	r.Height = dstH
@@ -1937,11 +2002,21 @@ func floatToUint16(v float32) uint16 {
 // 入参: nPix 单平面像素总数
 // 返回: [][]float32 浮点像素平面切片
 func (r *Raster) floatPlanes(nPix int) [][]float32 {
+	expectedLen := func(c int) int {
+		if c >= r.ColorChannels && c-r.ColorChannels < len(r.ExtraChannels) {
+			if sh := r.ExtraChannels[c-r.ColorChannels].DimShift; sh > 0 && sh < 30 && r.Width > 0 && r.Height > 0 {
+				pw := int((uint64(r.Width) + (1 << sh) - 1) >> sh)
+				ph := int((uint64(r.Height) + (1 << sh) - 1) >> sh)
+				return pw * ph
+			}
+		}
+		return nPix
+	}
 	totalCh := r.ColorChannels + len(r.ExtraChannels)
 	if len(r.Planes) >= totalCh && totalCh > 0 {
 		complete := true
 		for c := range totalCh {
-			if len(r.Planes[c]) < nPix {
+			if len(r.Planes[c]) < expectedLen(c) {
 				complete = false
 				break
 			}
@@ -1960,20 +2035,25 @@ func (r *Raster) floatPlanes(nPix int) [][]float32 {
 		baseBD.BitsPerSample = 8
 	}
 	for c := range nCh {
-		if c < len(r.Planes) && len(r.Planes[c]) >= nPix {
+		need := expectedLen(c)
+		if c < len(r.Planes) && len(r.Planes[c]) >= need {
 			planes[c] = r.Planes[c]
 			continue
 		}
-		if c >= len(r.IntPlanes) || len(r.IntPlanes[c]) < nPix {
+		if c >= len(r.IntPlanes) || len(r.IntPlanes[c]) < need {
 			continue
 		}
 		ip := r.IntPlanes[c]
+		cnt := need
+		if len(ip) >= nPix {
+			cnt = nPix
+		}
 		chBD := baseBD
 		if c >= r.ColorChannels && c-r.ColorChannels < len(r.ExtraChannels) && r.ExtraChannels[c-r.ColorChannels].BitDepth.BitsPerSample > 0 {
 			chBD = r.ExtraChannels[c-r.ColorChannels].BitDepth
 		}
-		fp := make([]float32, nPix)
-		for i := range nPix {
+		fp := make([]float32, cnt)
+		for i := range cnt {
 			fp[i] = modularIntToFloat(ip[i], chBD)
 		}
 		planes[c] = fp
@@ -2068,6 +2148,10 @@ func initPackGrayPrep(ce ColorEncoding, icc []byte, intensityTarget float32, wr,
 			p.mtrcLW[0] = lrW*m[0] + lgW*m[3] + lbW*m[6]
 			p.mtrcLW[1] = lrW*m[1] + lgW*m[4] + lbW*m[7]
 			p.mtrcLW[2] = lrW*m[2] + lgW*m[5] + lbW*m[8]
+		} else if prof := parseFullICCProfile(icc); prof != nil && prof.hasCICP {
+			p.hasCICP = true
+			p.cicpCE = prof.cicpCE
+			p.wr, p.wg, p.wb = hlgLumaWeights(prof.cicpCE)
 		}
 	}
 	return p
@@ -2098,7 +2182,11 @@ func packRGBToGray(rv, gv, bv float32, ce ColorEncoding, prep *packGrayPrep) flo
 			y := prep.mtrcLW[0]*lr + prep.mtrcLW[1]*lg + prep.mtrcLW[2]*lb
 			return float32(prep.mtrc.trc[0].fromLinear(y))
 		}
-		return float32(prep.wr*float64(rv) + prep.wg*float64(gv) + prep.wb*float64(bv))
+		if prep.hasCICP {
+			ce = prep.cicpCE
+		} else {
+			return float32(prep.wr*float64(rv) + prep.wg*float64(gv) + prep.wb*float64(bv))
+		}
 	}
 	if ce.ColorSpace == ColorSpaceUnknown {
 		return float32(prep.wr*float64(rv) + prep.wg*float64(gv) + prep.wb*float64(bv))

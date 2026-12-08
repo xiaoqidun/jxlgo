@@ -379,19 +379,12 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 		}
 	}
 	if fh.doYCbCr && (fh.flags&FlagUseLFFrame) == 0 {
-		anySub := false
 		for i := range 3 {
 			ju, err := br.readBits(2)
 			if err != nil {
 				return nil, err
 			}
 			fh.jpegUpsampling[i] = uint8(ju)
-			if ju != 0 {
-				anySub = true
-			}
-		}
-		if fh.encoding == EncodingVarDCT && anySub && (fh.flags&FlagSkipAdaptiveLFSmoothing) == 0 {
-			return nil, formatErr("frame", "subsampled VarDCT frame must skip adaptive LF smoothing")
 		}
 	}
 	if (fh.flags & FlagUseLFFrame) == 0 {

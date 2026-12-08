@@ -125,25 +125,24 @@ func iccHeaderPrediction(i int, outputSize uint32, header []byte) byte {
 	}
 }
 
-// iccUnshuffle 按给定字节宽度原地还原ICC流中经字节重排的数据块
-// 入参: b 待反重排的字节切片, width 重排元素字节宽度
-func iccUnshuffle(b []byte, width int) {
-	n := len(b)
+// iccUnshuffleTo 按给定字节宽度将源切片反重排直接写入等长目标切片
+// 入参: dst 目标字节切片, src 待反重排源字节切片, width 重排元素字节宽度
+func iccUnshuffleTo(dst, src []byte, width int) {
+	n := len(src)
 	if width <= 1 || n <= 1 {
+		copy(dst, src)
 		return
 	}
-	tmp := make([]byte, n)
 	height := (n + width - 1) / width
 	j, s := 0, 0
 	for i := range n {
-		tmp[i] = b[j]
+		dst[i] = src[j]
 		j += height
 		if j >= n {
 			s++
 			j = s
 		}
 	}
-	copy(b, tmp)
 }
 
 // iccShuffle 按指定通道宽度对ICC数据块执行正向字节交织重排
@@ -270,13 +269,16 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 		out = binary.BigEndian.AppendUint32(out, uint32(numTags))
 		prevTagStart := numTags*12 + 128
 		prevTagSize := uint64(0)
-		for cmdPos < len(cmds) {
+		for {
+			if cmdPos >= len(cmds) {
+				return nil, formatErr("icc", "unterminated ICC tag list")
+			}
 			cmd := cmds[cmdPos]
 			cmdPos++
-			tagcode := cmd & 63
-			if tagcode == 0 {
+			if cmd == 0 {
 				break
 			}
+			tagcode := cmd & 63
 			var tag [4]byte
 			switch {
 			case tagcode == 1:
@@ -371,14 +373,14 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 			if num > uint64(len(data)-dataPos) || num > uint64(outSize-len(out)) {
 				return nil, formatErr("icc", "truncated ICC shuffle data")
 			}
-			buf := append([]byte(nil), data[dataPos:dataPos+int(num)]...)
-			dataPos += int(num)
 			w := 2
 			if cmd == 3 {
 				w = 4
 			}
-			iccUnshuffle(buf, w)
-			out = append(out, buf...)
+			oldLen := len(out)
+			out = append(out, make([]byte, int(num))...)
+			iccUnshuffleTo(out[oldLen:], data[dataPos:dataPos+int(num)], w)
+			dataPos += int(num)
 		case cmd == 4:
 			if cmdPos >= len(cmds) {
 				return nil, formatErr("icc", "truncated ICC predict flags")
@@ -411,10 +413,12 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 			if num > uint64(len(data)-dataPos) || num > uint64(outSize-len(out)) {
 				return nil, formatErr("icc", "truncated ICC predict data")
 			}
-			buf := append([]byte(nil), data[dataPos:dataPos+int(num)]...)
+			buf := data[dataPos : dataPos+int(num)]
 			dataPos += int(num)
 			if width == 2 || width == 4 {
-				iccUnshuffle(buf, width)
+				unshuf := make([]byte, int(num))
+				iccUnshuffleTo(unshuf, buf, width)
+				buf = unshuf
 			}
 			for i := 0; i < int(num); i += width {
 				var prev [3]uint32

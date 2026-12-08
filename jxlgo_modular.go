@@ -1189,13 +1189,16 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 		seenLarge := false
 		for i := mi.nbMetaChannels; i < len(mi.channels); i++ {
 			ch := &mi.channels[i]
+			if ch.w == 0 || ch.h == 0 {
+				continue
+			}
 			if !seenLarge {
 				if ch.w <= maxDim && ch.h <= maxDim {
 					continue
 				}
 				seenLarge = true
 			}
-			if ch.w == 0 || ch.h == 0 || ch.hshift < 0 || ch.vshift < 0 {
+			if ch.hshift < 0 || ch.vshift < 0 {
 				continue
 			}
 			maxShift := max(ch.hshift, ch.vshift)
@@ -1214,12 +1217,12 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 	var toDecode []int
 	for i := range mi.channels {
 		ch := &mi.channels[i]
-		if maxDim > 0 && i >= mi.nbMetaChannels && (ch.w > maxDim || ch.h > maxDim) {
-			break
-		}
 		if ch.w == 0 || ch.h == 0 {
 			ch.decoded = true
 			continue
+		}
+		if maxDim > 0 && i >= mi.nbMetaChannels && (ch.w > maxDim || ch.h > maxDim) {
+			break
 		}
 		toDecode = append(toDecode, i)
 		if uint32(ch.w) > maxW {
@@ -1377,7 +1380,7 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 	for c := range tr.numC {
 		d := make([]int32, w*h)
 		var wst *wpState
-		if tr.dPred == 6 && nbDel > 0 {
+		if tr.dPred == 6 {
 			wst = newWPState(mi.wp, w)
 		}
 		palRow := paletteCh.data[c*paletteCh.w : (c+1)*paletteCh.w]
@@ -2190,11 +2193,36 @@ func vertFSqueeze(in modularChannel) (modularChannel, modularChannel) {
 		modularChannel{w: w, h: h2, hshift: in.hshift, vshift: vs, quantStep: in.quantStep, data: out2}
 }
 
-// applyForwardDefaultSqueeze 按默认Squeeze参数序列对Modular图像执行正向多级小波分解
+// applyForwardDefaultSqueeze 按默认Squeeze参数序列对Modular图像执行正向多级小波分解，并在单像素宽或高图像上裁剪空残差步骤以返回显式参数
 // 入参: mi 待就地分解的Modular图像
-func applyForwardDefaultSqueeze(mi *modularImage) {
+// 返回: []squeezeParam 需显式写入的Squeeze参数列表（nil表示使用默认Squeeze）
+func applyForwardDefaultSqueeze(mi *modularImage) []squeezeParam {
 	sp := defaultSqueezeParams(mi)
+	canExplicit := len(sp) > 0 && len(sp) <= 296
+	if canExplicit {
+		for _, p := range sp {
+			if p.numC > 19 {
+				canExplicit = false
+				break
+			}
+		}
+	}
+	var applied []squeezeParam
+	filtered := false
 	for _, p := range sp {
+		if canExplicit && p.beginC < len(mi.channels) {
+			noOp := true
+			for c := p.beginC; c < p.beginC+p.numC && c < len(mi.channels); c++ {
+				if (p.horizontal && mi.channels[c].w > 1) || (!p.horizontal && mi.channels[c].h > 1) {
+					noOp = false
+					break
+				}
+			}
+			if noOp {
+				filtered = true
+				continue
+			}
+		}
 		begin := p.beginC
 		end := begin + p.numC - 1
 		r := len(mi.channels)
@@ -2214,7 +2242,12 @@ func applyForwardDefaultSqueeze(mi *modularImage) {
 		next = append(next, res...)
 		next = append(next, mi.channels[r:]...)
 		mi.channels = next
+		applied = append(applied, p)
 	}
+	if filtered && len(applied) > 0 {
+		return applied
+	}
+	return nil
 }
 
 // applySqueezeBandQuant 对有损Squeeze分解后的低频根通道与多级高频残差通道赋予频段加权量化步长
@@ -2698,16 +2731,83 @@ func collectModularTokens(mi *modularImage, numCh int, nodes []maNode, streamIdx
 		}
 		rec := make([]int32, w*h)
 		src := ch.data
+		if len(nodes) == 1 && nodes[0].property < 0 {
+			ln := &nodes[0]
+			pred := ln.predictor
+			off := int64(ln.offset)
+			mul := int64(ln.multiplier)
+			lCtx := uint16(ln.ctx)
+			for y := range h {
+				if wst != nil && y > 0 {
+					wst.nextRow()
+				}
+				rowOff := y * w
+				interiorY := y >= 2
+				for x := range w {
+					var wv, nv, nwv, nev, nnv, neev, wwv int64
+					if interiorY && x >= 2 && x+2 < w {
+						wv = int64(rec[rowOff+x-1])
+						nv = int64(rec[rowOff-w+x])
+						nwv = int64(rec[rowOff-w+x-1])
+						nev = int64(rec[rowOff-w+x+1])
+						nnv = int64(rec[rowOff-2*w+x])
+						neev = int64(rec[rowOff-w+x+2])
+						wwv = int64(rec[rowOff+x-2])
+					} else {
+						wv, nv, nwv, nev, nnv, neev, wwv = modNeighbors(rec, w, x, y)
+					}
+					var wpPred int64
+					if wst != nil {
+						wpPred, _ = wst.predict(x, y, wv, nv, nwv, nev, nnv)
+					}
+					predVal := modPredict(pred, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
+					rawDiff := int64(src[rowOff+x]) - predVal - off
+					var qDiff32 int32
+					var recVal int32
+					if mul <= 1 {
+						qDiff32 = int32(rawDiff)
+						recVal = int32(predVal + int64(qDiff32) + off)
+					} else {
+						var qDiff int64
+						if rawDiff >= 0 {
+							qDiff = (rawDiff + mul/2) / mul
+						} else {
+							qDiff = -((-rawDiff + mul/2) / mul)
+						}
+						qDiff32 = int32(clamp64(qDiff, math.MinInt32, math.MaxInt32))
+						recVal = int32(predVal + int64(qDiff32)*mul + off)
+					}
+					rec[rowOff+x] = recVal
+					if wst != nil {
+						wst.update(x, int64(recVal))
+					}
+					tokens = append(tokens, entropyToken{ctx: lCtx, val: packSigned(qDiff32)})
+				}
+			}
+			continue
+		}
 		for y := range h {
 			if wst != nil && y > 0 {
 				wst.nextRow()
 			}
 			props[2] = int32(y)
 			rowOff := y * w
+			interiorY := y >= 2
 			var prevProp9 int64
 			for x := range w {
 				props[3] = int32(x)
-				wv, nv, nwv, nev, nnv, neev, wwv := modNeighbors(rec, w, x, y)
+				var wv, nv, nwv, nev, nnv, neev, wwv int64
+				if interiorY && x >= 2 && x+2 < w {
+					wv = int64(rec[rowOff+x-1])
+					nv = int64(rec[rowOff-w+x])
+					nwv = int64(rec[rowOff-w+x-1])
+					nev = int64(rec[rowOff-w+x+1])
+					nnv = int64(rec[rowOff-2*w+x])
+					neev = int64(rec[rowOff-w+x+2])
+					wwv = int64(rec[rowOff+x-2])
+				} else {
+					wv, nv, nwv, nev, nnv, neev, wwv = modNeighbors(rec, w, x, y)
+				}
 				var wpPred int64
 				var maxErr int32
 				if wst != nil {
@@ -2734,7 +2834,11 @@ func collectModularTokens(mi *modularImage, numCh int, nodes []maNode, streamIdx
 				idx := uint32(0)
 				for nodes[idx].property >= 0 {
 					nd := &nodes[idx]
-					if props[nd.property] > nd.value {
+					var pv int32
+					if int(nd.property) < len(props) {
+						pv = props[nd.property]
+					}
+					if pv > nd.value {
 						idx = nd.left
 					} else {
 						idx = nd.right
@@ -2954,11 +3058,11 @@ func prepareModularForwardTransforms(channels []modularChannel, cfg modularEncod
 	rootCount := len(mi.channels) - mi.nbMetaChannels
 	usedSqueeze := cfg.useSqueeze && !usedPalette && len(mi.channels) > mi.nbMetaChannels && (mi.channels[mi.nbMetaChannels].w > 8 || mi.channels[mi.nbMetaChannels].h > 8)
 	if usedSqueeze {
-		applyForwardDefaultSqueeze(mi)
+		explicitSP := applyForwardDefaultSqueeze(mi)
 		if quantActive {
 			applySqueezeBandQuant(mi, rootCount)
 		}
-		transforms = append(transforms, modularTransform{id: modTransformSqueeze})
+		transforms = append(transforms, modularTransform{id: modTransformSqueeze, sp: explicitSP})
 	}
 	return mi, transforms, rootCount, usedPalette, usedSqueeze
 }
