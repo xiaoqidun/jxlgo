@@ -21,11 +21,23 @@ import (
 	"sync"
 )
 
-// defaultQuantOnce、defaultQuantCached、defaultQuantErr、defaultBlockCtxMapValues、coeffFreqContext与coeffNumNonzeroContext保存VarDCT默认反量化矩阵缓存与高频上下文映射表
+// vardctMaxWorkBufCap等常量定义VarDCT工作区与系数块对象池的容量上限，防止超大单图缓冲常驻内存
+const (
+	vardctMaxWorkBufCap = 4096
+	vardctMaxScratchCap = 12288
+	vardctMaxNZGridCap  = 16384
+	vardctMaxSlabCap    = 65536
+)
+
+// defaultQuantOnce等变量保存按矩阵编号懒初始化的默认反量化矩阵缓存、工作区对象池与高频熵模型映射表
 var (
-	defaultQuantOnce   sync.Once
+	defaultQuantOnce   [17]sync.Once
 	defaultQuantCached [17][3][]float64
-	defaultQuantErr    error
+	defaultQuantErr    [17]error
+
+	vardctWorkPool   sync.Pool
+	vardctNZGridPool sync.Pool
+	vardctSlabPool   sync.Pool
 
 	defaultBlockCtxMapValues = []uint8{
 		0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6, 6, 6,
@@ -120,6 +132,114 @@ type vardctFrameData struct {
 	chanVShift  [3]int
 	anySub      bool
 	lfExtraPrec uint8
+	slabMu      sync.Mutex
+	coeffSlabs  []*int32Buf
+}
+
+// vardctReconstructWork 保存单分组VarDCT逆变换重建阶段可复用的临时工作缓冲集合
+type vardctReconstructWork struct {
+	dcBuf       [3][]float64
+	lfBuf       []float64
+	sampBuf     []float64
+	subCoeffBuf []float64
+	subSampBuf  []float64
+	dctScratch  []float64
+}
+
+// vardctNZGridWork 保存单个VarDCT高频分组解码阶段可复用的三通道非零计数预测网格
+type vardctNZGridWork struct {
+	grid [3][]int
+}
+
+// int32Buf 包装高频量化系数大块切片指针以避免sync.Pool装箱逃逸
+type int32Buf struct {
+	data []int32
+}
+
+// getVarDCTWork 从对象池获取单分组VarDCT逆变换工作区缓冲
+// 返回: *vardctReconstructWork 可复用的工作区指针
+func getVarDCTWork() *vardctReconstructWork {
+	if w, ok := vardctWorkPool.Get().(*vardctReconstructWork); ok {
+		return w
+	}
+	return &vardctReconstructWork{}
+}
+
+// putVarDCTWork 按容量上限裁剪后将单分组VarDCT逆变换工作区归还对象池
+// 入参: w 待归还的工作区指针
+func putVarDCTWork(w *vardctReconstructWork) {
+	for c := range 3 {
+		if cap(w.dcBuf[c]) > vardctMaxWorkBufCap {
+			w.dcBuf[c] = nil
+		}
+	}
+	if cap(w.lfBuf) > vardctMaxWorkBufCap {
+		w.lfBuf = nil
+	}
+	if cap(w.sampBuf) > vardctMaxWorkBufCap {
+		w.sampBuf = nil
+	}
+	if cap(w.subCoeffBuf) > vardctMaxWorkBufCap {
+		w.subCoeffBuf = nil
+	}
+	if cap(w.subSampBuf) > vardctMaxWorkBufCap {
+		w.subSampBuf = nil
+	}
+	if cap(w.dctScratch) > vardctMaxScratchCap {
+		w.dctScratch = nil
+	}
+	vardctWorkPool.Put(w)
+}
+
+// getVarDCTNZGrid 从对象池获取三通道非零计数预测网格工作区
+// 返回: *vardctNZGridWork 可复用的预测网格工作区指针
+func getVarDCTNZGrid() *vardctNZGridWork {
+	if w, ok := vardctNZGridPool.Get().(*vardctNZGridWork); ok {
+		return w
+	}
+	return &vardctNZGridWork{}
+}
+
+// putVarDCTNZGrid 按容量上限裁剪后将非零计数预测网格归还对象池
+// 入参: w 待归还的预测网格工作区指针
+func putVarDCTNZGrid(w *vardctNZGridWork) {
+	for c := range 3 {
+		if cap(w.grid[c]) > vardctMaxNZGridCap {
+			w.grid[c] = nil
+		}
+	}
+	vardctNZGridPool.Put(w)
+}
+
+// getVarDCTInt32Slab 从对象池获取或分配不少于need长度并已清零的高频系数大块缓冲
+// 入参: need 所需最小int32元素数量
+// 返回: *int32Buf 已清零的系数大块缓冲指针
+func getVarDCTInt32Slab(need int) *int32Buf {
+	if need <= vardctMaxSlabCap {
+		if b, ok := vardctSlabPool.Get().(*int32Buf); ok && cap(b.data) >= need {
+			b.data = b.data[:cap(b.data)]
+			clear(b.data)
+			return b
+		}
+	}
+	return &int32Buf{data: make([]int32, need)}
+}
+
+// release 将VarDCT帧解码期间借出的系数大块缓冲按容量上限安全归还对象池并清空系数引用
+func (vd *vardctFrameData) release() {
+	if vd == nil {
+		return
+	}
+	vd.slabMu.Lock()
+	slabs := vd.coeffSlabs
+	vd.coeffSlabs = nil
+	vd.slabMu.Unlock()
+	vd.blockCoeffs = [3][][]int32{}
+	for _, b := range slabs {
+		if b != nil && cap(b.data) <= vardctMaxSlabCap {
+			vardctSlabPool.Put(b)
+		}
+	}
 }
 
 // readQuantizer 从码流读取VarDCT帧量化器参数
@@ -724,23 +844,33 @@ func readDctParams(br *bitReader) ([3][]float64, error) {
 	return res, nil
 }
 
-// getDefaultQuantMatrices 懒初始化并返回只读共享的17种默认VarDCT反量化矩阵缓存
-// 返回: *[17][3][]float64 默认反量化矩阵缓存指针, error 矩阵构建错误
-func getDefaultQuantMatrices() (*[17][3][]float64, error) {
-	defaultQuantOnce.Do(func() {
-		for idx := range 17 {
-			m, err := buildDefaultQuantMatrix(idx)
-			if err != nil {
-				defaultQuantErr = err
-				return
-			}
-			defaultQuantCached[idx] = m
+// getDefaultQuantMatrix 按矩阵编号细粒度懒初始化并返回只读共享的默认三通道反量化矩阵
+// 入参: idx 量化矩阵类型编号（0至16）
+// 返回: [3][]float64 默认三通道反量化矩阵, error 矩阵构建错误
+func getDefaultQuantMatrix(idx int) ([3][]float64, error) {
+	defaultQuantOnce[idx].Do(func() {
+		m, err := buildDefaultQuantMatrix(idx)
+		if err != nil {
+			defaultQuantErr[idx] = err
+			return
 		}
+		defaultQuantCached[idx] = m
 	})
-	if defaultQuantErr != nil {
-		return nil, defaultQuantErr
+	if defaultQuantErr[idx] != nil {
+		return [3][]float64{}, defaultQuantErr[idx]
 	}
-	return &defaultQuantCached, nil
+	return defaultQuantCached[idx], nil
+}
+
+// matrix 按需返回指定变换类型编号与通道的反量化矩阵，未自定义时懒加载对应默认矩阵
+// 入参: idx 量化矩阵类型编号（0至16）, c 通道索引（0至2）
+// 返回: []float64 对应反量化步长矩阵切片
+func (dm *dequantMatrices) matrix(idx, c int) []float64 {
+	if m := dm.mats[idx][c]; m != nil {
+		return m
+	}
+	def, _ := getDefaultQuantMatrix(idx)
+	return def[c]
 }
 
 // readDequantMatrices 从码流解码全部17种VarDCT变换类型的反量化矩阵
@@ -752,12 +882,7 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*d
 	if err != nil {
 		return nil, err
 	}
-	defMats, err := getDefaultQuantMatrices()
-	if err != nil {
-		return nil, err
-	}
 	if allDef {
-		dm.mats = *defMats
 		return dm, nil
 	}
 	for idx := range 17 {
@@ -768,7 +893,7 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*d
 		rows, cols := quantMatrixDims[idx][0], quantMatrixDims[idx][1]
 		switch modeVal {
 		case 0:
-			dm.mats[idx] = defMats[idx]
+			continue
 		case 1:
 			if rows != 8 || cols != 8 {
 				return nil, formatErr("vardct", "mode 1 dequant requires 8x8 matrix")
@@ -967,22 +1092,21 @@ func readHFPass(br *bitReader, numPresets, numBlockCtx int) (hfPassData, error) 
 		}
 	}
 	for b := range 13 {
-		nat := naturalCoeffOrders[b]
+		if usedOrders&(1<<b) == 0 {
+			continue
+		}
+		nat := naturalCoeffOrder(b)
 		sz := len(nat)
 		for c := range 3 {
-			if usedOrders&(1<<b) != 0 {
-				perm, err := readPermutation(br, edOrd, sz, sz/64)
-				if err != nil {
-					return hp, err
-				}
-				ord := make([]uint32, sz)
-				for i := range sz {
-					ord[i] = nat[perm[i]]
-				}
-				hp.orders[b][c] = ord
-			} else {
-				hp.orders[b][c] = nat
+			perm, err := readPermutation(br, edOrd, sz, sz/64)
+			if err != nil {
+				return hp, err
 			}
+			ord := make([]uint32, sz)
+			for i := range sz {
+				ord[i] = nat[perm[i]]
+			}
+			hp.orders[b][c] = ord
 		}
 	}
 	if edOrd != nil {
@@ -1409,16 +1533,32 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 		shift = uint(fh.passes.Shift[passIdx])
 	}
 	useLF := fh.flags&FlagUseLFFrame != 0
+	nzWork := getVarDCTNZGrid()
+	defer putVarDCTNZGrid(nzWork)
 	var nzGrid [3][]int
 	var nzW [3]int
 	for c := range 3 {
 		nw := (gbw + (1 << vd.chanHShift[c]) - 1) >> vd.chanHShift[c]
 		nh := (gbh + (1 << vd.chanVShift[c]) - 1) >> vd.chanVShift[c]
 		nzW[c] = nw
-		nzGrid[c] = make([]int, nw*nh)
+		need := nw * nh
+		if cap(nzWork.grid[c]) < need {
+			nzWork.grid[c] = make([]int, need)
+		}
+		g := nzWork.grid[c][:need]
+		clear(g)
+		nzGrid[c] = g
 	}
 	chanOrder := [3]int{1, 0, 2}
-	slabChunk := min(max(gbw*gbh*64, 4096), 65536)
+	slabChunk := min(max(gbw*gbh*64, 4096), vardctMaxSlabCap)
+	var localSlabs []*int32Buf
+	defer func() {
+		if len(localSlabs) > 0 {
+			vd.slabMu.Lock()
+			vd.coeffSlabs = append(vd.coeffSlabs, localSlabs...)
+			vd.slabMu.Unlock()
+		}
+	}()
 	var coeffSlab []int32
 	coeffPos := 0
 	for by := range gbh {
@@ -1485,12 +1625,18 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 					continue
 				}
 				order := hp.orders[info.orderID][c]
+				if order == nil {
+					order = naturalCoeffOrder(info.orderID)
+				}
 				baseCtx := bCtx*458 + 37*nbBlockCtx + offset
 				blkIdx := gcy*vd.lfBlocksW[c] + gcx
 				qArr := vd.blockCoeffs[c][blkIdx]
 				if qArr == nil {
 					if coeffPos+size > len(coeffSlab) {
-						coeffSlab = make([]int32, max(slabChunk, size))
+						need := max(slabChunk, size)
+						sb := getVarDCTInt32Slab(need)
+						localSlabs = append(localSlabs, sb)
+						coeffSlab = sb.data
 						coeffPos = 0
 					}
 					qArr = coeffSlab[coeffPos : coeffPos+size : coeffPos+size]
@@ -1611,10 +1757,8 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 			gbw = ((gbw + (1 << maxHS) - 1) >> maxHS) << maxHS
 			gbh = ((gbh + (1 << maxVS) - 1) >> maxVS) << maxVS
 		}
-		var dcBuf [3][]float64
-		var lfBuf []float64
-		var sampBuf []float64
-		var dctScratch []float64
+		work := getVarDCTWork()
+		defer putVarDCTWork(work)
 		for by := range gbh {
 			for bx := range gbw {
 				gbx := bx0 + bx
@@ -1657,13 +1801,13 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 					gcy := gby >> chVS
 					blkIdx := gcy*vd.lfBlocksW[c] + gcx
 					qArr := vd.blockCoeffs[c][blkIdx]
-					if cap(dcBuf[c]) < size {
-						dcBuf[c] = make([]float64, size)
+					if cap(work.dcBuf[c]) < size {
+						work.dcBuf[c] = make([]float64, size)
 					}
-					dc := dcBuf[c][:size]
+					dc := work.dcBuf[c][:size]
 					clear(dc)
 					if qArr != nil {
-						dqMat := vd.dequant.mats[info.quantIdx][c]
+						dqMat := vd.dequant.matrix(info.quantIdx, c)
 						mulC := mulBase * qmScale[c]
 						qb := float64(oim.QuantBias[c])
 						qbn := float64(oim.QuantBiasNumerator)
@@ -1719,16 +1863,16 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 					}
 				}
 				lfN := info.coveredX * info.coveredY
-				if cap(lfBuf) < lfN {
-					lfBuf = make([]float64, lfN)
+				if cap(work.lfBuf) < lfN {
+					work.lfBuf = make([]float64, lfN)
 				}
-				lfBlk := lfBuf[:lfN]
-				if cap(sampBuf) < size {
-					sampBuf = make([]float64, size)
+				lfBlk := work.lfBuf[:lfN]
+				if cap(work.sampBuf) < size {
+					work.sampBuf = make([]float64, size)
 				}
-				samples := sampBuf[:size]
-				if size > 64 && cap(dctScratch) < 3*size {
-					dctScratch = make([]float64, 3*size)
+				samples := work.sampBuf[:size]
+				if size > 64 && cap(work.dctScratch) < 2*size {
+					work.dctScratch = make([]float64, 2*size)
 				}
 				for c := range 3 {
 					if dCoeffs[c] == nil {
@@ -1744,7 +1888,7 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 						}
 					}
 					computeLLF(lfBlk, int(meta.dctType), dCoeffs[c])
-					transformCoeffsToSamplesInto(dCoeffs[c], samples, int(meta.dctType), dctScratch)
+					transformCoeffsToSamplesInto(dCoeffs[c], samples, int(meta.dctType), work.dctScratch)
 					pw, ph := ws[c], hs[c]
 					px0 := gcx*8 - oxCh[c]
 					py0 := gcy*8 - oyCh[c]
@@ -1851,12 +1995,9 @@ func reconstructVarDCTPlanesReduced(ctx context.Context, vd *vardctFrameData, fh
 			gbw = ((gbw + (1 << maxHS) - 1) >> maxHS) << maxHS
 			gbh = ((gbh + (1 << maxVS) - 1) >> maxVS) << maxVS
 		}
-		var dcBuf [3][]float64
-		var lfBuf []float64
-		var subCoeffBuf []float64
-		var subSampBuf []float64
+		work := getVarDCTWork()
+		defer putVarDCTWork(work)
 		var fullSampBuf [64]float64
-		var dctScratch []float64
 		for by := range gbh {
 			for bx := range gbw {
 				gbx := bx0 + bx
@@ -1885,13 +2026,13 @@ func reconstructVarDCTPlanesReduced(ctx context.Context, vd *vardctFrameData, fh
 					gcy := gby >> chVS
 					blkIdx := gcy*vd.lfBlocksW[c] + gcx
 					qArr := vd.blockCoeffs[c][blkIdx]
-					if cap(dcBuf[c]) < size {
-						dcBuf[c] = make([]float64, size)
+					if cap(work.dcBuf[c]) < size {
+						work.dcBuf[c] = make([]float64, size)
 					}
-					dc := dcBuf[c][:size]
+					dc := work.dcBuf[c][:size]
 					clear(dc)
 					if qArr != nil {
-						dqMat := vd.dequant.mats[info.quantIdx][c]
+						dqMat := vd.dequant.matrix(info.quantIdx, c)
 						mulC := mulBase * qmScale[c]
 						qb := float64(oim.QuantBias[c])
 						qbn := float64(oim.QuantBiasNumerator)
@@ -1944,24 +2085,24 @@ func reconstructVarDCTPlanesReduced(ctx context.Context, vd *vardctFrameData, fh
 					}
 				}
 				lfN := info.coveredX * info.coveredY
-				if cap(lfBuf) < lfN {
-					lfBuf = make([]float64, lfN)
+				if cap(work.lfBuf) < lfN {
+					work.lfBuf = make([]float64, lfN)
 				}
-				lfBlk := lfBuf[:lfN]
+				lfBlk := work.lfBuf[:lfN]
 				outR := max(1, info.rows/ds)
 				outC := max(1, info.cols/ds)
 				subN := outR * outC
-				if cap(subCoeffBuf) < subN {
-					subCoeffBuf = make([]float64, subN)
+				if cap(work.subCoeffBuf) < subN {
+					work.subCoeffBuf = make([]float64, subN)
 				}
-				if cap(subSampBuf) < subN {
-					subSampBuf = make([]float64, subN)
+				if cap(work.subSampBuf) < subN {
+					work.subSampBuf = make([]float64, subN)
 				}
-				if subN > 64 && cap(dctScratch) < 3*subN {
-					dctScratch = make([]float64, 3*subN)
+				if subN > 64 && cap(work.dctScratch) < 2*subN {
+					work.dctScratch = make([]float64, 2*subN)
 				}
-				subC := subCoeffBuf[:subN]
-				subS := subSampBuf[:subN]
+				subC := work.subCoeffBuf[:subN]
+				subS := work.subSampBuf[:subN]
 				for c := range 3 {
 					if dCoeffs[c] == nil {
 						continue
@@ -1988,7 +2129,7 @@ func reconstructVarDCTPlanesReduced(ctx context.Context, vd *vardctFrameData, fh
 								subC[dOff+sx] = dCoeffs[c][sOff+sx]
 							}
 						}
-						idct2DInto(subC, subS, outR, outC, dctScratch)
+						idct2DInto(subC, subS, outR, outC, work.dctScratch)
 					} else {
 						transformCoeffsToSamplesInto(dCoeffs[c], fullSampBuf[:], int(meta.dctType), nil)
 						invArea := 1.0 / float64(ds*ds)

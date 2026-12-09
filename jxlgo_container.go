@@ -23,6 +23,7 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"strings"
 
 	"github.com/andybalholm/brotli"
 )
@@ -126,6 +127,18 @@ func DecodeInfo(ctx context.Context, r io.Reader, opts *DecodeOptions) (Info, er
 		}
 	}
 	return infoFromHeaderAndContainer(hdr, pc, o), nil
+}
+
+// DecodeInfoBytes 从只读内存字节切片零拷贝解析图像与容器元信息，不触发整图像素解码
+// 入参: ctx 用于取消控制的Context, data 完整JXL容器或裸码流字节切片, opts 可选解码选项
+// 返回: Info 解析得到的图像与容器元信息, error 取消、超限或格式错误
+func DecodeInfoBytes(ctx context.Context, data []byte, opts *DecodeOptions) (Info, error) {
+	dec, err := NewDecoderBytes(ctx, data, opts)
+	if err != nil {
+		return Info{}, err
+	}
+	defer dec.Close()
+	return dec.Info(), nil
 }
 
 // CanReconstructJPEG 检测输入JXL容器是否携带可无损还原原始JPEG的jbrd重建盒，不触发整图像素解码、码流头解析与主码流内存分配
@@ -2862,6 +2875,42 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 // 返回: []byte 完整读取的字节切片, error 取消、超限或读取错误
 func readAllWithLimits(ctx context.Context, r io.Reader, limits Limits) ([]byte, error) {
 	ctx = normalizeContext(ctx)
+	var knownRem int
+	var hasKnownLen bool
+	switch v := r.(type) {
+	case *bytes.Reader:
+		knownRem, hasKnownLen = v.Len(), true
+	case *bytes.Buffer:
+		knownRem, hasKnownLen = v.Len(), true
+	case *strings.Reader:
+		knownRem, hasKnownLen = v.Len(), true
+	}
+	if hasKnownLen {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if knownRem < 0 {
+			knownRem = 0
+		}
+		if limErr := checkLimitsInput(limits, uint64(knownRem)); limErr != nil {
+			return nil, limErr
+		}
+		if memErr := checkLimitsMemory(limits, uint64(knownRem), "input buffer"); memErr != nil {
+			return nil, memErr
+		}
+		if knownRem == 0 {
+			return nil, nil
+		}
+		out := make([]byte, knownRem)
+		n, err := io.ReadFull(r, out)
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return out[:n], nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return out[:n], nil
+	}
 	var out []byte
 	var tmp [32768]byte
 	var total uint64

@@ -15,6 +15,7 @@
 package jxlgo
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"image"
@@ -69,6 +70,11 @@ type decodeSessionState struct {
 	invisPixels     uint64
 }
 
+// bytesSliceCapture 实现io.Writer接口以从bytes.Reader.WriteTo零拷贝捕获只读底层字节切片
+type bytesSliceCapture struct {
+	data []byte
+}
+
 // NewDecoder 从io.Reader初始化JXL解码器并解析容器与图像头
 // 入参: ctx 用于取消控制的Context, r 输入字节流读取器, opts 可选解码选项
 // 返回: *Decoder 初始化后的解码器, error 输入读取、超限或格式错误
@@ -86,6 +92,16 @@ func NewDecoder(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Decoder
 	}
 	if err := validateDecodeOptions(o); err != nil {
 		return nil, err
+	}
+	if br, ok := r.(*bytes.Reader); ok {
+		rem := uint64(br.Len())
+		if err := checkLimitsInput(o.Limits, rem); err != nil {
+			return nil, err
+		}
+		if err := checkLimitsMemory(o.Limits, rem, "input buffer"); err != nil {
+			return nil, err
+		}
+		return newDecoderFromBytes(ctx, consumeBytesReader(br), o)
 	}
 	data, err := readAllWithLimits(ctx, r, o.Limits)
 	if err != nil {
@@ -129,6 +145,12 @@ func NewDecoderAt(ctx context.Context, r io.ReaderAt, size int64, opts *DecodeOp
 	}
 	if err := validateDecodeOptions(o); err != nil {
 		return nil, err
+	}
+	if br, ok := r.(*bytes.Reader); ok {
+		raw := peekBytesReader(br)
+		if size <= int64(len(raw)) {
+			return newDecoderFromBytes(ctx, raw[:size], o)
+		}
 	}
 	pc, err := parseContainerOrCodestreamAt(ctx, r, size, o.Limits, o.AllowPartialFiles)
 	if err != nil {
@@ -1426,6 +1448,34 @@ func (d *Decoder) decodeGainMapInternal(ctx context.Context) (*Raster, Orientati
 	return r, gmOri, err
 }
 
+// Write 记录传入的只读切片引用并返回写入长度
+// 入参: p 输入字节切片
+// 返回: int 切片长度, error 始终返回nil
+func (c *bytesSliceCapture) Write(p []byte) (int, error) {
+	c.data = p
+	return len(p), nil
+}
+
+// consumeBytesReader 通过WriteTo零拷贝提取bytes.Reader剩余未读字节切片并推进其游标至末尾
+// 入参: br 标准库字节切片读取器
+// 返回: []byte 剩余未读字节切片
+func consumeBytesReader(br *bytes.Reader) []byte {
+	var capW bytesSliceCapture
+	_, _ = br.WriteTo(&capW)
+	return capW.data
+}
+
+// peekBytesReader 对bytes.Reader执行值拷贝后从偏移0零拷贝提取完整底层字节切片，不修改原读取器游标
+// 入参: br 标准库字节切片读取器
+// 返回: []byte 完整底层只读字节切片
+func peekBytesReader(br *bytes.Reader) []byte {
+	cp := *br
+	_, _ = cp.Seek(0, io.SeekStart)
+	var capW bytesSliceCapture
+	_, _ = cp.WriteTo(&capW)
+	return capW.data
+}
+
 // newDecoderFromBytes 从完整字节切片解析JXL容器或裸码流并构造解码器实例
 // 入参: ctx 用于取消控制的Context, data 完整输入字节数据, opts 解码选项
 // 返回: *Decoder 解码器实例, error 容器或码流头解析错误
@@ -2707,6 +2757,7 @@ func decodeSingleFrameWithSource(
 		baseCorrX = float64(corr.baseCorrX)
 		baseCorrB = float64(corr.baseCorrB)
 		vd = initVarDCTFrameData(fh, lfDequant, q, bctx, corr)
+		defer vd.release()
 	}
 	if splines != nil {
 		dequantizeSplines(splines, baseCorrX, baseCorrB)
@@ -3219,11 +3270,11 @@ func decodeSingleFrameWithSource(
 				append([]float32(nil), planes[0]...),
 				append([]float32(nil), planes[0]...),
 			}
-			applyGaborish(tmp3, workW, workH, fh.restoration)
-			applyEPF(tmp3, workW, workH, fh.restoration, false, nil, 0)
+			applyGaborish(tmp3, workW, workH, fh.restoration, opts.Workers)
+			applyEPF(tmp3, workW, workH, fh.restoration, false, nil, 0, opts.Workers)
 			planes[0] = tmp3[0]
 		} else {
-			applyGaborish(planes[:numColor], workW, workH, fh.restoration)
+			applyGaborish(planes[:numColor], workW, workH, fh.restoration, opts.Workers)
 			if vd != nil && numColor == 3 {
 				if useLocalROI {
 					sbw := (workW + 7) / 8
@@ -3234,12 +3285,12 @@ func decodeSingleFrameWithSource(
 					for by := range sbh {
 						copy(localSigma[by*sbw:(by+1)*sbw], vd.sigmaMap[(by0+by)*vd.blocksW+bx0:(by0+by)*vd.blocksW+bx0+sbw])
 					}
-					applyEPF(planes[:3], workW, workH, fh.restoration, true, localSigma, sbw)
+					applyEPF(planes[:3], workW, workH, fh.restoration, true, localSigma, sbw, opts.Workers)
 				} else {
-					applyEPF(planes[:3], workW, workH, fh.restoration, true, vd.sigmaMap, vd.blocksW)
+					applyEPF(planes[:3], workW, workH, fh.restoration, true, vd.sigmaMap, vd.blocksW, opts.Workers)
 				}
 			} else {
-				applyEPF(planes[:numColor], workW, workH, fh.restoration, false, nil, 0)
+				applyEPF(planes[:numColor], workW, workH, fh.restoration, false, nil, 0, opts.Workers)
 			}
 		}
 	}
@@ -4648,6 +4699,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 			return nil, false, err
 		}
 		vd = initVarDCTFrameData(fh, lfDequant, q, bctx, corr)
+		defer vd.release()
 	}
 	hasGlobalTree, err := lfGlobalBR.readBool()
 	if err != nil {
@@ -4829,9 +4881,9 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 				applyJPEGUpsampling(vp, vws, vhs, fh.jpegUpsampling, codedW, codedH)
 			}
 			if fh.restoration.Gaborish || fh.restoration.EPFIters > 0 {
-				applyGaborish(vp[:3], codedW, codedH, fh.restoration)
+				applyGaborish(vp[:3], codedW, codedH, fh.restoration, opts.Workers)
 				if fh.restoration.EPFIters > 0 {
-					applyEPF(vp[:3], codedW, codedH, fh.restoration, true, vd.sigmaMap, vd.blocksW)
+					applyEPF(vp[:3], codedW, codedH, fh.restoration, true, vd.sigmaMap, vd.blocksW, opts.Workers)
 				}
 			}
 			colorPlanes = vp

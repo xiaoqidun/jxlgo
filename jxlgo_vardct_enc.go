@@ -1163,7 +1163,7 @@ func selectBestSmallDCT(yPlane []float32, stride, px0, py0 int, v8 float64, dm *
 	evalCost := func(dt uint8) float64 {
 		info := dctTypes[dt]
 		coeffs := samplesToTransformCoeffs(samp[:], int(dt))
-		dq := dm.mats[info.quantIdx][1]
+		dq := dm.matrix(info.quantIdx, 1)
 		var qCoeffs [64]float64
 		qCoeffs[0] = coeffs[0]
 		nz := 0
@@ -1252,21 +1252,16 @@ func pruneTailACCoeffs(raw, dq []float64, qArr []int32, order []uint32, numBlock
 func buildPassOrders(vd *vardctFrameData, passCoeffs [3][][]int32, effort int) (uint32, [13][3][]uint32, [13][3][]int) {
 	var orders [13][3][]uint32
 	var perms [13][3][]int
-	for b := range 13 {
-		for c := range 3 {
-			orders[b][c] = naturalCoeffOrders[b]
-		}
-	}
 	if effort < 7 {
 		return 0, orders, perms
 	}
 	var blkCount [13]int
 	var freq [13][3][]uint64
 	if vd.anySub {
-		sz := len(naturalCoeffOrders[0])
+		nat := naturalCoeffOrder(0)
+		sz := len(nat)
 		for c := range 3 {
 			freq[0][c] = make([]uint64, sz)
-			nat := naturalCoeffOrders[0]
 			for _, qArr := range passCoeffs[c] {
 				if qArr == nil {
 					continue
@@ -1292,7 +1287,7 @@ func buildPassOrders(vd *vardctFrameData, passCoeffs [3][][]int32, effort int) (
 				info := dctTypes[meta.dctType]
 				oid := info.orderID
 				blkCount[oid]++
-				nat := naturalCoeffOrders[oid]
+				nat := naturalCoeffOrder(oid)
 				sz := len(nat)
 				skip := sz / 64
 				for c := range 3 {
@@ -1318,7 +1313,7 @@ func buildPassOrders(vd *vardctFrameData, passCoeffs [3][][]int32, effort int) (
 		if blkCount[b] < 128 {
 			continue
 		}
-		nat := naturalCoeffOrders[b]
+		nat := naturalCoeffOrder(b)
 		sz := len(nat)
 		skip := sz / 64
 		var candPerm [3][]int
@@ -1483,6 +1478,9 @@ func collectPassGroupTokens(vd *vardctFrameData, fh *frameHeader, groupIdx int, 
 			size := numBlocks * 64
 			for _, c := range chanOrder {
 				order := orders[info.orderID][c]
+				if order == nil {
+					order = naturalCoeffOrder(info.orderID)
+				}
 				hs := vd.chanHShift[c]
 				vs := vd.chanVShift[c]
 				if (bx&((1<<hs)-1)) != 0 || (by&((1<<vs)-1)) != 0 {
@@ -1996,7 +1994,7 @@ func encodeVarDCTCoreEx(
 			if usedOrders&(1<<b) == 0 {
 				continue
 			}
-			sz := len(naturalCoeffOrders[b])
+			sz := orderIDDims[b][0] * orderIDDims[b][1]
 			skip := sz / 64
 			for c := range 3 {
 				pToks = append(pToks, encodePermutationTokens(perms[b][c], skip)...)
@@ -2303,11 +2301,7 @@ func encodeVarDCTFrameDataEx(
 	q := vardctQuantizer{globalScale: gs, quantLF: qlf}
 	bctx := blockCtxMap{ctxMap: defaultBlockCtxMapValues, numBlockCtx: 15}
 	vd := initVarDCTFrameData(fh, lfDequant, q, bctx, corr)
-	defMats, err := getDefaultQuantMatrices()
-	if err != nil {
-		return nil, nil, err
-	}
-	dm := &dequantMatrices{mats: *defMats}
+	dm := &dequantMatrices{}
 	var raw8 *rawDequant8x8
 	if fh.doYCbCr || !hdr.xybEncoded {
 		raw8 = &rawDequant8x8{denom: f16ToF32(0x1004)}
@@ -2384,7 +2378,7 @@ func encodeVarDCTFrameDataEx(
 				vd.sharpness[gi] = sh
 			}
 		}
-		ord8 := naturalCoeffOrders[0]
+		ord8 := naturalCoeffOrder(0)
 		for c := range 3 {
 			sh := 1 << vd.chanHShift[c]
 			sv := 1 << vd.chanVShift[c]
@@ -2422,7 +2416,7 @@ func encodeVarDCTFrameDataEx(
 					dRow[x] = last
 				}
 			}
-			dqC := dm.mats[dctTypes[dct8x8].quantIdx][c]
+			dqC := dm.matrix(dctTypes[dct8x8].quantIdx, c)
 			qbC := float64(oim.QuantBias[c])
 			samp := make([]float64, 64)
 			for by := range cbh {
@@ -2685,7 +2679,7 @@ func encodeVarDCTFrameDataEx(
 				lfx, lfy := cCols/8, cRows/8
 				size := cCols * cRows
 				mulY := (invGS / float64(meta.hfMul)) * qmScale[1]
-				dqY := dm.mats[info.quantIdx][1]
+				dqY := dm.matrix(info.quantIdx, 1)
 				if cap(qYBuf) < size {
 					qYBuf = make([]int32, size)
 				}
@@ -2707,7 +2701,7 @@ func encodeVarDCTFrameDataEx(
 					}
 				}
 				if anyY && effort >= 6 && !force8x8 {
-					anyY = pruneTailACCoeffs(rawCoeffs[1][bi], dqY, qY, naturalCoeffOrders[info.orderID], lfx*lfy, mulY, qbY)
+					anyY = pruneTailACCoeffs(rawCoeffs[1][bi], dqY, qY, naturalCoeffOrder(info.orderID), lfx*lfy, mulY, qbY)
 				}
 				if anyY {
 					outY := make([]int32, size)
@@ -2749,8 +2743,8 @@ func encodeVarDCTFrameDataEx(
 							mulBase := invGS / float64(meta.hfMul)
 							mulX := mulBase * qmScale[0]
 							mulB := mulBase * qmScale[2]
-							dqX := dm.mats[info.quantIdx][0]
-							dqB := dm.mats[info.quantIdx][2]
+							dqX := dm.matrix(info.quantIdx, 0)
+							dqB := dm.matrix(info.quantIdx, 2)
 							cxArr := rawCoeffs[0][bi]
 							cbArr := rawCoeffs[2][bi]
 							for y := range cRows {
@@ -2820,8 +2814,8 @@ func encodeVarDCTFrameDataEx(
 				cIdx := (by/8)*vd.corrW + (bx / 8)
 				kX := float64(corr.baseCorrX) + float64(vd.xFromY[cIdx])/float64(corr.colourFactor)
 				kB := float64(corr.baseCorrB) + float64(vd.bFromY[cIdx])/float64(corr.colourFactor)
-				dqX := dm.mats[info.quantIdx][0]
-				dqB := dm.mats[info.quantIdx][2]
+				dqX := dm.matrix(info.quantIdx, 0)
+				dqB := dm.matrix(info.quantIdx, 2)
 				mulX := mulBase * qmScale[0]
 				mulB := mulBase * qmScale[2]
 				recY := recYBlocks[bi]
@@ -2873,10 +2867,10 @@ func encodeVarDCTFrameDataEx(
 					}
 				}
 				if anyX && needPrune {
-					anyX = pruneTailACCoeffs(resX, dqX, qX, naturalCoeffOrders[info.orderID], lfx*lfy, mulX, qbX)
+					anyX = pruneTailACCoeffs(resX, dqX, qX, naturalCoeffOrder(info.orderID), lfx*lfy, mulX, qbX)
 				}
 				if anyB && needPrune {
-					anyB = pruneTailACCoeffs(resB, dqB, qB, naturalCoeffOrders[info.orderID], lfx*lfy, mulB, qbB)
+					anyB = pruneTailACCoeffs(resB, dqB, qB, naturalCoeffOrder(info.orderID), lfx*lfy, mulB, qbB)
 				}
 				if anyX {
 					outX := make([]int32, size)

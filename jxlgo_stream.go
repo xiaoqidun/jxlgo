@@ -242,6 +242,9 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 			p.ext = newPushBoxExtractor()
 			p.hdr = nil
 			p.st = decodeSessionState{}
+			if p.inFlight != nil && p.inFlight.vd != nil {
+				p.inFlight.vd.release()
+			}
 			p.inFlight = nil
 		}
 		p.mu.Unlock()
@@ -660,6 +663,9 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 			} else {
 				raster, derr = decodeSingleFrame(stepCtx, payload, decodeFH, inf.toc, inf.numGroups, inf.numLFGroups, inf.numSections, hdr, &p.st, decOpts, frameROI, outROI)
 			}
+			if inf.vd != nil {
+				inf.vd.release()
+			}
 			if derr != nil {
 				if cerr := checkClosed(); cerr != nil {
 					return StreamNeedMoreInput, cerr
@@ -905,6 +911,9 @@ func (p *PushDecoder) Reset() {
 	p.ext = newPushBoxExtractor()
 	p.hdr = nil
 	p.st = decodeSessionState{}
+	if p.inFlight != nil && p.inFlight.vd != nil {
+		p.inFlight.vd.release()
+	}
 	p.inFlight = nil
 	p.eof = false
 	p.closed = false
@@ -942,6 +951,9 @@ func (p *PushDecoder) Close() error {
 			p.ext = newPushBoxExtractor()
 			p.hdr = nil
 			p.st = decodeSessionState{}
+			if p.inFlight != nil && p.inFlight.vd != nil {
+				p.inFlight.vd.release()
+			}
 			p.inFlight = nil
 		}
 		p.mu.Unlock()
@@ -2235,15 +2247,15 @@ func renderInFlightPlanes(
 				append([]float32(nil), planes[0]...),
 				append([]float32(nil), planes[0]...),
 			}
-			applyGaborish(tmp3, codedW, codedH, fh.restoration)
-			applyEPF(tmp3, codedW, codedH, fh.restoration, false, nil, 0)
+			applyGaborish(tmp3, codedW, codedH, fh.restoration, opts.Workers)
+			applyEPF(tmp3, codedW, codedH, fh.restoration, false, nil, 0, opts.Workers)
 			planes[0] = tmp3[0]
 		} else {
-			applyGaborish(planes[:numColor], codedW, codedH, fh.restoration)
+			applyGaborish(planes[:numColor], codedW, codedH, fh.restoration, opts.Workers)
 			if inf.vd != nil && numColor == 3 {
-				applyEPF(planes[:3], codedW, codedH, fh.restoration, true, inf.vd.sigmaMap, inf.vd.blocksW)
+				applyEPF(planes[:3], codedW, codedH, fh.restoration, true, inf.vd.sigmaMap, inf.vd.blocksW, opts.Workers)
 			} else {
-				applyEPF(planes[:numColor], codedW, codedH, fh.restoration, false, nil, 0)
+				applyEPF(planes[:numColor], codedW, codedH, fh.restoration, false, nil, 0, opts.Workers)
 			}
 		}
 	}

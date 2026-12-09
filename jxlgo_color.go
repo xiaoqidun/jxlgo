@@ -22,9 +22,10 @@ import (
 	"image"
 	"math"
 	"math/bits"
+	"sync"
 )
 
-// hlgA、hlgB与hlgC定义ITU-R BT.2100 HLG传递函数标准常量
+// hlgA等常量定义ITU-R BT.2100 HLG传递函数、ScaledXYB缩放参数及分段多项式幂函数查找表参数
 const (
 	hlgA             = 0.17883277
 	hlgB             = 1.0 - 4.0*hlgA
@@ -38,9 +39,18 @@ const (
 	invScaledXYBMulX = 1.0 / scaledXYBMulX
 	invScaledXYBMulY = 1.0 / scaledXYBMulY
 	invScaledXYBMulB = 1.0 / scaledXYBMulB
+	powLUTBits       = 9
+	powLUTSize       = 1 << powLUTBits
+	powLUTMask       = powLUTSize - 1
+	powLUTFracShift  = 52 - powLUTBits
+	powLUTFracMask   = (uint64(1) << powLUTFracShift) - 1
+	powLUTFracScale  = 1.0 / float64(uint64(1)<<powLUTFracShift)
+	powLUTExpMin     = 1023 - 24
+	powLUTExpMax     = 1023 + 39
+	powLUTExpCount   = powLUTExpMax - powLUTExpMin + 1
 )
 
-// forwardOpsinMatrix、bradfordMat、invBradfordMat、srgbToXYZMat与xyzD50ToSRGBMat保存预计算的标准色彩变换矩阵
+// forwardOpsinMatrix等变量保存预计算的标准色彩变换矩阵与按需懒初始化的传递函数查找表缓存
 var (
 	forwardOpsinMatrix = func() mat3 {
 		var m mat3
@@ -69,7 +79,19 @@ var (
 		inv, _ := mat3Inv(mat3Mul(adapt, srgbToXYZMat))
 		return inv
 	}()
+	srgbOETFOnce  sync.Once
+	srgbOETFTab   *powPolyTable
+	srgbEOTFOnce  sync.Once
+	srgbEOTFTab   *powPolyTable
+	bt709OETFOnce sync.Once
+	bt709OETFTab  *powPolyTable
 )
+
+// powPolyTable 保存按IEEE-754指数与尾数分段的512段高精度二次多项式幂函数查找表
+type powPolyTable struct {
+	expScale [powLUTExpCount]float64
+	poly     [powLUTSize][3]float64
+}
 
 // mat3 表示按行优先存储的3x3双精度浮点矩阵
 type mat3 [9]float64
@@ -2440,30 +2462,116 @@ func linearSRGBToTargetMatrix(ce ColorEncoding) (mat3, bool) {
 	return mat3Mul(invDst, mat3Mul(adapt, srgbToXYZMat)), true
 }
 
+// buildPowPolyTable 构建计算mul*x^gamma的512段三点拉格朗日二次插值幂函数查找表
+// 入参: gamma 幂指数, mul 预乘输出缩放系数
+// 返回: *powPolyTable 构建完成的高精度查找表指针
+func buildPowPolyTable(gamma, mul float64) *powPolyTable {
+	t := &powPolyTable{}
+	for i := range powLUTExpCount {
+		e := powLUTExpMin + i - 1023
+		t.expScale[i] = mul * math.Pow(2.0, float64(e)*gamma)
+	}
+	const step = 1.0 / float64(powLUTSize)
+	y0 := 1.0
+	for i := range powLUTSize {
+		ym := math.Pow(1.0+(float64(i)+0.5)*step, gamma)
+		y1 := math.Pow(1.0+float64(i+1)*step, gamma)
+		t.poly[i] = [3]float64{
+			y0,
+			-3.0*y0 + 4.0*ym - y1,
+			2.0*y0 - 4.0*ym + 2.0*y1,
+		}
+		y0 = y1
+	}
+	return t
+}
+
+// getSRGBOETFTable 懒初始化并返回sRGB光电传递函数1.055*x^(1/2.4)的高精度查找表
+// 返回: *powPolyTable 只读查找表指针
+func getSRGBOETFTable() *powPolyTable {
+	srgbOETFOnce.Do(func() {
+		srgbOETFTab = buildPowPolyTable(1.0/2.4, 1.055)
+	})
+	return srgbOETFTab
+}
+
+// getSRGBEOTFTable 懒初始化并返回sRGB电光传递函数u^2.4的高精度查找表
+// 返回: *powPolyTable 只读查找表指针
+func getSRGBEOTFTable() *powPolyTable {
+	srgbEOTFOnce.Do(func() {
+		srgbEOTFTab = buildPowPolyTable(2.4, 1.0)
+	})
+	return srgbEOTFTab
+}
+
+// getBT709OETFTable 懒初始化并返回BT.709光电传递函数1.099*x^0.45的高精度查找表
+// 返回: *powPolyTable 只读查找表指针
+func getBT709OETFTable() *powPolyTable {
+	bt709OETFOnce.Do(func() {
+		bt709OETFTab = buildPowPolyTable(0.45, 1.099)
+	})
+	return bt709OETFTab
+}
+
 // linearToSRGB 将线性光值经IEC 61966-2-1 sRGB光电传递函数转换，负值按奇对称处理
 // 入参: x 线性光样本值
 // 返回: float64 sRGB非线性样本值
 func linearToSRGB(x float64) float64 {
-	if x < 0 {
-		return -linearToSRGB(-x)
+	neg := x < 0
+	if neg {
+		x = -x
 	}
+	var y float64
 	if x <= 0.0031308 {
-		return 12.92 * x
+		y = 12.92 * x
+	} else {
+		b := math.Float64bits(x)
+		exp := int(b >> 52)
+		if exp >= powLUTExpMin && exp <= powLUTExpMax {
+			tab := getSRGBOETFTable()
+			idx := (b >> powLUTFracShift) & powLUTMask
+			frac := float64(b&powLUTFracMask) * powLUTFracScale
+			c := &tab.poly[idx]
+			y = tab.expScale[exp-powLUTExpMin]*((c[2]*frac+c[1])*frac+c[0]) - 0.055
+		} else {
+			y = 1.055*math.Pow(x, 1.0/2.4) - 0.055
+		}
 	}
-	return 1.055*math.Pow(x, 1.0/2.4) - 0.055
+	if neg {
+		return -y
+	}
+	return y
 }
 
 // srgbToLinear 将sRGB非线性样本值经电光传递函数转换为线性光值，负值按奇对称处理
 // 入参: x sRGB非线性样本值
 // 返回: float64 线性光样本值
 func srgbToLinear(x float64) float64 {
-	if x < 0 {
-		return -srgbToLinear(-x)
+	neg := x < 0
+	if neg {
+		x = -x
 	}
+	var y float64
 	if x <= 0.04045 {
-		return x / 12.92
+		y = x / 12.92
+	} else {
+		u := (x + 0.055) / 1.055
+		b := math.Float64bits(u)
+		exp := int(b >> 52)
+		if exp >= powLUTExpMin && exp <= powLUTExpMax {
+			tab := getSRGBEOTFTable()
+			idx := (b >> powLUTFracShift) & powLUTMask
+			frac := float64(b&powLUTFracMask) * powLUTFracScale
+			c := &tab.poly[idx]
+			y = tab.expScale[exp-powLUTExpMin] * ((c[2]*frac+c[1])*frac + c[0])
+		} else {
+			y = math.Pow(u, 2.4)
+		}
 	}
-	return math.Pow((x+0.055)/1.055, 2.4)
+	if neg {
+		return -y
+	}
+	return y
 }
 
 // linearTo709 将线性光值经ITU-R BT.709光电传递函数转换为非线性值
@@ -2473,7 +2581,114 @@ func linearTo709(x float64) float64 {
 	if x < 0.018 {
 		return 4.5 * x
 	}
+	b := math.Float64bits(x)
+	exp := int(b >> 52)
+	if exp >= powLUTExpMin && exp <= powLUTExpMax {
+		tab := getBT709OETFTable()
+		idx := (b >> powLUTFracShift) & powLUTMask
+		frac := float64(b&powLUTFracMask) * powLUTFracScale
+		c := &tab.poly[idx]
+		return tab.expScale[exp-powLUTExpMin]*((c[2]*frac+c[1])*frac+c[0]) - 0.099
+	}
 	return 1.099*math.Pow(x, 0.45) - 0.099
+}
+
+// linearToSRGBSlice 批量就地对单精度浮点平面执行IEC 61966-2-1 sRGB光电传递函数转换
+// 入参: plane 待就地转换的线性光浮点切片
+func linearToSRGBSlice(plane []float32) {
+	if len(plane) == 0 {
+		return
+	}
+	tab := getSRGBOETFTable()
+	for i, v := range plane {
+		x := float64(v)
+		neg := x < 0
+		if neg {
+			x = -x
+		}
+		var y float64
+		if x <= 0.0031308 {
+			y = 12.92 * x
+		} else {
+			b := math.Float64bits(x)
+			exp := int(b >> 52)
+			if exp >= powLUTExpMin && exp <= powLUTExpMax {
+				idx := (b >> powLUTFracShift) & powLUTMask
+				frac := float64(b&powLUTFracMask) * powLUTFracScale
+				c := &tab.poly[idx]
+				y = tab.expScale[exp-powLUTExpMin]*((c[2]*frac+c[1])*frac+c[0]) - 0.055
+			} else {
+				y = 1.055*math.Pow(x, 1.0/2.4) - 0.055
+			}
+		}
+		if neg {
+			y = -y
+		}
+		plane[i] = float32(y)
+	}
+}
+
+// srgbToLinearSlice 批量就地对单精度浮点平面执行sRGB电光传递函数转换
+// 入参: plane 待就地转换的sRGB非线性浮点切片
+func srgbToLinearSlice(plane []float32) {
+	if len(plane) == 0 {
+		return
+	}
+	tab := getSRGBEOTFTable()
+	const inv1055 = 1.0 / 1.055
+	for i, v := range plane {
+		x := float64(v)
+		neg := x < 0
+		if neg {
+			x = -x
+		}
+		var y float64
+		if x <= 0.04045 {
+			y = x / 12.92
+		} else {
+			u := (x + 0.055) * inv1055
+			b := math.Float64bits(u)
+			exp := int(b >> 52)
+			if exp >= powLUTExpMin && exp <= powLUTExpMax {
+				idx := (b >> powLUTFracShift) & powLUTMask
+				frac := float64(b&powLUTFracMask) * powLUTFracScale
+				c := &tab.poly[idx]
+				y = tab.expScale[exp-powLUTExpMin] * ((c[2]*frac+c[1])*frac + c[0])
+			} else {
+				y = math.Pow(u, 2.4)
+			}
+		}
+		if neg {
+			y = -y
+		}
+		plane[i] = float32(y)
+	}
+}
+
+// linearTo709Slice 批量就地对单精度浮点平面执行ITU-R BT.709光电传递函数转换
+// 入参: plane 待就地转换的线性光浮点切片
+func linearTo709Slice(plane []float32) {
+	if len(plane) == 0 {
+		return
+	}
+	tab := getBT709OETFTable()
+	for i, v := range plane {
+		x := float64(v)
+		if x < 0.018 {
+			plane[i] = float32(4.5 * x)
+			continue
+		}
+		b := math.Float64bits(x)
+		exp := int(b >> 52)
+		if exp >= powLUTExpMin && exp <= powLUTExpMax {
+			idx := (b >> powLUTFracShift) & powLUTMask
+			frac := float64(b&powLUTFracMask) * powLUTFracScale
+			c := &tab.poly[idx]
+			plane[i] = float32(tab.expScale[exp-powLUTExpMin]*((c[2]*frac+c[1])*frac+c[0]) - 0.099)
+		} else {
+			plane[i] = float32(1.099*math.Pow(x, 0.45) - 0.099)
+		}
+	}
 }
 
 // linearToPQ 将相对线性光值按目标亮度经ITU-R BT.2100 PQ逆电光函数转换
@@ -2604,13 +2819,9 @@ func applyTransferOETF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 		}
 		switch ce.TransferFunction {
 		case TransferSRGB:
-			for i, v := range plane {
-				plane[i] = float32(linearToSRGB(float64(v)))
-			}
+			linearToSRGBSlice(plane)
 		case Transfer709:
-			for i, v := range plane {
-				plane[i] = float32(linearTo709(float64(v)))
-			}
+			linearTo709Slice(plane)
 		case TransferPQ:
 			for i, v := range plane {
 				plane[i] = float32(linearToPQ(float64(v), it))
@@ -2871,10 +3082,11 @@ func applyTransferEOTF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 		return
 	}
 	applyCh := func(plane []float32) {
+		if plane == nil {
+			return
+		}
 		if ce.WantICC {
-			for i, v := range plane {
-				plane[i] = float32(srgbToLinear(float64(v)))
-			}
+			srgbToLinearSlice(plane)
 			return
 		}
 		if ce.HaveGamma && ce.Gamma > 0 {
@@ -2891,9 +3103,7 @@ func applyTransferEOTF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 		}
 		switch ce.TransferFunction {
 		case TransferSRGB:
-			for i, v := range plane {
-				plane[i] = float32(srgbToLinear(float64(v)))
-			}
+			srgbToLinearSlice(plane)
 		case Transfer709:
 			for i, v := range plane {
 				plane[i] = float32(bt709ToLinear(float64(v)))

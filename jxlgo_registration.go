@@ -52,11 +52,35 @@ func DecodeContext(ctx context.Context, r io.Reader, opts *DecodeOptions) (image
 	return dec.DecodeImage(ctx)
 }
 
+// DecodeBytesContext 从只读内存字节切片零拷贝解码JXL图像，默认保留原色域不隐式执行ICC与色调映射
+// 入参: ctx 取消控制Context, data 完整JXL容器或裸码流字节切片, opts 解码选项（nil采用默认配置）
+// 返回: image.Image 解码后的图像, error 解码错误
+func DecodeBytesContext(ctx context.Context, data []byte, opts *DecodeOptions) (image.Image, error) {
+	dec, err := NewDecoderBytes(ctx, data, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	return dec.DecodeImage(ctx)
+}
+
 // DecodeRaster 使用Context和选项解码主图像并返回高精度多通道Raster
 // 入参: ctx 取消控制Context, r JXL输入流, opts 解码选项（nil采用默认配置）
 // 返回: *Raster 解码得到的高精度光栅图像, error 解码错误
 func DecodeRaster(ctx context.Context, r io.Reader, opts *DecodeOptions) (*Raster, error) {
 	dec, err := NewDecoder(ctx, r, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer dec.Close()
+	return dec.Decode(ctx)
+}
+
+// DecodeRasterBytes 从只读内存字节切片零拷贝解码主图像并返回高精度多通道Raster
+// 入参: ctx 取消控制Context, data 完整JXL容器或裸码流字节切片, opts 解码选项（nil采用默认配置）
+// 返回: *Raster 解码得到的高精度光栅图像, error 解码错误
+func DecodeRasterBytes(ctx context.Context, data []byte, opts *DecodeOptions) (*Raster, error) {
+	dec, err := NewDecoderBytes(ctx, data, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -118,4 +142,21 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 		}
 	}
 	return configFromHeader(hdr, o), nil
+}
+
+// DecodeConfigBytes 从只读内存字节切片零拷贝解析JXL图像尺寸与颜色模型配置
+// 入参: ctx 取消控制Context, data 完整JXL容器或裸码流字节切片, opts 解码选项（nil采用默认配置）
+// 返回: image.Config 图像配置, error 解析错误
+func DecodeConfigBytes(ctx context.Context, data []byte, opts *DecodeOptions) (image.Config, error) {
+	dec, err := NewDecoderBytes(ctx, data, opts)
+	if err != nil {
+		return image.Config{}, err
+	}
+	defer dec.Close()
+	if !dec.opts.Crop.Empty() {
+		if _, _, err := resolveDecodeCrop(dec.opts.Crop, dec.header, dec.opts); err != nil {
+			return image.Config{}, err
+		}
+	}
+	return configFromHeader(dec.header, dec.opts), nil
 }
