@@ -18,13 +18,19 @@ import (
 	"math"
 	"math/bits"
 	"sort"
+	"sync"
 )
 
-// modTransformRCT、modTransformPalette、modTransformSqueeze定义Modular可逆变换类型标识
+// modTransformRCT、modTransformPalette、modTransformSqueeze与池化分桶常量定义Modular可逆变换与缓冲池参数
 const (
 	modTransformRCT     = 0
 	modTransformPalette = 1
 	modTransformSqueeze = 2
+	modIntPoolMinBits   = 10
+	modIntPoolMaxBits   = 24
+	modIntPoolBuckets   = modIntPoolMaxBits - modIntPoolMinBits + 1
+	modIntPoolMaxLen    = 1 << modIntPoolMaxBits
+	wpPoolMaxStride     = 65536
 )
 
 // kDeltaPalette 保存Modular调色板变换的72组预设增量颜色偏移表
@@ -43,14 +49,18 @@ var kDeltaPalette = [72][3]int32{
 	{45, -45, 24}, {24, 45, -45}, {64, 64, -64}, {128, 128, 0}, {0, 0, -128}, {-24, 45, -45},
 }
 
-// wpDivLUT 保存加权预测器使用的定点数倒数查找表
-var wpDivLUT = func() [65]int64 {
-	var lut [65]int64
-	for i := 1; i <= 64; i++ {
-		lut[i] = (1 << 24) / int64(i)
-	}
-	return lut
-}()
+// wpDivLUT与对象池保存加权预测器定点倒数表、交织WP状态池及Squeeze双缓冲整数平面对象池
+var (
+	wpDivLUT = func() [65]int64 {
+		var lut [65]int64
+		for i := 1; i <= 64; i++ {
+			lut[i] = (1 << 24) / int64(i)
+		}
+		return lut
+	}()
+	wpStatePool   sync.Pool
+	modInt32Pools [modIntPoolBuckets]sync.Pool
+)
 
 // wpParams 表示Modular加权预测器的权重与误差反馈系数参数
 type wpParams struct {
@@ -76,13 +86,16 @@ type maNode struct {
 	multiplier int32
 }
 
-// maTree 表示Modular元自适应决策树及其关联熵解码器与属性元数据
+// maTree 表示Modular元自适应决策树及其关联熵解码器与静态属性预测器掩码
 type maTree struct {
 	nodes             []maNode
 	ed                *entropyDecoder
 	usesWP            bool
+	usesPrevRefs      bool
 	hasChOrStreamProp bool
 	maxProperty       int32
+	usedPropMask      uint32
+	usedPredMask      uint16
 }
 
 // squeezeParam 表示单步Squeeze小波变换的方向、原地标志及通道范围参数
@@ -126,18 +139,34 @@ type modularImage struct {
 	transforms     []modularTransform
 	wp             wpParams
 	bitDepth       int
+	usePool        bool
+	poolBufs       []*int32Buf
 }
 
-// wpState 保存加权预测器逐行扫描期间的误差历史与子预测器状态
+// wpRowElem 将主预测器误差与四个子预测器绝对误差交织存储以提升逐像素缓存局部性
+type wpRowElem struct {
+	err int32
+	sub [4]uint32
+}
+
+// wpState 保存加权预测器逐行扫描期间的交织行误差缓冲与子预测器状态
 type wpState struct {
 	params   wpParams
 	w        int
-	errRow   [2][]int32
-	subErr   [4][2][]uint32
-	curRow   int
-	prevRow  int
+	stride   int
+	rows     []wpRowElem
+	curOff   int
+	prevOff  int
 	lastPred int64
 	lastSub  [4]int64
+}
+
+// prevRefPlan 描述被MA决策树实际引用的单个前序参考通道及其属性槽位配置
+type prevRefPlan struct {
+	data     []int32
+	propBase int
+	needVal  bool
+	needGrad bool
 }
 
 // modularEncodeConfig 表示Modular子流编码时启用的变换、预测、量化与熵编码开关配置
@@ -167,6 +196,14 @@ type maTreeBuildNode struct {
 	mul   int32
 	left  *maTreeBuildNode
 	right *maTreeBuildNode
+}
+
+// releasePoolBufs 将临时Modular子图像从分桶池借出的int32通道缓冲全部归还复用
+func (mi *modularImage) releasePoolBufs() {
+	for _, b := range mi.poolBufs {
+		putModInt32Buf(b)
+	}
+	mi.poolBufs = nil
 }
 
 // defaultWPParams 返回JXL规范定义的默认加权预测器参数
@@ -235,6 +272,7 @@ func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer edTree.release()
 	if sym, ok := edTree.singleSymbol(1); ok && sym > 0 {
 		return nil, formatErr("modular", "degenerate infinite MA tree")
 	}
@@ -243,8 +281,11 @@ func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 	ctxID := uint32(0)
 	nodesLeft := 1
 	usesWP := false
+	usesPrevRefs := false
 	hasChOrStreamProp := false
 	maxProp := int32(-1)
+	var usedPropMask uint32
+	var usedPredMask uint16
 	for nodesLeft > 0 {
 		if len(nodes)+nodesLeft > maxNodes {
 			return nil, formatErr("modular", "MA tree node count excessive")
@@ -266,6 +307,11 @@ func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 			}
 			if prop > maxProp {
 				maxProp = prop
+			}
+			if prop < 16 {
+				usedPropMask |= 1 << uint(prop)
+			} else {
+				usesPrevRefs = true
 			}
 			if prop == 0 || prop == 1 {
 				hasChOrStreamProp = true
@@ -296,6 +342,7 @@ func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 			if pred > 13 {
 				return nil, formatErrf("modular", "invalid predictor %d", pred)
 			}
+			usedPredMask |= 1 << uint(pred)
 			if pred == 6 {
 				usesWP = true
 			}
@@ -385,8 +432,11 @@ func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 		nodes:             nodes,
 		ed:                edData,
 		usesWP:            usesWP,
+		usesPrevRefs:      usesPrevRefs,
 		hasChOrStreamProp: hasChOrStreamProp,
 		maxProperty:       maxProp,
+		usedPropMask:      usedPropMask,
+		usedPredMask:      usedPredMask,
 	}, nil
 }
 
@@ -651,95 +701,114 @@ func mulShift24(a, b int64) int64 {
 	return -int64(q)
 }
 
-// newWPState 按指定参数与通道宽度初始化加权预测器行缓冲状态
+// modInt32Bucket 计算整数平面长度对应的对象池分桶编号，超出上限返回-1
+// 入参: n int32元素数量
+// 返回: int 分桶索引（-1表示不可池化）
+func modInt32Bucket(n int) int {
+	if n <= 0 || n > modIntPoolMaxLen {
+		return -1
+	}
+	b := bits.Len(uint(n - 1))
+	if b < modIntPoolMinBits {
+		return 0
+	}
+	return b - modIntPoolMinBits
+}
+
+// getModInt32Buf 从分桶对象池获取或分配长度为n的临时int32切片缓冲
+// 入参: n 所需int32元素数量
+// 返回: *int32Buf 可用的整数缓冲指针
+func getModInt32Buf(n int) *int32Buf {
+	if idx := modInt32Bucket(n); idx >= 0 {
+		if b, ok := modInt32Pools[idx].Get().(*int32Buf); ok {
+			if cap(b.data) >= n {
+				b.data = b.data[:n]
+				return b
+			}
+			modInt32Pools[idx].Put(b)
+		}
+	}
+	return &int32Buf{data: make([]int32, n)}
+}
+
+// putModInt32Buf 按容量上限将临时int32切片缓冲归还对应分桶对象池
+// 入参: b 待归还的整数缓冲指针
+func putModInt32Buf(b *int32Buf) {
+	if b == nil {
+		return
+	}
+	c := cap(b.data)
+	if idx := modInt32Bucket(c); idx >= 0 {
+		b.data = b.data[:c]
+		modInt32Pools[idx].Put(b)
+	}
+}
+
+// getWPState 从对象池获取并重置交织行结构的加权预测器状态
+// 入参: params 加权预测器参数, width 通道行宽
+// 返回: *wpState 初始化完成的加权预测器状态
+func getWPState(params wpParams, width int) *wpState {
+	stride := width + 4
+	need := 2 * stride
+	if st, ok := wpStatePool.Get().(*wpState); ok {
+		st.params = params
+		st.w = width
+		st.stride = stride
+		st.curOff = 0
+		st.prevOff = stride
+		st.lastPred = 0
+		st.lastSub = [4]int64{}
+		if cap(st.rows) >= need {
+			st.rows = st.rows[:need]
+			clear(st.rows)
+			return st
+		}
+		st.rows = make([]wpRowElem, need)
+		return st
+	}
+	return &wpState{
+		params:  params,
+		w:       width,
+		stride:  stride,
+		rows:    make([]wpRowElem, need),
+		curOff:  0,
+		prevOff: stride,
+	}
+}
+
+// putWPState 按行宽上限将加权预测器状态归还对象池复用
+// 入参: st 待归还的加权预测器状态指针
+func putWPState(st *wpState) {
+	if st == nil || cap(st.rows) > 2*wpPoolMaxStride {
+		return
+	}
+	wpStatePool.Put(st)
+}
+
+// newWPState 按指定参数与通道宽度初始化交织行结构的加权预测器状态
 // 入参: params 加权预测器参数, width 通道行宽
 // 返回: *wpState 初始化完成的加权预测器状态
 func newWPState(params wpParams, width int) *wpState {
-	st := &wpState{params: params, w: width, curRow: 0, prevRow: 1}
-	st.errRow[0] = make([]int32, width)
-	st.errRow[1] = make([]int32, width)
-	for i := range 4 {
-		st.subErr[i][0] = make([]uint32, width)
-		st.subErr[i][1] = make([]uint32, width)
+	stride := width + 4
+	return &wpState{
+		params:  params,
+		w:       width,
+		stride:  stride,
+		rows:    make([]wpRowElem, 2*stride),
+		curOff:  0,
+		prevOff: stride,
 	}
-	return st
 }
 
-// nextRow 交换当前行与上一行误差缓冲索引以推进至下一扫描行
+// nextRow 交换当前行与上一行交织误差缓冲偏移以推进至下一扫描行
 func (st *wpState) nextRow() {
-	st.curRow, st.prevRow = st.prevRow, st.curRow
+	st.curOff, st.prevOff = st.prevOff, st.curOff
 }
 
-// predict 基于四个子预测器的历史误差加权计算当前像素的8倍定点预测值及邻域最大误差
-// 入参: x 像素横坐标, y 像素纵坐标, wv 左侧邻像素, nv 上方邻像素, nwv 左上邻像素, nev 右上邻像素, nnv 上两行邻像素
+// wpFinishPred 基于4个子预测器误差和、邻域误差与预加载邻像素完成加权预测与邻域最大误差计算
+// 入参: w3 放大8倍左邻像素, n3 放大8倍上邻像素, nw3 放大8倍左上像素, ne3 放大8倍右上像素, nn3 放大8倍上两行像素, teW 左邻误差, teN 上邻误差, teNW 左上误差, teNE 右上误差, es0 子预测器0误差和, es1 子预测器1误差和, es2 子预测器2误差和, es3 子预测器3误差和
 // 返回: int64 放大8倍的加权预测值, int32 邻域最大绝对误差对应的有符号误差值
-func (st *wpState) predict(x, y int, wv, nv, nwv, nev, nnv int64) (int64, int32) {
-	w3 := wv << 3
-	n3 := nv << 3
-	nw3 := nwv << 3
-	ne3 := nev << 3
-	nn3 := nnv << 3
-	curErr := st.errRow[st.curRow]
-	prevErr := st.errRow[st.prevRow]
-	var teW, teN, teNW, teNE int64
-	var errSums [4]uint32
-	if y > 0 && x >= 2 && x+1 < st.w {
-		teW = int64(curErr[x-1])
-		teN = int64(prevErr[x])
-		teNW = int64(prevErr[x-1])
-		teNE = int64(prevErr[x+1])
-		for i := range 4 {
-			pr := st.subErr[i][st.prevRow]
-			cr := st.subErr[i][st.curRow]
-			errSums[i] = pr[x] + cr[x-1] + pr[x-1] + cr[x-2] + pr[x+1]
-		}
-	} else {
-		if x > 0 {
-			teW = int64(curErr[x-1])
-		}
-		if y > 0 {
-			teN = int64(prevErr[x])
-			if x > 0 {
-				teNW = int64(prevErr[x-1])
-			} else {
-				teNW = teN
-			}
-			if x+1 < st.w {
-				teNE = int64(prevErr[x+1])
-			} else {
-				teNE = teN
-			}
-		}
-		for i := range 4 {
-			var eN, eW, eNW, eWW, eNE uint32
-			if y > 0 {
-				pr := st.subErr[i][st.prevRow]
-				eN = pr[x]
-				if x > 0 {
-					eNW = pr[x-1]
-				} else {
-					eNW = eN
-				}
-				if x+1 < st.w {
-					eNE = pr[x+1]
-				} else {
-					eNE = eN
-				}
-			}
-			if x > 0 {
-				cr := st.subErr[i][st.curRow]
-				eW = cr[x-1]
-				if x > 1 {
-					eWW = cr[x-2]
-				}
-			}
-			es := eN + eW + eNW + eWW + eNE
-			if x == st.w-1 {
-				es += eW
-			}
-			errSums[i] = es
-		}
-	}
+func (st *wpState) wpFinishPred(w3, n3, nw3, ne3, nn3, teW, teN, teNW, teNE int64, es0, es1, es2, es3 uint32) (int64, int32) {
 	p := &st.params
 	sp0 := w3 + ne3 - n3
 	sp1 := n3 - (((teW + teN + teNE) * p.p1) >> 5)
@@ -749,29 +818,42 @@ func (st *wpState) predict(x, y int, wv, nv, nwv, nev, nnv int64) (int64, int32)
 	st.lastSub[1] = sp1
 	st.lastSub[2] = sp2
 	st.lastSub[3] = sp3
-	var weights [4]int64
-	var sumWeights int64
-	for i := range 4 {
-		errSum := errSums[i]
-		shift := 0
-		if errSum > 31 {
-			shift = bits.Len64(uint64(errSum)+1) - 6
-		}
-		denom := int64((errSum >> shift) + 1)
-		weights[i] = 4 + ((p.w[i] * wpDivLUT[denom]) >> shift)
-		sumWeights += weights[i]
+	sh0 := 0
+	if es0 > 31 {
+		sh0 = bits.Len64(uint64(es0)+1) - 6
 	}
-	logWeight := bits.Len64(uint64(sumWeights))
-	if logWeight > 5 {
+	w0 := 4 + ((p.w[0] * wpDivLUT[int64((es0>>uint(sh0))+1)]) >> uint(sh0))
+	sh1 := 0
+	if es1 > 31 {
+		sh1 = bits.Len64(uint64(es1)+1) - 6
+	}
+	w1 := 4 + ((p.w[1] * wpDivLUT[int64((es1>>uint(sh1))+1)]) >> uint(sh1))
+	sh2 := 0
+	if es2 > 31 {
+		sh2 = bits.Len64(uint64(es2)+1) - 6
+	}
+	w2 := 4 + ((p.w[2] * wpDivLUT[int64((es2>>uint(sh2))+1)]) >> uint(sh2))
+	sh3 := 0
+	if es3 > 31 {
+		sh3 = bits.Len64(uint64(es3)+1) - 6
+	}
+	w3w := 4 + ((p.w[3] * wpDivLUT[int64((es3>>uint(sh3))+1)]) >> uint(sh3))
+	sumWeights := w0 + w1 + w2 + w3w
+	if logWeight := bits.Len64(uint64(sumWeights)); logWeight > 5 {
 		sh := uint(logWeight - 5)
-		sumWeights = 0
-		for i := range 4 {
-			weights[i] >>= sh
-			sumWeights += weights[i]
-		}
+		w0 >>= sh
+		w1 >>= sh
+		w2 >>= sh
+		w3w >>= sh
+		sumWeights = w0 + w1 + w2 + w3w
 	}
-	s := (sumWeights >> 1) - 1 + sp0*weights[0] + sp1*weights[1] + sp2*weights[2] + sp3*weights[3]
-	pred := mulShift24(s, wpDivLUT[sumWeights])
+	s := (sumWeights >> 1) - 1 + sp0*w0 + sp1*w1 + sp2*w2 + sp3*w3w
+	var pred int64
+	if uint64(s+(1<<38)) < (1 << 39) {
+		pred = (s * wpDivLUT[sumWeights]) >> 24
+	} else {
+		pred = mulShift24(s, wpDivLUT[sumWeights])
+	}
 	if ((int32(teN) ^ int32(teW)) | (int32(teN) ^ int32(teNW))) <= 0 {
 		lo := min(w3, min(n3, ne3))
 		hi := max(w3, max(n3, ne3))
@@ -783,30 +865,120 @@ func (st *wpState) predict(x, y int, wv, nv, nwv, nev, nnv int64) (int64, int32)
 	}
 	st.lastPred = pred
 	maxErr := teW
-	if abs64(teN) > abs64(maxErr) {
+	maxAbs := abs64(teW)
+	if a := abs64(teN); a > maxAbs {
 		maxErr = teN
+		maxAbs = a
 	}
-	if abs64(teNW) > abs64(maxErr) {
+	if a := abs64(teNW); a > maxAbs {
 		maxErr = teNW
+		maxAbs = a
 	}
-	if abs64(teNE) > abs64(maxErr) {
+	if a := abs64(teNE); a > maxAbs {
 		maxErr = teNE
 	}
 	return pred, int32(maxErr)
 }
 
-// update 根据当前像素真实值更新主预测器与四个子预测器的行误差缓冲
+// predictInner 对安全内区像素（y>0且2<=x<w-1）执行零边界分支与4路展开的加权预测
+// 入参: x 像素横坐标, wv 左侧邻像素, nv 上方邻像素, nwv 左上邻像素, nev 右上邻像素, nnv 上两行邻像素
+// 返回: int64 放大8倍的加权预测值, int32 邻域最大绝对误差对应的有符号误差值
+func (st *wpState) predictInner(x int, wv, nv, nwv, nev, nnv int64) (int64, int32) {
+	xi := x + 2
+	cur := st.rows[st.curOff:]
+	prev := st.rows[st.prevOff:]
+	cW := &cur[xi-1]
+	cWW := &cur[xi-2]
+	pN := &prev[xi]
+	pNW := &prev[xi-1]
+	pNE := &prev[xi+1]
+	es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
+	es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
+	es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
+	es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
+	return st.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+}
+
+// predict 基于四个子预测器的历史误差加权计算当前像素的8倍定点预测值及邻域最大误差
+// 入参: x 像素横坐标, y 像素纵坐标, wv 左侧邻像素, nv 上方邻像素, nwv 左上邻像素, nev 右上邻像素, nnv 上两行邻像素
+// 返回: int64 放大8倍的加权预测值, int32 邻域最大绝对误差对应的有符号误差值
+func (st *wpState) predict(x, y int, wv, nv, nwv, nev, nnv int64) (int64, int32) {
+	if y > 0 && x >= 2 && x+1 < st.w {
+		return st.predictInner(x, wv, nv, nwv, nev, nnv)
+	}
+	xi := x + 2
+	cur := st.rows[st.curOff:]
+	prev := st.rows[st.prevOff:]
+	var teW, teN, teNW, teNE int64
+	var eN, eW, eNW, eWW, eNE [4]uint32
+	if x > 0 {
+		cW := &cur[xi-1]
+		teW = int64(cW.err)
+		eW = cW.sub
+		if x > 1 {
+			eWW = cur[xi-2].sub
+		}
+	}
+	if y > 0 {
+		pN := &prev[xi]
+		teN = int64(pN.err)
+		eN = pN.sub
+		if x > 0 {
+			pNW := &prev[xi-1]
+			teNW = int64(pNW.err)
+			eNW = pNW.sub
+		} else {
+			teNW = teN
+			eNW = eN
+		}
+		if x+1 < st.w {
+			pNE := &prev[xi+1]
+			teNE = int64(pNE.err)
+			eNE = pNE.sub
+		} else {
+			teNE = teN
+			eNE = eN
+		}
+	}
+	es0 := eN[0] + eW[0] + eNW[0] + eWW[0] + eNE[0]
+	es1 := eN[1] + eW[1] + eNW[1] + eWW[1] + eNE[1]
+	es2 := eN[2] + eW[2] + eNW[2] + eWW[2] + eNE[2]
+	es3 := eN[3] + eW[3] + eNW[3] + eWW[3] + eNE[3]
+	if x == st.w-1 {
+		es0 += eW[0]
+		es1 += eW[1]
+		es2 += eW[2]
+		es3 += eW[3]
+	}
+	return st.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, teW, teN, teNW, teNE, es0, es1, es2, es3)
+}
+
+// update 根据当前像素真实值更新主预测器与四个子预测器的交织行误差缓冲
 // 入参: x 像素横坐标, trueVal 当前像素真实样本值
 func (st *wpState) update(x int, trueVal int64) {
 	v3 := trueVal << 3
-	st.errRow[st.curRow][x] = int32(st.lastPred - v3)
-	for i := range 4 {
-		d := st.lastSub[i] - v3
-		if d < 0 {
-			d = -d
-		}
-		st.subErr[i][st.curRow][x] = uint32((d + 3) >> 3)
+	dst := &st.rows[st.curOff+x+2]
+	dst.err = int32(st.lastPred - v3)
+	d0 := st.lastSub[0] - v3
+	if d0 < 0 {
+		d0 = -d0
 	}
+	dst.sub[0] = uint32((d0 + 3) >> 3)
+	d1 := st.lastSub[1] - v3
+	if d1 < 0 {
+		d1 = -d1
+	}
+	dst.sub[1] = uint32((d1 + 3) >> 3)
+	d2 := st.lastSub[2] - v3
+	if d2 < 0 {
+		d2 = -d2
+	}
+	dst.sub[2] = uint32((d2 + 3) >> 3)
+	d3 := st.lastSub[3] - v3
+	if d3 < 0 {
+		d3 = -d3
+	}
+	dst.sub[3] = uint32((d3 + 3) >> 3)
 }
 
 // abs64 计算64位有符号整数的绝对值
@@ -926,21 +1098,25 @@ func modPredict(pred uint8, wv, nv, nwv, nev, nnv, neev, wwv, wpPred int64) int6
 	}
 }
 
-// filterMATree 依据单通道恒定的通道索引与子流索引静态裁剪MA决策树以消除无关分支与WP状态开销
+// filterMATree 依据单通道恒定的通道索引与子流索引静态裁剪MA决策树并精算可达子树的属性与预测器掩码
 // 入参: nodes 原始MA决策树节点切片, chIdx 当前通道索引, streamIdx 当前子流索引
-// 返回: []maNode 裁剪后的局部子树节点切片, bool 局部子树是否使用加权预测器, int32 局部子树最大属性编号
-func filterMATree(nodes []maNode, chIdx, streamIdx int32) ([]maNode, bool, int32) {
+// 返回: []maNode 裁剪后的局部子树节点切片, bool 是否使用WP, bool 是否引用前序通道, int32 最大属性编号, uint32 低16位属性使用掩码, uint16 预测器使用掩码
+func filterMATree(nodes []maNode, chIdx, streamIdx int32) ([]maNode, bool, bool, int32, uint32, uint16) {
 	if len(nodes) == 0 {
-		return nil, false, -1
+		return nil, false, false, -1, 0, 0
 	}
 	var out []maNode
 	var usesWP bool
+	var usesPrevRefs bool
+	var propMask uint32
+	var predMask uint16
 	maxProp := int32(-1)
 	var build func(idx uint32) uint32
 	build = func(idx uint32) uint32 {
 		for int(idx) < len(nodes) {
 			n := nodes[idx]
 			if n.property < 0 {
+				predMask |= 1 << uint(n.predictor)
 				if n.predictor == 6 {
 					usesWP = true
 				}
@@ -964,6 +1140,11 @@ func filterMATree(nodes []maNode, chIdx, streamIdx int32) ([]maNode, bool, int32
 				}
 				continue
 			}
+			if n.property < 16 {
+				propMask |= 1 << uint(n.property)
+			} else {
+				usesPrevRefs = true
+			}
 			if n.property == 15 {
 				usesWP = true
 			}
@@ -981,174 +1162,844 @@ func filterMATree(nodes []maNode, chIdx, streamIdx int32) ([]maNode, bool, int32
 		return 0
 	}
 	build(0)
-	return out, usesWP, maxProp
+	return out, usesWP, usesPrevRefs, maxProp, propMask, predMask
 }
 
-// decodeModularChannel 使用元自适应决策树与熵解码器逐像素解码单个Modular通道
+// buildPrevRefPlans 根据局部MA子树节点静态提取实际被引用的前序参考通道及其梯度计算需求
+// 入参: mi Modular图像, chIdx 当前通道索引, nodes 局部MA子树节点切片
+// 返回: []prevRefPlan 静态裁剪后的前序参考通道计划列表
+func buildPrevRefPlans(mi *modularImage, chIdx int, nodes []maNode) []prevRefPlan {
+	ch := &mi.channels[chIdx]
+	w, h := ch.w, ch.h
+	minRef := mi.nbMetaChannels
+	if chIdx < mi.nbMetaChannels {
+		minRef = 0
+	}
+	var refs []int
+	for j := chIdx - 1; j >= minRef; j-- {
+		pj := &mi.channels[j]
+		if pj.decoded && len(pj.data) >= w*h && pj.w == w && pj.h == h && pj.hshift == ch.hshift && pj.vshift == ch.vshift {
+			refs = append(refs, j)
+		}
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	needFlags := make([]uint8, len(refs))
+	for _, nd := range nodes {
+		if nd.property >= 16 {
+			rel := int(nd.property) - 16
+			rIdx := rel >> 2
+			if rIdx < len(refs) {
+				if rel&3 < 2 {
+					needFlags[rIdx] |= 1
+				} else {
+					needFlags[rIdx] |= 2
+				}
+			}
+		}
+	}
+	var plans []prevRefPlan
+	for rIdx, j := range refs {
+		f := needFlags[rIdx]
+		if f == 0 {
+			continue
+		}
+		plans = append(plans, prevRefPlan{
+			data:     mi.channels[j].data,
+			propBase: 16 + rIdx*4,
+			needVal:  (f & 1) != 0,
+			needGrad: (f & 2) != 0,
+		})
+	}
+	return plans
+}
+
+// decodeModularSingleLeaf 使用寄存器化熵解码与按行拆段零边界分支快速解码单叶非WP Modular通道
+// 入参: br 源位读取器, ed 熵解码器, data 目标通道像素切片, w 通道宽度, h 通道高度, ln 唯一叶节点
+// 返回: error 熵解码错误
+func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w, h int, ln maNode) error {
+	var fr entropyFastReader
+	if err := fr.init(ed, br); err != nil {
+		return err
+	}
+	defer fr.sync()
+	pred := ln.predictor
+	ctx := int(ln.ctx)
+	mul := int64(ln.multiplier)
+	off := int64(ln.offset)
+	mode := 0
+	if ed.usePrefix {
+		mode |= 2
+	}
+	if ed.lz77.enabled {
+		mode |= 1
+	}
+	if pred == 0 {
+		n := w * h
+		switch mode {
+		case 0:
+			for i := range n {
+				u, err := fr.readUintANSNoLZ(ctx)
+				if err != nil {
+					return err
+				}
+				data[i] = int32(int64(unpackSigned(u))*mul + off)
+			}
+		case 1:
+			for i := range n {
+				u, err := fr.readUintANSLZ(ctx)
+				if err != nil {
+					return err
+				}
+				data[i] = int32(int64(unpackSigned(u))*mul + off)
+			}
+		case 2:
+			for i := range n {
+				u, err := fr.readUintPrefixNoLZ(ctx)
+				if err != nil {
+					return err
+				}
+				data[i] = int32(int64(unpackSigned(u))*mul + off)
+			}
+		default:
+			for i := range n {
+				u, err := fr.readUintPrefixLZ(ctx)
+				if err != nil {
+					return err
+				}
+				data[i] = int32(int64(unpackSigned(u))*mul + off)
+			}
+		}
+		return nil
+	}
+	readU := fr.readUintANSNoLZ
+	switch mode {
+	case 1:
+		readU = fr.readUintANSLZ
+	case 2:
+		readU = fr.readUintPrefixNoLZ
+	case 3:
+		readU = fr.readUintPrefixLZ
+	}
+	if pred == 1 {
+		for y := range h {
+			rowOff := y * w
+			curRow := data[rowOff : rowOff+w]
+			var wv int64
+			if y > 0 {
+				wv = int64(data[rowOff-w])
+			}
+			for x := range w {
+				u, err := readU(ctx)
+				if err != nil {
+					return err
+				}
+				v := int32(int64(unpackSigned(u))*mul + off + wv)
+				curRow[x] = v
+				wv = int64(v)
+			}
+		}
+		return nil
+	}
+	if pred == 2 {
+		u0, err := readU(ctx)
+		if err != nil {
+			return err
+		}
+		wv := int64(int32(int64(unpackSigned(u0))*mul + off))
+		data[0] = int32(wv)
+		for x := 1; x < w; x++ {
+			u, err := readU(ctx)
+			if err != nil {
+				return err
+			}
+			v := int32(int64(unpackSigned(u))*mul + off + wv)
+			data[x] = v
+			wv = int64(v)
+		}
+		for y := 1; y < h; y++ {
+			rowOff := y * w
+			curRow := data[rowOff : rowOff+w]
+			prevRow := data[rowOff-w : rowOff]
+			for x := range w {
+				u, err := readU(ctx)
+				if err != nil {
+					return err
+				}
+				curRow[x] = int32(int64(unpackSigned(u))*mul + off + int64(prevRow[x]))
+			}
+		}
+		return nil
+	}
+	if pred == 5 {
+		for y := range h {
+			rowOff := y * w
+			curRow := data[rowOff : rowOff+w]
+			if y == 0 {
+				var wv int64
+				for x := range w {
+					u, err := readU(ctx)
+					if err != nil {
+						return err
+					}
+					v := int32(int64(unpackSigned(u))*mul + off + wv)
+					curRow[x] = v
+					wv = int64(v)
+				}
+				continue
+			}
+			prevRow := data[rowOff-w : rowOff]
+			u0, err := readU(ctx)
+			if err != nil {
+				return err
+			}
+			nv := int64(prevRow[0])
+			wv := int64(int32(int64(unpackSigned(u0))*mul + off + nv))
+			curRow[0] = int32(wv)
+			nwv := nv
+			for x := 1; x < w; x++ {
+				u, err := readU(ctx)
+				if err != nil {
+					return err
+				}
+				nv = int64(prevRow[x])
+				p := clamp64(wv+nv-nwv, min(wv, nv), max(wv, nv))
+				v := int32(int64(unpackSigned(u))*mul + off + p)
+				curRow[x] = v
+				wv = int64(v)
+				nwv = nv
+			}
+		}
+		return nil
+	}
+	for y := range h {
+		rowOff := y * w
+		curRow := data[rowOff : rowOff+w]
+		if y >= 2 && w >= 5 {
+			prevRow := data[rowOff-w : rowOff]
+			prev2Row := data[rowOff-2*w : rowOff-w]
+			for x := range 2 {
+				u, err := readU(ctx)
+				if err != nil {
+					return err
+				}
+				wv, nv, nwv, nev, nnv, neev, wwv := modNeighbors(data, w, x, y)
+				curRow[x] = int32(int64(unpackSigned(u))*mul + off + modPredict(pred, wv, nv, nwv, nev, nnv, neev, wwv, 0))
+			}
+			for x := 2; x < w-2; x++ {
+				u, err := readU(ctx)
+				if err != nil {
+					return err
+				}
+				wv := int64(curRow[x-1])
+				wwv := int64(curRow[x-2])
+				nv := int64(prevRow[x])
+				nwv := int64(prevRow[x-1])
+				nev := int64(prevRow[x+1])
+				neev := int64(prevRow[x+2])
+				nnv := int64(prev2Row[x])
+				curRow[x] = int32(int64(unpackSigned(u))*mul + off + modPredict(pred, wv, nv, nwv, nev, nnv, neev, wwv, 0))
+			}
+			for x := w - 2; x < w; x++ {
+				u, err := readU(ctx)
+				if err != nil {
+					return err
+				}
+				wv, nv, nwv, nev, nnv, neev, wwv := modNeighbors(data, w, x, y)
+				curRow[x] = int32(int64(unpackSigned(u))*mul + off + modPredict(pred, wv, nv, nwv, nev, nnv, neev, wwv, 0))
+			}
+			continue
+		}
+		for x := range w {
+			u, err := readU(ctx)
+			if err != nil {
+				return err
+			}
+			wv, nv, nwv, nev, nnv, neev, wwv := modNeighbors(data, w, x, y)
+			curRow[x] = int32(int64(unpackSigned(u))*mul + off + modPredict(pred, wv, nv, nwv, nev, nnv, neev, wwv, 0))
+		}
+	}
+	return nil
+}
+
+// decodeModularPixelSlow 解码单个边界或含前序参考通道的Modular像素并同步更新WP状态与前序属性
+// 入参: data 通道像素切片, w 通道宽度, x 像素横坐标, y 像素纵坐标, rowOff 当前行起始偏移, wv 左邻样本, nv 上邻样本, nwv 左上样本, nev 右上样本, nnv 上两行样本, neev 右上两列样本, wwv 左两列样本, inner 是否处于安全内区, nodes 局部MA子树, prevPlans 前序参考通道计划, props 属性数组, wst 加权预测器状态, fr 寄存器化熵读取器, propMask 属性掩码, mode 熵解码特化模式, prevProp9 上一像素属性9指针
+// 返回: error 熵解码错误
+func decodeModularPixelSlow(data []int32, w, x, y, rowOff int, wv, nv, nwv, nev, nnv, neev, wwv int64, inner bool, nodes []maNode, prevPlans []prevRefPlan, props []int32, wst *wpState, fr *entropyFastReader, propMask uint32, mode int, prevProp9 *int64) error {
+	if (propMask & (1 << 3)) != 0 {
+		props[3] = int32(x)
+	}
+	var wpPred int64
+	var maxErr int32
+	if wst != nil {
+		if inner {
+			wpPred, maxErr = wst.predictInner(x, wv, nv, nwv, nev, nnv)
+		} else {
+			wpPred, maxErr = wst.predict(x, y, wv, nv, nwv, nev, nnv)
+		}
+		if (propMask & (1 << 15)) != 0 {
+			props[15] = maxErr
+		}
+	}
+	if (propMask & (1 << 4)) != 0 {
+		props[4] = absInt32Safe(nv)
+	}
+	if (propMask & (1 << 5)) != 0 {
+		props[5] = absInt32Safe(wv)
+	}
+	if (propMask & (1 << 6)) != 0 {
+		props[6] = int32(nv)
+	}
+	if (propMask & (1 << 7)) != 0 {
+		props[7] = int32(wv)
+	}
+	if (propMask & ((1 << 8) | (1 << 9))) != 0 {
+		curProp9 := wv + nv - nwv
+		if (propMask & (1 << 8)) != 0 {
+			if x > 0 {
+				props[8] = int32(wv - *prevProp9)
+			} else {
+				props[8] = int32(wv)
+			}
+		}
+		if (propMask & (1 << 9)) != 0 {
+			props[9] = int32(curProp9)
+		}
+		*prevProp9 = curProp9
+	}
+	if (propMask & (1 << 10)) != 0 {
+		props[10] = int32(wv - nwv)
+	}
+	if (propMask & (1 << 11)) != 0 {
+		props[11] = int32(nwv - nv)
+	}
+	if (propMask & (1 << 12)) != 0 {
+		props[12] = int32(nv - nev)
+	}
+	if (propMask & (1 << 13)) != 0 {
+		props[13] = int32(nv - nnv)
+	}
+	if (propMask & (1 << 14)) != 0 {
+		props[14] = int32(wv - wwv)
+	}
+	if len(prevPlans) > 0 {
+		pos := rowOff + x
+		if inner {
+			prevPos := pos - w
+			for i := range prevPlans {
+				pr := &prevPlans[i]
+				pd := pr.data
+				rC := int64(pd[pos])
+				k := pr.propBase
+				if pr.needVal {
+					props[k] = absInt32Safe(rC)
+					props[k+1] = int32(rC)
+				}
+				if pr.needGrad {
+					rW := int64(pd[pos-1])
+					rN := int64(pd[prevPos])
+					rNW := int64(pd[prevPos-1])
+					rG := clamp64(rW+rN-rNW, min(rW, rN), max(rW, rN))
+					props[k+2] = absInt32Safe(rC - rG)
+					props[k+3] = int32(rC - rG)
+				}
+			}
+		} else {
+			for i := range prevPlans {
+				pr := &prevPlans[i]
+				pd := pr.data
+				rC := int64(pd[pos])
+				k := pr.propBase
+				if pr.needVal {
+					props[k] = absInt32Safe(rC)
+					props[k+1] = int32(rC)
+				}
+				if pr.needGrad {
+					var rW, rN, rNW int64
+					if x > 0 {
+						rW = int64(pd[pos-1])
+					}
+					if y > 0 {
+						rN = int64(pd[pos-w])
+					} else {
+						rN = rW
+					}
+					if x > 0 && y > 0 {
+						rNW = int64(pd[pos-w-1])
+					} else {
+						rNW = rW
+					}
+					rG := clamp64(rW+rN-rNW, min(rW, rN), max(rW, rN))
+					props[k+2] = absInt32Safe(rC - rG)
+					props[k+3] = int32(rC - rG)
+				}
+			}
+		}
+	}
+	idx := uint32(0)
+	for nodes[idx].property >= 0 {
+		nd := &nodes[idx]
+		if props[nd.property] > nd.value {
+			idx = nd.left
+		} else {
+			idx = nd.right
+		}
+	}
+	ln := &nodes[idx]
+	var u uint32
+	var err error
+	switch mode {
+	case 0:
+		u, err = fr.readUintANSNoLZ(int(ln.ctx))
+	case 1:
+		u, err = fr.readUintANSLZ(int(ln.ctx))
+	case 2:
+		u, err = fr.readUintPrefixNoLZ(int(ln.ctx))
+	default:
+		u, err = fr.readUintPrefixLZ(int(ln.ctx))
+	}
+	if err != nil {
+		return err
+	}
+	diff := int64(unpackSigned(u))*int64(ln.multiplier) + int64(ln.offset)
+	predVal := modPredict(ln.predictor, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
+	val := int32(diff + predVal)
+	data[rowOff+x] = val
+	if wst != nil {
+		wst.update(x, int64(val))
+	}
+	return nil
+}
+
+// decodeModularInnerWPRow 无闭包零边界分支解码启用WP且无前序参考通道的内区扫描行
+// 入参: curRow 当前行切片, prevRow 上一行切片, prev2Row 上两行切片, xStart 内区起始横坐标, xEnd 内区结束横坐标, nodes 局部MA子树, props 属性数组, wst 加权预测器状态, fr 寄存器化熵读取器, propMask 属性掩码, mode 熵解码特化模式, needNEE 是否需读取右上两列, needWW 是否需读取左两列, prevProp9 上一像素属性9初值
+// 返回: int64 行尾更新后的属性9值, error 熵解码错误
+func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int, nodes []maNode, props []int32, wst *wpState, fr *entropyFastReader, propMask uint32, mode int, needNEE, needWW bool, prevProp9 int64) (int64, error) {
+	needProp3 := (propMask & (1 << 3)) != 0
+	needProp4 := (propMask & (1 << 4)) != 0
+	needProp5 := (propMask & (1 << 5)) != 0
+	needProp6 := (propMask & (1 << 6)) != 0
+	needProp7 := (propMask & (1 << 7)) != 0
+	needProp8 := (propMask & (1 << 8)) != 0
+	needProp9 := (propMask & (1 << 9)) != 0
+	needProp89 := needProp8 || needProp9
+	needProp10 := (propMask & (1 << 10)) != 0
+	needProp11 := (propMask & (1 << 11)) != 0
+	needProp12 := (propMask & (1 << 12)) != 0
+	needProp13 := (propMask & (1 << 13)) != 0
+	needProp14 := (propMask & (1 << 14)) != 0
+	needProp15 := (propMask & (1 << 15)) != 0
+	_ = curRow[xEnd-1]
+	_ = prevRow[xEnd]
+	_ = prev2Row[xEnd-1]
+	wpCur := wst.rows[wst.curOff:]
+	wpPrev := wst.rows[wst.prevOff:]
+	_ = wpCur[xEnd+1]
+	_ = wpPrev[xEnd+2]
+	for x := xStart; x < xEnd; x++ {
+		wv := int64(curRow[x-1])
+		nv := int64(prevRow[x])
+		nwv := int64(prevRow[x-1])
+		nev := int64(prevRow[x+1])
+		nnv := int64(prev2Row[x])
+		var neev, wwv int64
+		if needNEE {
+			neev = int64(prevRow[x+2])
+		}
+		if needWW {
+			wwv = int64(curRow[x-2])
+		}
+		xi := x + 2
+		cW := &wpCur[xi-1]
+		cWW := &wpCur[xi-2]
+		pN := &wpPrev[xi]
+		pNW := &wpPrev[xi-1]
+		pNE := &wpPrev[xi+1]
+		es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
+		es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
+		es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
+		es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
+		wpPred, maxErr := wst.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+		if needProp3 {
+			props[3] = int32(x)
+		}
+		if needProp15 {
+			props[15] = maxErr
+		}
+		if needProp4 {
+			props[4] = absInt32Safe(nv)
+		}
+		if needProp5 {
+			props[5] = absInt32Safe(wv)
+		}
+		if needProp6 {
+			props[6] = int32(nv)
+		}
+		if needProp7 {
+			props[7] = int32(wv)
+		}
+		if needProp89 {
+			curProp9 := wv + nv - nwv
+			if needProp8 {
+				props[8] = int32(wv - prevProp9)
+			}
+			if needProp9 {
+				props[9] = int32(curProp9)
+			}
+			prevProp9 = curProp9
+		}
+		if needProp10 {
+			props[10] = int32(wv - nwv)
+		}
+		if needProp11 {
+			props[11] = int32(nwv - nv)
+		}
+		if needProp12 {
+			props[12] = int32(nv - nev)
+		}
+		if needProp13 {
+			props[13] = int32(nv - nnv)
+		}
+		if needProp14 {
+			props[14] = int32(wv - wwv)
+		}
+		idx := uint32(0)
+		for nodes[idx].property >= 0 {
+			nd := &nodes[idx]
+			if props[nd.property] > nd.value {
+				idx = nd.left
+			} else {
+				idx = nd.right
+			}
+		}
+		ln := &nodes[idx]
+		var u uint32
+		var err error
+		if mode == 2 {
+			u, err = fr.readUintPrefixNoLZ(int(ln.ctx))
+		} else if mode == 0 {
+			u, err = fr.readUintANSNoLZ(int(ln.ctx))
+		} else if mode == 1 {
+			u, err = fr.readUintANSLZ(int(ln.ctx))
+		} else {
+			u, err = fr.readUintPrefixLZ(int(ln.ctx))
+		}
+		if err != nil {
+			return prevProp9, err
+		}
+		diff := int64(unpackSigned(u))*int64(ln.multiplier) + int64(ln.offset)
+		var predVal int64
+		if ln.predictor == 6 {
+			predVal = (wpPred + 3) >> 3
+		} else if ln.predictor == 5 {
+			predVal = clamp64(wv+nv-nwv, min(wv, nv), max(wv, nv))
+		} else {
+			predVal = modPredict(ln.predictor, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
+		}
+		val := int32(diff + predVal)
+		curRow[x] = val
+		v3 := int64(val) << 3
+		dst := &wpCur[xi]
+		dst.err = int32(wpPred - v3)
+		d0 := wst.lastSub[0] - v3
+		if d0 < 0 {
+			d0 = -d0
+		}
+		dst.sub[0] = uint32((d0 + 3) >> 3)
+		d1 := wst.lastSub[1] - v3
+		if d1 < 0 {
+			d1 = -d1
+		}
+		dst.sub[1] = uint32((d1 + 3) >> 3)
+		d2 := wst.lastSub[2] - v3
+		if d2 < 0 {
+			d2 = -d2
+		}
+		dst.sub[2] = uint32((d2 + 3) >> 3)
+		d3 := wst.lastSub[3] - v3
+		if d3 < 0 {
+			d3 = -d3
+		}
+		dst.sub[3] = uint32((d3 + 3) >> 3)
+	}
+	return prevProp9, nil
+}
+
+// decodeModularInnerNoWPRow 无闭包零边界分支解码未启用WP且无前序参考通道的内区扫描行
+// 入参: curRow 当前行切片, prevRow 上一行切片, prev2Row 上两行切片, xStart 内区起始横坐标, xEnd 内区结束横坐标, nodes 局部MA子树, props 属性数组, fr 寄存器化熵读取器, propMask 属性掩码, mode 熵解码特化模式, needNE 是否需读取右上邻, needNN 是否需读取上两行, needNEE 是否需读取右上两列, needWW 是否需读取左两列, prevProp9 上一像素属性9初值
+// 返回: int64 行尾更新后的属性9值, error 熵解码错误
+func decodeModularInnerNoWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int, nodes []maNode, props []int32, fr *entropyFastReader, propMask uint32, mode int, needNE, needNN, needNEE, needWW bool, prevProp9 int64) (int64, error) {
+	needProp3 := (propMask & (1 << 3)) != 0
+	needProp4 := (propMask & (1 << 4)) != 0
+	needProp5 := (propMask & (1 << 5)) != 0
+	needProp6 := (propMask & (1 << 6)) != 0
+	needProp7 := (propMask & (1 << 7)) != 0
+	needProp8 := (propMask & (1 << 8)) != 0
+	needProp9 := (propMask & (1 << 9)) != 0
+	needProp89 := needProp8 || needProp9
+	needProp10 := (propMask & (1 << 10)) != 0
+	needProp11 := (propMask & (1 << 11)) != 0
+	needProp12 := (propMask & (1 << 12)) != 0
+	needProp13 := (propMask & (1 << 13)) != 0
+	needProp14 := (propMask & (1 << 14)) != 0
+	_ = curRow[xEnd-1]
+	_ = prevRow[xEnd-1]
+	for x := xStart; x < xEnd; x++ {
+		wv := int64(curRow[x-1])
+		nv := int64(prevRow[x])
+		nwv := int64(prevRow[x-1])
+		var nev, nnv, neev, wwv int64
+		if needNE {
+			nev = int64(prevRow[x+1])
+		}
+		if needNN {
+			nnv = int64(prev2Row[x])
+		}
+		if needNEE {
+			neev = int64(prevRow[x+2])
+		}
+		if needWW {
+			wwv = int64(curRow[x-2])
+		}
+		if needProp3 {
+			props[3] = int32(x)
+		}
+		if needProp4 {
+			props[4] = absInt32Safe(nv)
+		}
+		if needProp5 {
+			props[5] = absInt32Safe(wv)
+		}
+		if needProp6 {
+			props[6] = int32(nv)
+		}
+		if needProp7 {
+			props[7] = int32(wv)
+		}
+		if needProp89 {
+			curProp9 := wv + nv - nwv
+			if needProp8 {
+				props[8] = int32(wv - prevProp9)
+			}
+			if needProp9 {
+				props[9] = int32(curProp9)
+			}
+			prevProp9 = curProp9
+		}
+		if needProp10 {
+			props[10] = int32(wv - nwv)
+		}
+		if needProp11 {
+			props[11] = int32(nwv - nv)
+		}
+		if needProp12 {
+			props[12] = int32(nv - nev)
+		}
+		if needProp13 {
+			props[13] = int32(nv - nnv)
+		}
+		if needProp14 {
+			props[14] = int32(wv - wwv)
+		}
+		idx := uint32(0)
+		for nodes[idx].property >= 0 {
+			nd := &nodes[idx]
+			if props[nd.property] > nd.value {
+				idx = nd.left
+			} else {
+				idx = nd.right
+			}
+		}
+		ln := &nodes[idx]
+		var u uint32
+		var err error
+		if mode == 0 {
+			u, err = fr.readUintANSNoLZ(int(ln.ctx))
+		} else if mode == 2 {
+			u, err = fr.readUintPrefixNoLZ(int(ln.ctx))
+		} else if mode == 1 {
+			u, err = fr.readUintANSLZ(int(ln.ctx))
+		} else {
+			u, err = fr.readUintPrefixLZ(int(ln.ctx))
+		}
+		if err != nil {
+			return prevProp9, err
+		}
+		diff := int64(unpackSigned(u))*int64(ln.multiplier) + int64(ln.offset)
+		var predVal int64
+		if ln.predictor == 5 {
+			predVal = clamp64(wv+nv-nwv, min(wv, nv), max(wv, nv))
+		} else if ln.predictor == 0 {
+			predVal = 0
+		} else {
+			predVal = modPredict(ln.predictor, wv, nv, nwv, nev, nnv, neev, wwv, 0)
+		}
+		curRow[x] = int32(diff + predVal)
+	}
+	return prevProp9, nil
+}
+
+// decodeModularChannel 使用元自适应决策树、属性掩码静态裁剪、三段零分支内区与寄存器化熵解码逐像素解码单个Modular通道
 // 入参: br 源位读取器, mi 所属Modular图像, chIdx 目标通道索引, tree 元自适应决策树, streamIdx 当前子流索引, wp 加权预测器参数
 // 返回: error 解码错误
 func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTree, streamIdx int, wp wpParams) error {
 	ch := &mi.channels[chIdx]
 	w, h := ch.w, ch.h
 	if ch.data == nil {
-		ch.data = make([]int32, w*h)
+		if mi.usePool {
+			b := getModInt32Buf(w * h)
+			mi.poolBufs = append(mi.poolBufs, b)
+			ch.data = b.data
+		} else {
+			ch.data = make([]int32, w*h)
+		}
 	}
 	var nodes []maNode
 	var localUsesWP bool
+	var localUsesPrev bool
 	var localMaxProp int32
+	var propMask uint32
+	var predMask uint16
 	if !tree.hasChOrStreamProp || len(tree.nodes) <= 1 {
 		nodes = tree.nodes
 		localUsesWP = tree.usesWP
+		localUsesPrev = tree.usesPrevRefs
 		localMaxProp = tree.maxProperty
+		propMask = tree.usedPropMask
+		predMask = tree.usedPredMask
 	} else {
-		nodes, localUsesWP, localMaxProp = filterMATree(tree.nodes, int32(chIdx), int32(streamIdx))
+		nodes, localUsesWP, localUsesPrev, localMaxProp, propMask, predMask = filterMATree(tree.nodes, int32(chIdx), int32(streamIdx))
 	}
 	ed := tree.ed
 	if len(nodes) == 1 && nodes[0].property < 0 && nodes[0].predictor != 6 {
-		ln := nodes[0]
-		pred := ln.predictor
-		ctx := int(ln.ctx)
-		mul := int64(ln.multiplier)
-		off := int64(ln.offset)
-		data := ch.data
-		for y := range h {
-			rowOff := y * w
-			for x := range w {
-				u, err := ed.readUint(br, ctx)
-				if err != nil {
-					return err
-				}
-				diff := int64(unpackSigned(u))*mul + off
-				var p int64
-				if pred != 0 {
-					wv, nv, nwv, nev, nnv, neev, wwv := modNeighbors(data, w, x, y)
-					p = modPredict(pred, wv, nv, nwv, nev, nnv, neev, wwv, 0)
-				}
-				data[rowOff+x] = int32(diff + p)
-			}
+		if err := decodeModularSingleLeaf(br, ed, ch.data, w, h, nodes[0]); err != nil {
+			return err
 		}
 		ch.decoded = true
 		return nil
 	}
-	var prevRefs []int
-	if localMaxProp >= 16 {
-		minRef := mi.nbMetaChannels
-		if chIdx < mi.nbMetaChannels {
-			minRef = 0
-		}
-		for j := chIdx - 1; j >= minRef; j-- {
-			pj := &mi.channels[j]
-			if pj.decoded && len(pj.data) >= w*h && pj.w == w && pj.h == h && pj.hshift == ch.hshift && pj.vshift == ch.vshift {
-				prevRefs = append(prevRefs, j)
-			}
+	var prevPlans []prevRefPlan
+	if localUsesPrev {
+		prevPlans = buildPrevRefPlans(mi, chIdx, nodes)
+	}
+	propLen := max(16, int(localMaxProp)+1)
+	if len(prevPlans) > 0 {
+		lastBase := prevPlans[len(prevPlans)-1].propBase + 4
+		if lastBase > propLen {
+			propLen = lastBase
 		}
 	}
-	propLen := max(16+len(prevRefs)*4, int(localMaxProp)+1)
-	props := make([]int32, propLen)
+	var propsBuf [64]int32
+	var props []int32
+	if propLen <= len(propsBuf) {
+		props = propsBuf[:propLen]
+	} else {
+		props = make([]int32, propLen)
+	}
 	var wst *wpState
 	if localUsesWP {
-		wst = newWPState(wp, w)
+		wst = getWPState(wp, w)
+		defer putWPState(wst)
+	}
+	var fr entropyFastReader
+	if err := fr.init(ed, br); err != nil {
+		return err
+	}
+	defer fr.sync()
+	mode := 0
+	if ed.usePrefix {
+		mode |= 2
+	}
+	if ed.lz77.enabled {
+		mode |= 1
+	}
+	needProp2 := (propMask & (1 << 2)) != 0
+	needWW := (propMask&(1<<14)) != 0 || (predMask&((1<<9)|(1<<13))) != 0
+	needNEE := (predMask & (1 << 13)) != 0
+	needNN := (propMask&(1<<13)) != 0 || (predMask&(1<<13)) != 0 || localUsesWP
+	needNE := (propMask&(1<<12)) != 0 || (predMask&((1<<7)|(1<<12)|(1<<13))) != 0 || localUsesWP
+	xInStart := 1
+	xInEnd := w - 1
+	yInStart := 1
+	if localUsesWP || needWW {
+		xInStart = 2
+	}
+	if needNEE {
+		xInEnd = w - 2
+	}
+	if needNN {
+		yInStart = 2
 	}
 	data := ch.data
+	noPrev := len(prevPlans) == 0
 	for y := range h {
 		if wst != nil && y > 0 {
 			wst.nextRow()
 		}
-		props[2] = int32(y)
-		rowOff := y * w
-		curRow := data[rowOff : rowOff+w]
-		var prevRow, prev2Row []int32
-		if y > 0 {
-			prevRow = data[rowOff-w : rowOff]
+		if needProp2 {
+			props[2] = int32(y)
 		}
+		rowOff := y * w
+		var prevProp9 int64
+		if y < yInStart || xInStart >= xInEnd {
+			for x := range w {
+				wv, nv, nwv, nev, nnv, neev, wwv := modNeighbors(data, w, x, y)
+				if err := decodeModularPixelSlow(data, w, x, y, rowOff, wv, nv, nwv, nev, nnv, neev, wwv, false, nodes, prevPlans, props, wst, &fr, propMask, mode, &prevProp9); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		curRow := data[rowOff : rowOff+w]
+		prevRow := data[rowOff-w : rowOff]
+		var prev2Row []int32
 		if y > 1 {
 			prev2Row = data[rowOff-2*w : rowOff-w]
 		}
-		var prevProp9 int64
-		for x := range w {
-			props[3] = int32(x)
-			var wv, nv, nwv, nev, nnv, neev, wwv int64
-			if y >= 2 && x >= 2 && x+2 < w {
-				wv = int64(curRow[x-1])
-				wwv = int64(curRow[x-2])
-				nv = int64(prevRow[x])
-				nwv = int64(prevRow[x-1])
-				nev = int64(prevRow[x+1])
-				neev = int64(prevRow[x+2])
-				nnv = int64(prev2Row[x])
-			} else {
-				wv, nv, nwv, nev, nnv, neev, wwv = modNeighbors(data, w, x, y)
+		for x := range xInStart {
+			wv, nv, nwv, nev, nnv, neev, wwv := modNeighbors(data, w, x, y)
+			if err := decodeModularPixelSlow(data, w, x, y, rowOff, wv, nv, nwv, nev, nnv, neev, wwv, false, nodes, prevPlans, props, wst, &fr, propMask, mode, &prevProp9); err != nil {
+				return err
 			}
-			var wpPred int64
-			var maxErr int32
+		}
+		if noPrev {
+			var err error
 			if wst != nil {
-				wpPred, maxErr = wst.predict(x, y, wv, nv, nwv, nev, nnv)
-			}
-			curProp9 := wv + nv - nwv
-			props[4] = absInt32Safe(nv)
-			props[5] = absInt32Safe(wv)
-			props[6] = int32(nv)
-			props[7] = int32(wv)
-			if x > 0 {
-				props[8] = int32(wv - prevProp9)
+				prevProp9, err = decodeModularInnerWPRow(curRow, prevRow, prev2Row, xInStart, xInEnd, nodes, props, wst, &fr, propMask, mode, needNEE, needWW, prevProp9)
 			} else {
-				props[8] = int32(wv)
+				prevProp9, err = decodeModularInnerNoWPRow(curRow, prevRow, prev2Row, xInStart, xInEnd, nodes, props, &fr, propMask, mode, needNE, needNN, needNEE, needWW, prevProp9)
 			}
-			props[9] = int32(curProp9)
-			props[10] = int32(wv - nwv)
-			props[11] = int32(nwv - nv)
-			props[12] = int32(nv - nev)
-			props[13] = int32(nv - nnv)
-			props[14] = int32(wv - wwv)
-			props[15] = maxErr
-			prevProp9 = curProp9
-			if len(prevRefs) > 0 {
-				k := 16
-				for _, j := range prevRefs {
-					pd := mi.channels[j].data
-					rC := int64(pd[rowOff+x])
-					var rW, rN, rNW int64
-					if x > 0 {
-						rW = int64(pd[rowOff+x-1])
-					}
-					if y > 0 {
-						rN = int64(pd[(y-1)*w+x])
-					} else {
-						rN = rW
-					}
-					if x > 0 && y > 0 {
-						rNW = int64(pd[(y-1)*w+x-1])
-					} else {
-						rNW = rW
-					}
-					rG := clamp64(rW+rN-rNW, min(rW, rN), max(rW, rN))
-					props[k] = absInt32Safe(rC)
-					props[k+1] = int32(rC)
-					props[k+2] = absInt32Safe(rC - rG)
-					props[k+3] = int32(rC - rG)
-					k += 4
-				}
-			}
-			idx := uint32(0)
-			for nodes[idx].property >= 0 {
-				nd := &nodes[idx]
-				if props[nd.property] > nd.value {
-					idx = nd.left
-				} else {
-					idx = nd.right
-				}
-			}
-			ln := &nodes[idx]
-			u, err := ed.readUint(br, int(ln.ctx))
 			if err != nil {
 				return err
 			}
-			diff := int64(unpackSigned(u))*int64(ln.multiplier) + int64(ln.offset)
-			predVal := modPredict(ln.predictor, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
-			val := int32(diff + predVal)
-			data[rowOff+x] = val
-			if wst != nil {
-				wst.update(x, int64(val))
+		} else {
+			for x := xInStart; x < xInEnd; x++ {
+				wv := int64(curRow[x-1])
+				nv := int64(prevRow[x])
+				nwv := int64(prevRow[x-1])
+				var nev, nnv, neev, wwv int64
+				if needNE {
+					nev = int64(prevRow[x+1])
+				}
+				if needNN {
+					nnv = int64(prev2Row[x])
+				}
+				if needNEE {
+					neev = int64(prevRow[x+2])
+				}
+				if needWW {
+					wwv = int64(curRow[x-2])
+				}
+				if err := decodeModularPixelSlow(data, w, x, y, rowOff, wv, nv, nwv, nev, nnv, neev, wwv, true, nodes, prevPlans, props, wst, &fr, propMask, mode, &prevProp9); err != nil {
+					return err
+				}
+			}
+		}
+		for x := xInEnd; x < w; x++ {
+			wv, nv, nwv, nev, nnv, neev, wwv := modNeighbors(data, w, x, y)
+			if err := decodeModularPixelSlow(data, w, x, y, rowOff, wv, nv, nwv, nev, nnv, neev, wwv, false, nodes, prevPlans, props, wst, &fr, propMask, mode, &prevProp9); err != nil {
+				return err
 			}
 		}
 	}
@@ -1248,6 +2099,7 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 			if err != nil {
 				return err
 			}
+			defer tree.ed.release()
 		}
 		if tree == nil {
 			return formatErr("modular", "use_global_tree without global tree")
@@ -1257,8 +2109,11 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 			nodes:             tree.nodes,
 			ed:                ed,
 			usesWP:            tree.usesWP,
+			usesPrevRefs:      tree.usesPrevRefs,
 			hasChOrStreamProp: tree.hasChOrStreamProp,
 			maxProperty:       tree.maxProperty,
+			usedPropMask:      tree.usedPropMask,
+			usedPredMask:      tree.usedPredMask,
 		}
 		for _, i := range toDecode {
 			if err := decodeModularChannel(br, mi, i, localTree, streamIdx, wp); err != nil {
@@ -1401,7 +2256,7 @@ func canApplyInverseTransformsReduced(mi *modularImage, minShift int, needEqualC
 	return true
 }
 
-// inverseRCT 对Modular图像中的连续三个通道执行可逆颜色逆变换与通道置换
+// inverseRCT 对Modular图像中的连续三个通道执行可逆颜色逆变换与通道置换，外提变换类型与置换映射以消除热循环分支
 // 入参: mi 目标Modular图像, tr RCT变换参数
 // 返回: error 通道越界或长度不匹配错误
 func inverseRCT(mi *modularImage, tr *modularTransform) error {
@@ -1415,40 +2270,69 @@ func inverseRCT(mi *modularImage, tr *modularTransform) error {
 	if len(c1) != n || len(c2) != n {
 		return formatErr("modular", "inverse RCT channel length mismatch")
 	}
+	if n == 0 || tr.rctType == 0 {
+		return nil
+	}
 	perm := tr.rctType / 7
 	typ := tr.rctType % 7
 	i0 := perm % 3
 	i1 := (perm + 1 + perm/3) % 3
 	i2 := (perm + 2 - perm/3) % 3
-	for i := range n {
-		a := int64(c0[i])
-		b := int64(c1[i])
-		c := int64(c2[i])
-		var d, e, f int64
-		if typ == 6 {
-			tmp := a - (c >> 1)
-			e = c + tmp
-			f = tmp - (b >> 1)
-			d = f + b
-		} else {
-			if typ&1 != 0 {
-				c += a
-			}
-			switch typ >> 1 {
-			case 1:
-				b += a
-			case 2:
-				b += (a + c) >> 1
-			}
-			d, e, f = a, b, c
+	ch := [3][]int32{c0, c1, c2}
+	o0, o1, o2 := ch[i0], ch[i1], ch[i2]
+	_ = c0[n-1]
+	_ = c1[n-1]
+	_ = c2[n-1]
+	_ = o0[n-1]
+	_ = o1[n-1]
+	_ = o2[n-1]
+	switch typ {
+	case 0:
+		for i := range n {
+			a, b, c := c0[i], c1[i], c2[i]
+			o0[i], o1[i], o2[i] = a, b, c
 		}
-		var v [3]int32
-		v[i0] = int32(d)
-		v[i1] = int32(e)
-		v[i2] = int32(f)
-		c0[i] = v[0]
-		c1[i] = v[1]
-		c2[i] = v[2]
+	case 1:
+		for i := range n {
+			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
+			c += a
+			o0[i], o1[i], o2[i] = int32(a), int32(b), int32(c)
+		}
+	case 2:
+		for i := range n {
+			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
+			b += a
+			o0[i], o1[i], o2[i] = int32(a), int32(b), int32(c)
+		}
+	case 3:
+		for i := range n {
+			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
+			c += a
+			b += a
+			o0[i], o1[i], o2[i] = int32(a), int32(b), int32(c)
+		}
+	case 4:
+		for i := range n {
+			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
+			b += (a + c) >> 1
+			o0[i], o1[i], o2[i] = int32(a), int32(b), int32(c)
+		}
+	case 5:
+		for i := range n {
+			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
+			c += a
+			b += (a + c) >> 1
+			o0[i], o1[i], o2[i] = int32(a), int32(b), int32(c)
+		}
+	case 6:
+		for i := range n {
+			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
+			tmp := a - (c >> 1)
+			e := c + tmp
+			f := tmp - (b >> 1)
+			d := f + b
+			o0[i], o1[i], o2[i] = int32(d), int32(e), int32(f)
+		}
 	}
 	return nil
 }
@@ -1487,7 +2371,7 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 		d := make([]int32, w*h)
 		var wst *wpState
 		if tr.dPred == 6 {
-			wst = newWPState(mi.wp, w)
+			wst = getWPState(mi.wp, w)
 		}
 		palRow := paletteCh.data[c*paletteCh.w : (c+1)*paletteCh.w]
 		for y := range h {
@@ -1549,6 +2433,9 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 				}
 			}
 		}
+		if wst != nil {
+			putWPState(wst)
+		}
 		expanded[c] = modularChannel{w: w, h: h, hshift: src.hshift, vshift: src.vshift, decoded: true, data: d}
 	}
 	next := make([]modularChannel, 0, len(mi.channels)-2+tr.numC)
@@ -1560,12 +2447,20 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 	return nil
 }
 
-// squeezeTendency 根据相邻三个样本的单调趋势计算Squeeze小波预测斜率修正量
+// div12U64 使用定点数魔数乘法精确计算无符号64位整数除以12的商，覆盖[0,2^63)全值域
+// 入参: u 非负被除数（小于2^63）
+// 返回: uint64 与u/12逐位等价的整数商
+func div12U64(u uint64) uint64 {
+	hi, _ := bits.Mul64(u, 0xaaaaaaaaaaaaaaab)
+	return hi >> 3
+}
+
+// squeezeTendency 使用覆盖全int32值域的定点数魔数乘法计算Squeeze小波单调趋势预测修正量
 // 入参: a 前一位置样本, b 当前均值样本, c 下一位置均值样本
 // 返回: int64 趋势修正值
 func squeezeTendency(a, b, c int64) int64 {
 	if a >= b && b >= c {
-		x := (4*a - 3*c - b + 6) / 12
+		x := int64(div12U64(uint64(4*a - 3*c - b + 6)))
 		if x-(x&1) > 2*(a-b) {
 			x = 2*(a-b) + 1
 		}
@@ -1575,7 +2470,7 @@ func squeezeTendency(a, b, c int64) int64 {
 		return x
 	}
 	if a <= b && b <= c {
-		x := (4*a - 3*c - b - 6) / 12
+		x := -int64(div12U64(uint64(3*c + b - 4*a + 6)))
 		if x+(x&1) < 2*(a-b) {
 			x = 2*(a-b) - 1
 		}
@@ -1587,35 +2482,59 @@ func squeezeTendency(a, b, c int64) int64 {
 	return 0
 }
 
-// horizISqueeze 将水平均值通道与残差通道合成为水平方向两倍宽度的原始通道
-// 入参: in1 低频均值通道, in2 水平高频残差通道
+// horizISqueezeInto 将水平均值通道与残差通道合成为水平方向两倍宽度的原始通道并写入预分配目标缓冲
+// 入参: in1 低频均值通道, in2 水平高频残差通道, out 预分配目标像素切片
 // 返回: modularChannel 逆变换还原后的通道
-func horizISqueeze(in1, in2 modularChannel) modularChannel {
+func horizISqueezeInto(in1, in2 modularChannel, out []int32) modularChannel {
 	w1, w2, h := in1.w, in2.w, in1.h
 	outW := w1 + w2
-	out := make([]int32, outW*h)
 	for y := range h {
 		r1 := in1.data[y*w1 : (y+1)*w1]
 		r2 := in2.data[y*w2 : (y+1)*w2]
 		ro := out[y*outW : (y+1)*outW]
-		for x := range w2 {
-			avg := int64(r1[x])
-			residu := int64(r2[x])
+		if w2 > 0 {
+			_ = r1[w1-1]
+			_ = r2[w2-1]
+			_ = ro[outW-1]
+			avg := int64(r1[0])
+			residu := int64(r2[0])
 			nextAvg := avg
-			if x+1 < w1 {
-				nextAvg = int64(r1[x+1])
+			if w1 > 1 {
+				nextAvg = int64(r1[1])
 			}
-			left := avg
-			if x > 0 {
-				left = int64(ro[(x<<1)-1])
-			}
-			diff := residu + squeezeTendency(left, avg, nextAvg)
+			diff := residu + squeezeTendency(avg, avg, nextAvg)
 			first := avg + diff/2
-			ro[2*x] = int32(first)
-			ro[2*x+1] = int32(first - diff)
+			second := first - diff
+			ro[0] = int32(first)
+			ro[1] = int32(second)
+			left := second
+			for x := 1; x < w2-1; x++ {
+				avg = int64(r1[x])
+				residu = int64(r2[x])
+				nextAvg = int64(r1[x+1])
+				diff = residu + squeezeTendency(left, avg, nextAvg)
+				first = avg + diff/2
+				second = first - diff
+				ro[x<<1] = int32(first)
+				ro[(x<<1)+1] = int32(second)
+				left = second
+			}
+			if w2 > 1 {
+				last := w2 - 1
+				avg = int64(r1[last])
+				residu = int64(r2[last])
+				nextAvg = avg
+				if w1 > w2 {
+					nextAvg = int64(r1[w2])
+				}
+				diff = residu + squeezeTendency(left, avg, nextAvg)
+				first = avg + diff/2
+				ro[last<<1] = int32(first)
+				ro[(last<<1)+1] = int32(first - diff)
+			}
 		}
 		if w1 > w2 {
-			ro[2*w2] = r1[w2]
+			ro[w2<<1] = r1[w2]
 		}
 	}
 	hs := in1.hshift
@@ -1625,41 +2544,92 @@ func horizISqueeze(in1, in2 modularChannel) modularChannel {
 	return modularChannel{w: outW, h: h, hshift: hs, vshift: in1.vshift, decoded: true, data: out}
 }
 
-// vertISqueeze 将垂直均值通道与残差通道合成为垂直方向两倍高度的原始通道
-// 入参: in1 低频均值通道, in2 垂直高频残差通道
+// vertISqueezeInto 将垂直均值通道与残差通道合成为垂直方向两倍高度的原始通道并写入预分配目标缓冲
+// 入参: in1 低频均值通道, in2 垂直高频残差通道, out 预分配目标像素切片
 // 返回: modularChannel 逆变换还原后的通道
-func vertISqueeze(in1, in2 modularChannel) modularChannel {
+func vertISqueezeInto(in1, in2 modularChannel, out []int32) modularChannel {
 	w, h1, h2 := in1.w, in1.h, in2.h
 	outH := h1 + h2
-	out := make([]int32, w*outH)
-	for y := range h2 {
-		r1 := in1.data[y*w : (y+1)*w]
-		r2 := in2.data[y*w : (y+1)*w]
-		ro0 := out[(2*y)*w : (2*y+1)*w]
-		ro1 := out[(2*y+1)*w : (2*y+2)*w]
-		var r1Next []int32
-		if y+1 < h1 {
-			r1Next = in1.data[(y+1)*w : (y+2)*w]
-		}
-		var roTop []int32
-		if y > 0 {
-			roTop = out[(2*y-1)*w : (2*y)*w]
-		}
-		for x := range w {
-			avg := int64(r1[x])
-			residu := int64(r2[x])
-			nextAvg := avg
-			if r1Next != nil {
-				nextAvg = int64(r1Next[x])
+	if w > 0 && h2 > 0 {
+		r1 := in1.data[:w]
+		r2 := in2.data[:w]
+		ro0 := out[:w]
+		ro1 := out[w : 2*w]
+		_ = r1[w-1]
+		_ = r2[w-1]
+		_ = ro0[w-1]
+		_ = ro1[w-1]
+		if h1 > 1 {
+			r1Next := in1.data[w : 2*w]
+			_ = r1Next[w-1]
+			for x := range w {
+				avg := int64(r1[x])
+				diff := int64(r2[x]) + squeezeTendency(avg, avg, int64(r1Next[x]))
+				first := avg + diff/2
+				ro0[x] = int32(first)
+				ro1[x] = int32(first - diff)
 			}
-			top := avg
-			if roTop != nil {
-				top = int64(roTop[x])
+		} else {
+			for x := range w {
+				avg := int64(r1[x])
+				diff := int64(r2[x])
+				first := avg + diff/2
+				ro0[x] = int32(first)
+				ro1[x] = int32(first - diff)
 			}
-			diff := residu + squeezeTendency(top, avg, nextAvg)
-			first := avg + diff/2
-			ro0[x] = int32(first)
-			ro1[x] = int32(first - diff)
+		}
+		for y := 1; y < h2-1; y++ {
+			r1 = in1.data[y*w : (y+1)*w]
+			r2 = in2.data[y*w : (y+1)*w]
+			r1Next := in1.data[(y+1)*w : (y+2)*w]
+			roTop := out[(2*y-1)*w : (2*y)*w]
+			ro0 = out[(2*y)*w : (2*y+1)*w]
+			ro1 = out[(2*y+1)*w : (2*y+2)*w]
+			_ = r1[w-1]
+			_ = r2[w-1]
+			_ = r1Next[w-1]
+			_ = roTop[w-1]
+			_ = ro0[w-1]
+			_ = ro1[w-1]
+			for x := range w {
+				avg := int64(r1[x])
+				diff := int64(r2[x]) + squeezeTendency(int64(roTop[x]), avg, int64(r1Next[x]))
+				first := avg + diff/2
+				ro0[x] = int32(first)
+				ro1[x] = int32(first - diff)
+			}
+		}
+		if h2 > 1 {
+			last := h2 - 1
+			r1 = in1.data[last*w : (last+1)*w]
+			r2 = in2.data[last*w : (last+1)*w]
+			roTop := out[(2*last-1)*w : (2*last)*w]
+			ro0 = out[(2*last)*w : (2*last+1)*w]
+			ro1 = out[(2*last+1)*w : (2*last+2)*w]
+			_ = r1[w-1]
+			_ = r2[w-1]
+			_ = roTop[w-1]
+			_ = ro0[w-1]
+			_ = ro1[w-1]
+			if h1 > h2 {
+				r1Next := in1.data[h2*w : (h2+1)*w]
+				_ = r1Next[w-1]
+				for x := range w {
+					avg := int64(r1[x])
+					diff := int64(r2[x]) + squeezeTendency(int64(roTop[x]), avg, int64(r1Next[x]))
+					first := avg + diff/2
+					ro0[x] = int32(first)
+					ro1[x] = int32(first - diff)
+				}
+			} else {
+				for x := range w {
+					avg := int64(r1[x])
+					diff := int64(r2[x]) + squeezeTendency(int64(roTop[x]), avg, avg)
+					first := avg + diff/2
+					ro0[x] = int32(first)
+					ro1[x] = int32(first - diff)
+				}
+			}
 		}
 	}
 	if h1 > h2 {
@@ -1672,10 +2642,69 @@ func vertISqueeze(in1, in2 modularChannel) modularChannel {
 	return modularChannel{w: w, h: outH, hshift: in1.hshift, vshift: vs, decoded: true, data: out}
 }
 
-// inverseSqueezeReduced 按逆序执行Squeeze水平与垂直逆变换，minShift大于0时在通道达到目标缩减层级后丢弃剩余高频残差直接保留低分辨率网格
+// inverseSqueezeReduced 按逆序执行Squeeze水平与垂直逆变换，通过双缓冲Ping-Pong池复用消除全部中间级大内存分配
 // 入参: mi 目标Modular图像, tr Squeeze变换参数, minShift 目标最小缩减移位（0表示完整逆变换）
 // 返回: error 通道索引越界或尺寸不匹配错误
 func inverseSqueezeReduced(mi *modularImage, tr *modularTransform, minShift int) error {
+	initN := len(mi.channels)
+	simIDs := make([]int, initN)
+	simHS := make([]int, initN)
+	simVS := make([]int, initN)
+	lastSeq := make([]int, initN)
+	for idx := range initN {
+		simIDs[idx] = idx
+		simHS[idx] = mi.channels[idx].hshift
+		simVS[idx] = mi.channels[idx].vshift
+		lastSeq[idx] = -1
+	}
+	seq := 0
+	for i := len(tr.sp) - 1; i >= 0; i-- {
+		p := tr.sp[i]
+		begin := p.beginC
+		end := begin + p.numC - 1
+		r := len(simIDs) + begin - end - 1
+		if p.inPlace {
+			r = end + 1
+		}
+		for c := begin; c <= end; c++ {
+			if c < 0 || c >= len(simIDs) || r < 0 || r >= len(simIDs) || c == r {
+				return formatErr("modular", "inverse squeeze index out of bounds")
+			}
+			skipStep := false
+			if minShift > 0 {
+				if p.horizontal && simHS[c] <= minShift {
+					skipStep = true
+				} else if !p.horizontal && simVS[c] <= minShift {
+					skipStep = true
+				}
+			}
+			if !skipStep {
+				lastSeq[simIDs[c]] = seq
+				if p.horizontal && simHS[c] > 0 {
+					simHS[c]--
+				} else if !p.horizontal && simVS[c] > 0 {
+					simVS[c]--
+				}
+			}
+			simIDs = append(simIDs[:r], simIDs[r+1:]...)
+			simHS = append(simHS[:r], simHS[r+1:]...)
+			simVS = append(simVS[:r], simVS[r+1:]...)
+			seq++
+		}
+	}
+	curIDs := make([]int, initN)
+	poolTags := make([]*int32Buf, initN)
+	for idx := range initN {
+		curIDs[idx] = idx
+	}
+	defer func() {
+		for _, b := range poolTags {
+			if b != nil {
+				putModInt32Buf(b)
+			}
+		}
+	}()
+	stepSeq := 0
 	for i := len(tr.sp) - 1; i >= 0; i-- {
 		p := tr.sp[i]
 		begin := p.beginC
@@ -1698,23 +2727,51 @@ func inverseSqueezeReduced(mi *modularImage, tr *modularTransform, minShift int)
 					skipStep = true
 				}
 			}
+			oldPoolC := poolTags[c]
+			oldPoolR := poolTags[r]
 			if !skipStep {
 				if len(in1.data) < in1.w*in1.h || len(in2.data) < in2.w*in2.h {
 					return formatErr("modular", "inverse squeeze channel data truncated")
 				}
+				isFinal := stepSeq == lastSeq[curIDs[c]]
 				if p.horizontal {
 					if in1.h != in2.h || in1.w < in2.w || in1.w-in2.w > 1 {
 						return formatErr("modular", "inverse horizontal squeeze dimensions mismatch")
 					}
-					mi.channels[c] = horizISqueeze(in1, in2)
+					outN := (in1.w + in2.w) * in1.h
+					if isFinal {
+						mi.channels[c] = horizISqueezeInto(in1, in2, make([]int32, outN))
+						poolTags[c] = nil
+					} else {
+						ob := getModInt32Buf(outN)
+						mi.channels[c] = horizISqueezeInto(in1, in2, ob.data)
+						poolTags[c] = ob
+					}
 				} else {
 					if in1.w != in2.w || in1.h < in2.h || in1.h-in2.h > 1 {
 						return formatErr("modular", "inverse vertical squeeze dimensions mismatch")
 					}
-					mi.channels[c] = vertISqueeze(in1, in2)
+					outN := in1.w * (in1.h + in2.h)
+					if isFinal {
+						mi.channels[c] = vertISqueezeInto(in1, in2, make([]int32, outN))
+						poolTags[c] = nil
+					} else {
+						ob := getModInt32Buf(outN)
+						mi.channels[c] = vertISqueezeInto(in1, in2, ob.data)
+						poolTags[c] = ob
+					}
+				}
+				if oldPoolC != nil {
+					putModInt32Buf(oldPoolC)
 				}
 			}
+			if oldPoolR != nil {
+				putModInt32Buf(oldPoolR)
+			}
 			mi.channels = append(mi.channels[:r], mi.channels[r+1:]...)
+			curIDs = append(curIDs[:r], curIDs[r+1:]...)
+			poolTags = append(poolTags[:r], poolTags[r+1:]...)
+			stepSeq++
 		}
 	}
 	mi.nbMetaChannels = tr.prevNbMeta
@@ -1801,7 +2858,8 @@ func decodeModularLFGroup(br *bitReader, gmod *modularImage, globalTree *maTree,
 	if len(subChans) == 0 {
 		return nil
 	}
-	sub := &modularImage{channels: subChans, wp: defaultWPParams(), bitDepth: gmod.bitDepth}
+	sub := &modularImage{channels: subChans, wp: defaultWPParams(), bitDepth: gmod.bitDepth, usePool: true}
+	defer sub.releasePoolBufs()
 	streamIdx := 1 + numLFGroups + lfGroupIdx
 	if err := decodeModularSubstream(br, sub, globalTree, streamIdx, 0, true); err != nil {
 		return err
@@ -1936,7 +2994,8 @@ func decodeModularGroup(br *bitReader, gmod *modularImage, globalTree *maTree, f
 	if len(subChans) == 0 {
 		return nil
 	}
-	sub := &modularImage{channels: subChans, wp: defaultWPParams(), bitDepth: gmod.bitDepth}
+	sub := &modularImage{channels: subChans, wp: defaultWPParams(), bitDepth: gmod.bitDepth, usePool: true}
+	defer sub.releasePoolBufs()
 	streamIdx := 1 + 3*numLFGroups + 17 + numGroups*passIdx + groupIdx
 	if err := decodeModularSubstream(br, sub, globalTree, streamIdx, 0, true); err != nil {
 		return err

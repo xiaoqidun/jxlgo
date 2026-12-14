@@ -44,21 +44,18 @@ func newBitReader(data []byte) *bitReader {
 	return br
 }
 
-// refill 从输入字节切片向位缓存补充字节直至大于56位或耗尽输入
+// refill 从输入字节切片向位缓存补充字节直至至少57位或耗尽输入
 func (br *bitReader) refill() {
-	if br.bits <= 56 && len(br.data)-br.bytePos >= 8 {
-		v := binary.LittleEndian.Uint64(br.data[br.bytePos:])
-		if br.bits == 0 {
-			br.buf = v
-			br.bytePos += 8
-			br.bits = 64
+	if br.overrun == 0 {
+		pos := br.bytePos*8 - br.bits
+		byteIdx := pos >> 3
+		if byteIdx+8 <= len(br.data) {
+			shift := uint(pos & 7)
+			br.buf = binary.LittleEndian.Uint64(br.data[byteIdx:]) >> shift
+			br.bytePos = byteIdx + 8
+			br.bits = 64 - int(shift)
 			return
 		}
-		adv := (64 - br.bits) >> 3
-		br.buf |= (v & ((uint64(1) << (adv << 3)) - 1)) << br.bits
-		br.bytePos += adv
-		br.bits += adv << 3
-		return
 	}
 	for br.bits <= 56 && br.bytePos < len(br.data) {
 		br.buf |= uint64(br.data[br.bytePos]) << br.bits

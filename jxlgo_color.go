@@ -22,32 +22,42 @@ import (
 	"image"
 	"math"
 	"math/bits"
+	"runtime"
 	"sync"
 )
 
 // hlgA等常量定义ITU-R BT.2100 HLG传递函数、ScaledXYB缩放参数及分段多项式幂函数查找表参数
 const (
-	hlgA             = 0.17883277
-	hlgB             = 1.0 - 4.0*hlgA
-	hlgC             = 0.559910729529562
-	scaledXYBOffX    = 0.015386134
-	scaledXYBOffY    = 0.0
-	scaledXYBOffB    = 0.27770459
-	scaledXYBMulX    = 22.995788804
-	scaledXYBMulY    = 1.183000077
-	scaledXYBMulB    = 1.502141333
-	invScaledXYBMulX = 1.0 / scaledXYBMulX
-	invScaledXYBMulY = 1.0 / scaledXYBMulY
-	invScaledXYBMulB = 1.0 / scaledXYBMulB
-	powLUTBits       = 9
-	powLUTSize       = 1 << powLUTBits
-	powLUTMask       = powLUTSize - 1
-	powLUTFracShift  = 52 - powLUTBits
-	powLUTFracMask   = (uint64(1) << powLUTFracShift) - 1
-	powLUTFracScale  = 1.0 / float64(uint64(1)<<powLUTFracShift)
-	powLUTExpMin     = 1023 - 24
-	powLUTExpMax     = 1023 + 39
-	powLUTExpCount   = powLUTExpMax - powLUTExpMin + 1
+	hlgA              = 0.17883277
+	hlgB              = 1.0 - 4.0*hlgA
+	hlgC              = 0.559910729529562
+	scaledXYBOffX     = 0.015386134
+	scaledXYBOffY     = 0.0
+	scaledXYBOffB     = 0.27770459
+	scaledXYBMulX     = 22.995788804
+	scaledXYBMulY     = 1.183000077
+	scaledXYBMulB     = 1.502141333
+	invScaledXYBMulX  = 1.0 / scaledXYBMulX
+	invScaledXYBMulY  = 1.0 / scaledXYBMulY
+	invScaledXYBMulB  = 1.0 / scaledXYBMulB
+	powLUTBits        = 9
+	powLUTSize        = 1 << powLUTBits
+	powLUTMask        = powLUTSize - 1
+	powLUTFracShift   = 52 - powLUTBits
+	powLUTFracMask    = (uint64(1) << powLUTFracShift) - 1
+	powLUTFracScale   = 1.0 / float64(uint64(1)<<powLUTFracShift)
+	powLUTExpMin      = 1023 - 24
+	powLUTExpMax      = 1023 + 39
+	powLUTExpCount    = powLUTExpMax - powLUTExpMin + 1
+	pow32LUTBits      = 8
+	pow32LUTSize      = 1 << pow32LUTBits
+	pow32LUTMask      = pow32LUTSize - 1
+	pow32LUTFracShift = 23 - pow32LUTBits
+	pow32LUTFracMask  = (uint32(1) << pow32LUTFracShift) - 1
+	pow32LUTFracScale = float32(1.0 / float64(uint32(1)<<pow32LUTFracShift))
+	pow32ExpMin       = 127 - 24
+	pow32ExpMax       = 127 + 39
+	pow32ExpCount     = pow32ExpMax - pow32ExpMin + 1
 )
 
 // forwardOpsinMatrix等变量保存预计算的标准色彩变换矩阵与按需懒初始化的传递函数查找表缓存
@@ -87,10 +97,12 @@ var (
 	bt709OETFTab  *powPolyTable
 )
 
-// powPolyTable 保存按IEEE-754指数与尾数分段的512段高精度二次多项式幂函数查找表
+// powPolyTable 保存按IEEE-754指数与尾数分段的双精度与单精度二次多项式幂函数查找表
 type powPolyTable struct {
-	expScale [powLUTExpCount]float64
-	poly     [powLUTSize][3]float64
+	expScale   [powLUTExpCount]float64
+	poly       [powLUTSize][3]float64
+	expScale32 [pow32ExpCount]float32
+	poly32     [pow32LUTSize][3]float32
 }
 
 // mat3 表示按行优先存储的3x3双精度浮点矩阵
@@ -2483,6 +2495,22 @@ func buildPowPolyTable(gamma, mul float64) *powPolyTable {
 		}
 		y0 = y1
 	}
+	for i := range pow32ExpCount {
+		e := pow32ExpMin + i - 127
+		t.expScale32[i] = float32(mul * math.Pow(2.0, float64(e)*gamma))
+	}
+	const step32 = 1.0 / float64(pow32LUTSize)
+	y0 = 1.0
+	for i := range pow32LUTSize {
+		ym := math.Pow(1.0+(float64(i)+0.5)*step32, gamma)
+		y1 := math.Pow(1.0+float64(i+1)*step32, gamma)
+		t.poly32[i] = [3]float32{
+			float32(y0),
+			float32(-3.0*y0 + 4.0*ym - y1),
+			float32(2.0*y0 - 4.0*ym + 2.0*y1),
+		}
+		y0 = y1
+	}
 	return t
 }
 
@@ -2593,102 +2621,195 @@ func linearTo709(x float64) float64 {
 	return 1.099*math.Pow(x, 0.45) - 0.099
 }
 
-// linearToSRGBSlice 批量就地对单精度浮点平面执行IEC 61966-2-1 sRGB光电传递函数转换
-// 入参: plane 待就地转换的线性光浮点切片
-func linearToSRGBSlice(plane []float32) {
-	if len(plane) == 0 {
-		return
-	}
-	tab := getSRGBOETFTable()
+// linearToSRGBRange 对单精度切片区间执行纯32位查表sRGB光电传递函数转换
+// 入参: plane 待就地转换的单精度切片区间, tab 预计算多项式查找表
+func linearToSRGBRange(plane []float32, tab *powPolyTable) {
+	expScale := &tab.expScale32
+	poly := &tab.poly32
 	for i, v := range plane {
-		x := float64(v)
-		neg := x < 0
-		if neg {
-			x = -x
-		}
-		var y float64
+		bits32 := math.Float32bits(v)
+		sign := bits32 & 0x80000000
+		ab := bits32 & 0x7fffffff
+		x := math.Float32frombits(ab)
+		var y float32
 		if x <= 0.0031308 {
 			y = 12.92 * x
 		} else {
-			b := math.Float64bits(x)
-			exp := int(b >> 52)
-			if exp >= powLUTExpMin && exp <= powLUTExpMax {
-				idx := (b >> powLUTFracShift) & powLUTMask
-				frac := float64(b&powLUTFracMask) * powLUTFracScale
-				c := &tab.poly[idx]
-				y = tab.expScale[exp-powLUTExpMin]*((c[2]*frac+c[1])*frac+c[0]) - 0.055
+			exp := int(ab >> 23)
+			if uint(exp-pow32ExpMin) < pow32ExpCount {
+				idx := (ab >> pow32LUTFracShift) & pow32LUTMask
+				frac := float32(ab&pow32LUTFracMask) * pow32LUTFracScale
+				c := &poly[idx]
+				y = expScale[exp-pow32ExpMin]*((c[2]*frac+c[1])*frac+c[0]) - 0.055
 			} else {
-				y = 1.055*math.Pow(x, 1.0/2.4) - 0.055
+				y = float32(1.055*math.Pow(float64(x), 1.0/2.4) - 0.055)
 			}
 		}
-		if neg {
+		if sign != 0 {
 			y = -y
 		}
-		plane[i] = float32(y)
+		plane[i] = y
 	}
 }
 
-// srgbToLinearSlice 批量就地对单精度浮点平面执行sRGB电光传递函数转换
-// 入参: plane 待就地转换的sRGB非线性浮点切片
-func srgbToLinearSlice(plane []float32) {
-	if len(plane) == 0 {
+// linearToSRGBSlice 批量就地对单精度浮点平面执行SIMD加速的IEC 61966-2-1 sRGB光电传递函数转换
+// 入参: plane 待就地转换的线性光浮点切片
+func linearToSRGBSlice(plane []float32) {
+	n := len(plane)
+	if n == 0 {
 		return
 	}
-	tab := getSRGBEOTFTable()
-	const inv1055 = 1.0 / 1.055
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 262144 {
+		args := srgbSliceArgs{plane: &plane[0], n: int64(n)}
+		srgbOETFSliceSIMD(&args)
+		return
+	}
+	if nw > 8 {
+		nw = 8
+	}
+	if maxW := n / 131072; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := w * n / nw
+		e := (w + 1) * n / nw
+		go func(sub []float32) {
+			args := srgbSliceArgs{plane: &sub[0], n: int64(len(sub))}
+			srgbOETFSliceSIMD(&args)
+			wg.Done()
+		}(plane[s:e])
+	}
+	args := srgbSliceArgs{plane: &plane[0], n: int64(n / nw)}
+	srgbOETFSliceSIMD(&args)
+	wg.Wait()
+}
+
+// srgbToLinearRange 对单精度切片区间执行纯32位查表sRGB电光传递函数转换
+// 入参: plane 待就地转换的单精度切片区间, tab 预计算多项式查找表
+func srgbToLinearRange(plane []float32, tab *powPolyTable) {
+	const (
+		inv1292 = float32(1.0 / 12.92)
+		inv1055 = float32(1.0 / 1.055)
+	)
+	expScale := &tab.expScale32
+	poly := &tab.poly32
 	for i, v := range plane {
-		x := float64(v)
-		neg := x < 0
-		if neg {
-			x = -x
-		}
-		var y float64
+		bits32 := math.Float32bits(v)
+		sign := bits32 & 0x80000000
+		ab := bits32 & 0x7fffffff
+		x := math.Float32frombits(ab)
+		var y float32
 		if x <= 0.04045 {
-			y = x / 12.92
+			y = x * inv1292
 		} else {
 			u := (x + 0.055) * inv1055
-			b := math.Float64bits(u)
-			exp := int(b >> 52)
-			if exp >= powLUTExpMin && exp <= powLUTExpMax {
-				idx := (b >> powLUTFracShift) & powLUTMask
-				frac := float64(b&powLUTFracMask) * powLUTFracScale
-				c := &tab.poly[idx]
-				y = tab.expScale[exp-powLUTExpMin] * ((c[2]*frac+c[1])*frac + c[0])
+			ub := math.Float32bits(u)
+			exp := int(ub >> 23)
+			if uint(exp-pow32ExpMin) < pow32ExpCount {
+				idx := (ub >> pow32LUTFracShift) & pow32LUTMask
+				frac := float32(ub&pow32LUTFracMask) * pow32LUTFracScale
+				c := &poly[idx]
+				y = expScale[exp-pow32ExpMin] * ((c[2]*frac+c[1])*frac + c[0])
 			} else {
-				y = math.Pow(u, 2.4)
+				y = float32(math.Pow(float64(u), 2.4))
 			}
 		}
-		if neg {
+		if sign != 0 {
 			y = -y
 		}
-		plane[i] = float32(y)
+		plane[i] = y
 	}
 }
 
-// linearTo709Slice 批量就地对单精度浮点平面执行ITU-R BT.709光电传递函数转换
+// srgbToLinearSlice 批量就地对单精度浮点平面执行SIMD加速的sRGB电光传递函数转换
+// 入参: plane 待就地转换的sRGB非线性浮点切片
+func srgbToLinearSlice(plane []float32) {
+	n := len(plane)
+	if n == 0 {
+		return
+	}
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 262144 {
+		args := srgbSliceArgs{plane: &plane[0], n: int64(n)}
+		srgbEOTFSliceSIMD(&args)
+		return
+	}
+	if nw > 8 {
+		nw = 8
+	}
+	if maxW := n / 131072; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := w * n / nw
+		e := (w + 1) * n / nw
+		go func(sub []float32) {
+			args := srgbSliceArgs{plane: &sub[0], n: int64(len(sub))}
+			srgbEOTFSliceSIMD(&args)
+			wg.Done()
+		}(plane[s:e])
+	}
+	args := srgbSliceArgs{plane: &plane[0], n: int64(n / nw)}
+	srgbEOTFSliceSIMD(&args)
+	wg.Wait()
+}
+
+// linearTo709Range 对单精度切片区间执行纯32位查表ITU-R BT.709光电传递函数转换
+// 入参: plane 待就地转换的单精度切片区间, tab 预计算多项式查找表
+func linearTo709Range(plane []float32, tab *powPolyTable) {
+	expScale := &tab.expScale32
+	poly := &tab.poly32
+	for i, x := range plane {
+		if x < 0.018 {
+			plane[i] = 4.5 * x
+			continue
+		}
+		b := math.Float32bits(x)
+		exp := int((b >> 23) & 0xff)
+		if (b&0x80000000) == 0 && uint(exp-pow32ExpMin) < pow32ExpCount {
+			idx := (b >> pow32LUTFracShift) & pow32LUTMask
+			frac := float32(b&pow32LUTFracMask) * pow32LUTFracScale
+			c := &poly[idx]
+			plane[i] = expScale[exp-pow32ExpMin]*((c[2]*frac+c[1])*frac+c[0]) - 0.099
+		} else {
+			plane[i] = float32(1.099*math.Pow(float64(x), 0.45) - 0.099)
+		}
+	}
+}
+
+// linearTo709Slice 批量就地对单精度浮点平面执行多核ITU-R BT.709光电传递函数转换
 // 入参: plane 待就地转换的线性光浮点切片
 func linearTo709Slice(plane []float32) {
-	if len(plane) == 0 {
+	n := len(plane)
+	if n == 0 {
 		return
 	}
 	tab := getBT709OETFTable()
-	for i, v := range plane {
-		x := float64(v)
-		if x < 0.018 {
-			plane[i] = float32(4.5 * x)
-			continue
-		}
-		b := math.Float64bits(x)
-		exp := int(b >> 52)
-		if exp >= powLUTExpMin && exp <= powLUTExpMax {
-			idx := (b >> powLUTFracShift) & powLUTMask
-			frac := float64(b&powLUTFracMask) * powLUTFracScale
-			c := &tab.poly[idx]
-			plane[i] = float32(tab.expScale[exp-powLUTExpMin]*((c[2]*frac+c[1])*frac+c[0]) - 0.099)
-		} else {
-			plane[i] = float32(1.099*math.Pow(x, 0.45) - 0.099)
-		}
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 {
+		linearTo709Range(plane, tab)
+		return
 	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := w * n / nw
+		e := (w + 1) * n / nw
+		go func(sub []float32) {
+			linearTo709Range(sub, tab)
+			wg.Done()
+		}(plane[s:e])
+	}
+	linearTo709Range(plane[:n/nw], tab)
+	wg.Wait()
 }
 
 // linearToPQ 将相对线性光值按目标亮度经ITU-R BT.2100 PQ逆电光函数转换
@@ -2733,6 +2854,49 @@ func linearToHLGChannel(x float64) float64 {
 		return math.Sqrt(3.0 * x)
 	}
 	return hlgA*math.Log(12.0*x-hlgB) + hlgC
+}
+
+// applyTransferOETFPlane 对单个通道平面就地应用非HLG光电传递函数或伽马编码
+// 入参: plane 待就地转换的单精度平面切片, ce 目标色彩编码配置, it 目标峰值亮度（尼特）
+func applyTransferOETFPlane(plane []float32, ce ColorEncoding, it float64) {
+	if len(plane) == 0 {
+		return
+	}
+	if ce.HaveGamma {
+		gExp := ce.Gamma
+		if gExp <= 0 {
+			return
+		}
+		for i, v := range plane {
+			fv := float64(v)
+			if fv < 0 {
+				plane[i] = float32(-math.Pow(-fv, gExp))
+			} else {
+				plane[i] = float32(math.Pow(fv, gExp))
+			}
+		}
+		return
+	}
+	switch ce.TransferFunction {
+	case TransferSRGB:
+		linearToSRGBSlice(plane)
+	case Transfer709:
+		linearTo709Slice(plane)
+	case TransferPQ:
+		for i, v := range plane {
+			plane[i] = float32(linearToPQ(float64(v), it))
+		}
+	case TransferDCI:
+		const inv26 = 1.0 / 2.6
+		for i, v := range plane {
+			fv := float64(v)
+			if fv < 0 {
+				plane[i] = float32(-math.Pow(-fv, inv26))
+			} else {
+				plane[i] = float32(math.Pow(fv, inv26))
+			}
+		}
+	}
 }
 
 // applyTransferOETF 按色彩编码配置对线性光平面就地应用目标光电传递函数或伽马编码
@@ -2798,83 +2962,82 @@ func applyTransferOETF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 		}
 		return
 	}
-	applyCh := func(plane []float32) {
-		if plane == nil {
-			return
-		}
-		if ce.HaveGamma {
-			gExp := ce.Gamma
-			if gExp <= 0 {
-				return
-			}
-			for i, v := range plane {
-				fv := float64(v)
-				if fv < 0 {
-					plane[i] = float32(-math.Pow(-fv, gExp))
-				} else {
-					plane[i] = float32(math.Pow(fv, gExp))
-				}
-			}
-			return
-		}
-		switch ce.TransferFunction {
-		case TransferSRGB:
-			linearToSRGBSlice(plane)
-		case Transfer709:
-			linearTo709Slice(plane)
-		case TransferPQ:
-			for i, v := range plane {
-				plane[i] = float32(linearToPQ(float64(v), it))
-			}
-		case TransferDCI:
-			const inv26 = 1.0 / 2.6
-			for i, v := range plane {
-				fv := float64(v)
-				if fv < 0 {
-					plane[i] = float32(-math.Pow(-fv, inv26))
-				} else {
-					plane[i] = float32(math.Pow(fv, inv26))
-				}
-			}
-		}
+	if gPlane != nil && bPlane != nil && n >= 16384 && runtime.GOMAXPROCS(0) > 1 {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			applyTransferOETFPlane(gPlane, ce, it)
+			wg.Done()
+		}()
+		go func() {
+			applyTransferOETFPlane(bPlane, ce, it)
+			wg.Done()
+		}()
+		applyTransferOETFPlane(rPlane, ce, it)
+		wg.Wait()
+		return
 	}
-	applyCh(rPlane)
-	applyCh(gPlane)
-	applyCh(bPlane)
+	applyTransferOETFPlane(rPlane, ce, it)
+	applyTransferOETFPlane(gPlane, ce, it)
+	applyTransferOETFPlane(bPlane, ce, it)
 }
 
-// xybToLinearSRGB 使用Opsin逆矩阵将XYB三通道平面就地转换为线性sRGB平面
+// xybToLinearSRGB 使用SIMD与多核分片将XYB三通道平面经Opsin逆矩阵就地转换为线性sRGB平面
 // 入参: xPlane 输入X及输出R平面, yPlane 输入Y及输出G平面, bPlane 输入B及输出B平面, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）
 func xybToLinearSRGB(xPlane, yPlane, bPlane []float32, oim OpsinInverseMatrix, intensityTarget float32) {
+	n := len(xPlane)
+	if n == 0 {
+		return
+	}
 	it := float64(intensityTarget)
 	if it <= 0 {
 		it = 255.0
 	}
 	itScale := 255.0 / it
-	b0 := float64(oim.OpsinBias[0])
-	b1 := float64(oim.OpsinBias[1])
-	b2 := float64(oim.OpsinBias[2])
-	cb0 := math.Cbrt(b0)
-	cb1 := math.Cbrt(b1)
-	cb2 := math.Cbrt(b2)
-	m00, m01, m02 := float64(oim.Matrix[0]), float64(oim.Matrix[1]), float64(oim.Matrix[2])
-	m10, m11, m12 := float64(oim.Matrix[3]), float64(oim.Matrix[4]), float64(oim.Matrix[5])
-	m20, m21, m22 := float64(oim.Matrix[6]), float64(oim.Matrix[7]), float64(oim.Matrix[8])
-	n := len(xPlane)
-	for i := range n {
-		x := float64(xPlane[i])
-		y := float64(yPlane[i])
-		b := float64(bPlane[i])
-		lg := (y + x) - cb0
-		mg := (y - x) - cb1
-		sg := b - cb2
-		lm := (lg*lg*lg + b0) * itScale
-		mm := (mg*mg*mg + b1) * itScale
-		sm := (sg*sg*sg + b2) * itScale
-		xPlane[i] = float32(m00*lm + m01*mm + m02*sm)
-		yPlane[i] = float32(m10*lm + m11*mm + m12*sm)
-		bPlane[i] = float32(m20*lm + m21*mm + m22*sm)
+	base := xybRowArgs{
+		cb: [3]float32{
+			float32(math.Cbrt(float64(oim.OpsinBias[0]))),
+			float32(math.Cbrt(float64(oim.OpsinBias[1]))),
+			float32(math.Cbrt(float64(oim.OpsinBias[2]))),
+		},
+		bias: oim.OpsinBias,
 	}
+	for i := range 9 {
+		base.mat[i] = float32(float64(oim.Matrix[i]) * itScale)
+	}
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 {
+		base.x = &xPlane[0]
+		base.y = &yPlane[0]
+		base.b = &bPlane[0]
+		base.n = int64(n)
+		xybToLinearSRGBSIMD(&base)
+		return
+	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := w * n / nw
+		e := (w + 1) * n / nw
+		args := base
+		args.x = &xPlane[s]
+		args.y = &yPlane[s]
+		args.b = &bPlane[s]
+		args.n = int64(e - s)
+		go func(a xybRowArgs) {
+			xybToLinearSRGBSIMD(&a)
+			wg.Done()
+		}(args)
+	}
+	base.x = &xPlane[0]
+	base.y = &yPlane[0]
+	base.b = &bPlane[0]
+	base.n = int64(n / nw)
+	xybToLinearSRGBSIMD(&base)
+	wg.Wait()
 }
 
 // linearSRGBToXYB 使用指定Opsin逆矩阵的逆阵与偏置将线性sRGB三通道平面正向转换为XYB色彩空间平面
@@ -2946,22 +3109,36 @@ func rgbToYCbCr(rPlane, gPlane, bPlane []float32) (cbPlane, yPlane, crPlane []fl
 	return cbPlane, yPlane, crPlane
 }
 
-// ycbcrToRGB 将JXL内部Cb、Y、Cr平面就地转换为R、G、B平面
+// ycbcrToRGB 使用SIMD与多核分片将JXL内部Cb、Y、Cr平面就地转换为R、G、B平面
 // 入参: cbPlane 输入Cb及输出R平面, yPlane 输入Y及输出G平面, crPlane 输入Cr及输出B平面
 func ycbcrToRGB(cbPlane, yPlane, crPlane []float32) {
-	const bias = 128.0 / 255.0
 	n := len(yPlane)
-	for i := range n {
-		cb := float64(cbPlane[i])
-		y := float64(yPlane[i]) + bias
-		cr := float64(crPlane[i])
-		r := y + 1.402*cr
-		g := y - 0.34413628620102214*cb - 0.71413628620102214*cr
-		b := y + 1.772*cb
-		cbPlane[i] = float32(r)
-		yPlane[i] = float32(g)
-		crPlane[i] = float32(b)
+	if n == 0 {
+		return
 	}
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 {
+		args := ycbcrRowArgs{cb: &cbPlane[0], y: &yPlane[0], cr: &crPlane[0], n: int64(n)}
+		ycbcrToRGBSIMD(&args)
+		return
+	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := w * n / nw
+		e := (w + 1) * n / nw
+		args := ycbcrRowArgs{cb: &cbPlane[s], y: &yPlane[s], cr: &crPlane[s], n: int64(e - s)}
+		go func(a ycbcrRowArgs) {
+			ycbcrToRGBSIMD(&a)
+			wg.Done()
+		}(args)
+	}
+	args := ycbcrRowArgs{cb: &cbPlane[0], y: &yPlane[0], cr: &crPlane[0], n: int64(n / nw)}
+	ycbcrToRGBSIMD(&args)
+	wg.Wait()
 }
 
 // bt709ToLinear 将ITU-R BT.709非线性样本值转换为线性光值
@@ -3017,6 +3194,51 @@ func hlgChannelToScene(x float64) float64 {
 		return x * x / 3.0
 	}
 	return (math.Exp((x-hlgC)/hlgA) + hlgB) / 12.0
+}
+
+// applyTransferEOTFPlane 对单个通道平面就地应用非HLG电光传递函数或伽马解码
+// 入参: plane 待就地转换的单精度平面切片, ce 源色彩编码配置, it 目标峰值亮度（尼特）
+func applyTransferEOTFPlane(plane []float32, ce ColorEncoding, it float64) {
+	if len(plane) == 0 {
+		return
+	}
+	if ce.WantICC {
+		srgbToLinearSlice(plane)
+		return
+	}
+	if ce.HaveGamma && ce.Gamma > 0 {
+		invG := 1.0 / ce.Gamma
+		for i, v := range plane {
+			fv := float64(v)
+			if fv < 0 {
+				plane[i] = float32(-math.Pow(-fv, invG))
+			} else {
+				plane[i] = float32(math.Pow(fv, invG))
+			}
+		}
+		return
+	}
+	switch ce.TransferFunction {
+	case TransferSRGB:
+		srgbToLinearSlice(plane)
+	case Transfer709:
+		for i, v := range plane {
+			plane[i] = float32(bt709ToLinear(float64(v)))
+		}
+	case TransferPQ:
+		for i, v := range plane {
+			plane[i] = float32(pqToLinear(float64(v), it))
+		}
+	case TransferDCI:
+		for i, v := range plane {
+			fv := float64(v)
+			if fv < 0 {
+				plane[i] = float32(-math.Pow(-fv, 2.6))
+			} else {
+				plane[i] = float32(math.Pow(fv, 2.6))
+			}
+		}
+	}
 }
 
 // applyTransferEOTF 按色彩编码配置对非线性RGB平面就地应用电光传递函数转换为线性光
@@ -3081,51 +3303,24 @@ func applyTransferEOTF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 		}
 		return
 	}
-	applyCh := func(plane []float32) {
-		if plane == nil {
-			return
-		}
-		if ce.WantICC {
-			srgbToLinearSlice(plane)
-			return
-		}
-		if ce.HaveGamma && ce.Gamma > 0 {
-			invG := 1.0 / ce.Gamma
-			for i, v := range plane {
-				fv := float64(v)
-				if fv < 0 {
-					plane[i] = float32(-math.Pow(-fv, invG))
-				} else {
-					plane[i] = float32(math.Pow(fv, invG))
-				}
-			}
-			return
-		}
-		switch ce.TransferFunction {
-		case TransferSRGB:
-			srgbToLinearSlice(plane)
-		case Transfer709:
-			for i, v := range plane {
-				plane[i] = float32(bt709ToLinear(float64(v)))
-			}
-		case TransferPQ:
-			for i, v := range plane {
-				plane[i] = float32(pqToLinear(float64(v), it))
-			}
-		case TransferDCI:
-			for i, v := range plane {
-				fv := float64(v)
-				if fv < 0 {
-					plane[i] = float32(-math.Pow(-fv, 2.6))
-				} else {
-					plane[i] = float32(math.Pow(fv, 2.6))
-				}
-			}
-		}
+	if gPlane != nil && bPlane != nil && n >= 16384 && runtime.GOMAXPROCS(0) > 1 {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			applyTransferEOTFPlane(gPlane, ce, it)
+			wg.Done()
+		}()
+		go func() {
+			applyTransferEOTFPlane(bPlane, ce, it)
+			wg.Done()
+		}()
+		applyTransferEOTFPlane(rPlane, ce, it)
+		wg.Wait()
+		return
 	}
-	applyCh(rPlane)
-	applyCh(gPlane)
-	applyCh(bPlane)
+	applyTransferEOTFPlane(rPlane, ce, it)
+	applyTransferEOTFPlane(gPlane, ce, it)
+	applyTransferEOTFPlane(bPlane, ce, it)
 }
 
 // rasterToXYBPlanes 将Raster颜色通道经线性化与色域适配转换为XYB三通道平面
@@ -3133,6 +3328,7 @@ func applyTransferEOTF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 // 返回: []float32 X通道平面, []float32 Y通道平面, []float32 B通道平面
 func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim OpsinInverseMatrix, intensityTarget float32) (xPlane, yPlane, bPlane []float32) {
 	n := raster.Width * raster.Height
+	srcPlanes := raster.floatPlanes(n)
 	if ce.WantICC && len(iccProfile) > 0 {
 		var mtrc *iccMatrixTRC
 		if ce.RenderingIntent != IntentAbsolute && parseICCCICPOnly(iccProfile, ce.RenderingIntent) == nil {
@@ -3143,13 +3339,13 @@ func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim 
 			g := make([]float32, n)
 			b := make([]float32, n)
 			if mtrc.isGray || raster.ColorChannels == 1 {
-				src := raster.Planes[0]
+				src := srcPlanes[0]
 				for i := range n {
 					lv := float32(mtrc.trc[0].toLinear(float64(src[i])))
 					r[i], g[i], b[i] = lv, lv, lv
 				}
 			} else {
-				sr0, sg0, sb0 := raster.Planes[0], raster.Planes[1], raster.Planes[2]
+				sr0, sg0, sb0 := srcPlanes[0], srcPlanes[1], srcPlanes[2]
 				for i := range n {
 					lr := mtrc.trc[0].toLinear(float64(sr0[i]))
 					lg := mtrc.trc[1].toLinear(float64(sg0[i]))
@@ -3165,7 +3361,7 @@ func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim 
 		linSRGB := defaultColorEncoding(false)
 		linSRGB.TransferFunction = TransferLinear
 		linSRGB.RenderingIntent = ce.RenderingIntent
-		cmsIn, _ := prepareCMYKPlanesForCMS(raster.Planes, raster.ExtraChannels, raster.ColorChannels, iccProfile)
+		cmsIn, _ := prepareCMYKPlanesForCMS(srcPlanes, raster.ExtraChannels, raster.ColorChannels, iccProfile)
 		if conv, ok := (builtinCMS{}).transformWithContext(ce, iccProfile, linSRGB, nil, cmsIn, raster.ColorChannels, intensityTarget, intensityTarget, oim); ok && len(conv) >= 3 {
 			return linearSRGBToXYB(conv[0], conv[1], conv[2], oim, intensityTarget)
 		}
@@ -3174,13 +3370,13 @@ func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim 
 	g := make([]float32, n)
 	b := make([]float32, n)
 	if raster.ColorChannels == 1 {
-		copy(r, raster.Planes[0])
-		copy(g, raster.Planes[0])
-		copy(b, raster.Planes[0])
+		copy(r, srcPlanes[0])
+		copy(g, srcPlanes[0])
+		copy(b, srcPlanes[0])
 	} else {
-		copy(r, raster.Planes[0])
-		copy(g, raster.Planes[1])
-		copy(b, raster.Planes[2])
+		copy(r, srcPlanes[0])
+		copy(g, srcPlanes[1])
+		copy(b, srcPlanes[2])
 	}
 	if !ce.WantICC && ce.ColorSpace == ColorSpaceXYB {
 		unscaleXYBPlanes(r, g, b)
@@ -4035,7 +4231,92 @@ func invertOrientationRect(rect image.Rectangle, rawW, rawH int, ori Orientation
 	}
 }
 
-// applyOrientationPlane 按EXIF方向对通道平面执行翻转或旋转变换
+// applyOrientationStrip 对指定源行范围执行外提方向分支与32x32缓存分块翻转或旋转变换
+// 入参: src 源通道平面, dst 目标通道平面, w 源平面宽度, h 源平面高度, dstW 目标宽度, y0 起始行, y1 结束行（不含）, ori 目标方向枚举
+func applyOrientationStrip[T any](src, dst []T, w, h, dstW, y0, y1 int, ori Orientation) {
+	switch ori {
+	case OrientationFlipHorizontal:
+		for y := y0; y < y1; y++ {
+			sRow := src[y*w : (y+1)*w]
+			dRow := dst[y*w : (y+1)*w]
+			for x := range w {
+				dRow[w-1-x] = sRow[x]
+			}
+		}
+	case OrientationRotate180:
+		for y := y0; y < y1; y++ {
+			sRow := src[y*w : (y+1)*w]
+			dRow := dst[(h-1-y)*w : (h-y)*w]
+			for x := range w {
+				dRow[w-1-x] = sRow[x]
+			}
+		}
+	case OrientationFlipVertical:
+		for y := y0; y < y1; y++ {
+			copy(dst[(h-1-y)*w:(h-y)*w], src[y*w:(y+1)*w])
+		}
+	case OrientationTranspose:
+		const tile = 32
+		for by := y0; by < y1; by += tile {
+			ey := min(by+tile, y1)
+			for bx := 0; bx < w; bx += tile {
+				ex := min(bx+tile, w)
+				for y := by; y < ey; y++ {
+					sRow := src[y*w:]
+					for x := bx; x < ex; x++ {
+						dst[x*dstW+y] = sRow[x]
+					}
+				}
+			}
+		}
+	case OrientationRotate90CW:
+		const tile = 32
+		for by := y0; by < y1; by += tile {
+			ey := min(by+tile, y1)
+			for bx := 0; bx < w; bx += tile {
+				ex := min(bx+tile, w)
+				for y := by; y < ey; y++ {
+					sRow := src[y*w:]
+					dx := h - 1 - y
+					for x := bx; x < ex; x++ {
+						dst[x*dstW+dx] = sRow[x]
+					}
+				}
+			}
+		}
+	case OrientationAntiTranspose:
+		const tile = 32
+		for by := y0; by < y1; by += tile {
+			ey := min(by+tile, y1)
+			for bx := 0; bx < w; bx += tile {
+				ex := min(bx+tile, w)
+				for y := by; y < ey; y++ {
+					sRow := src[y*w:]
+					dx := h - 1 - y
+					for x := bx; x < ex; x++ {
+						dst[(w-1-x)*dstW+dx] = sRow[x]
+					}
+				}
+			}
+		}
+	case OrientationRotate90CCW:
+		const tile = 32
+		for by := y0; by < y1; by += tile {
+			ey := min(by+tile, y1)
+			for bx := 0; bx < w; bx += tile {
+				ex := min(bx+tile, w)
+				for y := by; y < ey; y++ {
+					sRow := src[y*w:]
+					for x := bx; x < ex; x++ {
+						dst[(w-1-x)*dstW+y] = sRow[x]
+					}
+				}
+			}
+		}
+	}
+}
+
+// applyOrientationPlane 按EXIF方向对通道平面执行分块多核翻转或旋转变换
 // 入参: src 源通道平面, w 源平面宽度, h 源平面高度, ori 目标方向枚举
 // 返回: []T 变换后的通道平面, int 变换后宽度, int 变换后高度
 func applyOrientationPlane[T any](src []T, w, h int, ori Orientation) ([]T, int, int) {
@@ -4047,28 +4328,26 @@ func applyOrientationPlane[T any](src []T, w, h int, ori Orientation) ([]T, int,
 		dstW, dstH = h, w
 	}
 	dst := make([]T, dstW*dstH)
-	for y := range h {
-		rowOff := y * w
-		for x := range w {
-			var dx, dy int
-			switch ori {
-			case OrientationFlipHorizontal:
-				dx, dy = w-1-x, y
-			case OrientationRotate180:
-				dx, dy = w-1-x, h-1-y
-			case OrientationFlipVertical:
-				dx, dy = x, h-1-y
-			case OrientationTranspose:
-				dx, dy = y, x
-			case OrientationRotate90CW:
-				dx, dy = h-1-y, x
-			case OrientationAntiTranspose:
-				dx, dy = h-1-y, w-1-x
-			case OrientationRotate90CCW:
-				dx, dy = y, w-1-x
-			}
-			dst[dy*dstW+dx] = src[rowOff+x]
-		}
+	n := w * h
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 || h < 64 {
+		applyOrientationStrip(src, dst, w, h, dstW, 0, h, ori)
+		return dst, dstW, dstH
 	}
+	if maxW := h / 32; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for i := 1; i < nw; i++ {
+		y0 := i * h / nw
+		y1 := (i + 1) * h / nw
+		go func(sy, ey int) {
+			applyOrientationStrip(src, dst, w, h, dstW, sy, ey, ori)
+			wg.Done()
+		}(y0, y1)
+	}
+	applyOrientationStrip(src, dst, w, h, dstW, 0, h/nw, ori)
+	wg.Wait()
 	return dst, dstW, dstH
 }

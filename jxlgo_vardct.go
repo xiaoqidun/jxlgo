@@ -18,6 +18,7 @@ import (
 	"context"
 	"image"
 	"math"
+	"math/bits"
 	"sync"
 )
 
@@ -31,9 +32,10 @@ const (
 
 // defaultQuantOnce等变量保存按矩阵编号懒初始化的默认反量化矩阵缓存、工作区对象池与高频熵模型映射表
 var (
-	defaultQuantOnce   [17]sync.Once
-	defaultQuantCached [17][3][]float64
-	defaultQuantErr    [17]error
+	defaultQuantOnce      [17]sync.Once
+	defaultQuantCached    [17][3][]float64
+	defaultQuantCachedF32 [17][3][]float32
+	defaultQuantErr       [17]error
 
 	vardctWorkPool   sync.Pool
 	vardctNZGridPool sync.Pool
@@ -88,6 +90,7 @@ type lfChannelCorr struct {
 // dequantMatrices 保存17种VarDCT变换类型的三通道反量化矩阵及原始8x8整数表
 type dequantMatrices struct {
 	mats    [17][3][]float64
+	matsF32 [17][3][]float32
 	rawMats [3][64]int32
 	hasRaw  bool
 }
@@ -128,6 +131,7 @@ type vardctFrameData struct {
 	sharpness   []int32
 	sigmaMap    []float32
 	blockCoeffs [3][][]int32
+	blockBounds [3][]uint16
 	chanHShift  [3]int
 	chanVShift  [3]int
 	anySub      bool
@@ -138,12 +142,15 @@ type vardctFrameData struct {
 
 // vardctReconstructWork 保存单分组VarDCT逆变换重建阶段可复用的临时工作缓冲集合
 type vardctReconstructWork struct {
-	dcBuf       [3][]float64
-	lfBuf       []float64
-	sampBuf     []float64
-	subCoeffBuf []float64
-	subSampBuf  []float64
-	dctScratch  []float64
+	dcBuf        [3][]float64
+	dcBuf32      [3][]float32
+	lfBuf        []float64
+	sampBuf      []float64
+	sampBuf32    []float32
+	subCoeffBuf  []float64
+	subSampBuf   []float64
+	dctScratch   []float64
+	dctScratch32 []float32
 }
 
 // vardctNZGridWork 保存单个VarDCT高频分组解码阶段可复用的三通道非零计数预测网格
@@ -172,12 +179,18 @@ func putVarDCTWork(w *vardctReconstructWork) {
 		if cap(w.dcBuf[c]) > vardctMaxWorkBufCap {
 			w.dcBuf[c] = nil
 		}
+		if cap(w.dcBuf32[c]) > vardctMaxWorkBufCap {
+			w.dcBuf32[c] = nil
+		}
 	}
 	if cap(w.lfBuf) > vardctMaxWorkBufCap {
 		w.lfBuf = nil
 	}
 	if cap(w.sampBuf) > vardctMaxWorkBufCap {
 		w.sampBuf = nil
+	}
+	if cap(w.sampBuf32) > vardctMaxWorkBufCap {
+		w.sampBuf32 = nil
 	}
 	if cap(w.subCoeffBuf) > vardctMaxWorkBufCap {
 		w.subCoeffBuf = nil
@@ -187,6 +200,9 @@ func putVarDCTWork(w *vardctReconstructWork) {
 	}
 	if cap(w.dctScratch) > vardctMaxScratchCap {
 		w.dctScratch = nil
+	}
+	if cap(w.dctScratch32) > vardctMaxScratchCap {
+		w.dctScratch32 = nil
 	}
 	vardctWorkPool.Put(w)
 }
@@ -235,6 +251,13 @@ func (vd *vardctFrameData) release() {
 	vd.coeffSlabs = nil
 	vd.slabMu.Unlock()
 	vd.blockCoeffs = [3][][]int32{}
+	vd.blockBounds = [3][]uint16{}
+	for i := range vd.hfPasses {
+		if vd.hfPasses[i].ed != nil {
+			vd.hfPasses[i].ed.release()
+			vd.hfPasses[i].ed = nil
+		}
+	}
 	for _, b := range slabs {
 		if b != nil && cap(b.data) <= vardctMaxSlabCap {
 			vardctSlabPool.Put(b)
@@ -855,6 +878,13 @@ func getDefaultQuantMatrix(idx int) ([3][]float64, error) {
 			return
 		}
 		defaultQuantCached[idx] = m
+		for c := range 3 {
+			mf := make([]float32, len(m[c]))
+			for i, v := range m[c] {
+				mf[i] = float32(v)
+			}
+			defaultQuantCachedF32[idx][c] = mf
+		}
 	})
 	if defaultQuantErr[idx] != nil {
 		return [3][]float64{}, defaultQuantErr[idx]
@@ -866,11 +896,26 @@ func getDefaultQuantMatrix(idx int) ([3][]float64, error) {
 // 入参: idx 量化矩阵类型编号（0至16）, c 通道索引（0至2）
 // 返回: []float64 对应反量化步长矩阵切片
 func (dm *dequantMatrices) matrix(idx, c int) []float64 {
-	if m := dm.mats[idx][c]; m != nil {
-		return m
+	if dm != nil {
+		if m := dm.mats[idx][c]; m != nil {
+			return m
+		}
 	}
 	def, _ := getDefaultQuantMatrix(idx)
 	return def[c]
+}
+
+// matrixF32 按需返回指定变换类型编号与通道的单精度反量化矩阵，未自定义时懒加载对应默认矩阵
+// 入参: idx 量化矩阵类型编号（0至16）, c 通道索引（0至2）
+// 返回: []float32 对应单精度反量化步长矩阵切片
+func (dm *dequantMatrices) matrixF32(idx, c int) []float32 {
+	if dm != nil {
+		if m := dm.matsF32[idx][c]; m != nil {
+			return m
+		}
+	}
+	_, _ = getDefaultQuantMatrix(idx)
+	return defaultQuantCachedF32[idx][c]
 }
 
 // readDequantMatrices 从码流解码全部17种VarDCT变换类型的反量化矩阵
@@ -1071,6 +1116,15 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*d
 		if err != nil {
 			return nil, err
 		}
+		for c := range 3 {
+			if m := dm.mats[idx][c]; m != nil {
+				mf := make([]float32, len(m))
+				for i, v := range m {
+					mf[i] = float32(v)
+				}
+				dm.matsF32[idx][c] = mf
+			}
+		}
 	}
 	return dm, nil
 }
@@ -1200,6 +1254,7 @@ func initVarDCTFrameData(fh *frameHeader, lfDequant [3]float32, q vardctQuantize
 		vd.lfQuant[c] = make([]int32, cw*ch)
 		vd.lfPlanes[c] = make([]float64, cw*ch)
 		vd.blockCoeffs[c] = make([][]int32, cw*ch)
+		vd.blockBounds[c] = make([]uint16, cw*ch)
 	}
 	return vd
 }
@@ -1492,7 +1547,102 @@ func applyAdaptiveLFSmoothing(vd *vardctFrameData, fh *frameHeader) {
 	vd.lfPlanes = out
 }
 
-// decodeVarDCTPassGroup 解码单个VarDCT高频分组在指定Pass中的非零系数计数与交流系数残差
+// fillBlockConstF32 将常数值快速填充至目标单精度平面的指定块区域
+// 入参: dst 目标单精度平面切片, pw 平面宽度, ph 平面高度, px0 目标块左上横坐标, py0 目标块左上纵坐标, rows 块行数, cols 块列数, val 填充常量值
+func fillBlockConstF32(dst []float32, pw, ph, px0, py0, rows, cols int, val float32) {
+	if px0 >= 0 && px0+cols <= pw && py0 >= 0 && py0+rows <= ph {
+		if rows == 8 && cols == 8 {
+			for dy := range 8 {
+				r := dst[(py0+dy)*pw+px0:]
+				_ = r[7]
+				r[0], r[1], r[2], r[3] = val, val, val, val
+				r[4], r[5], r[6], r[7] = val, val, val, val
+			}
+			return
+		}
+		for dy := range rows {
+			r := dst[(py0+dy)*pw+px0 : (py0+dy)*pw+px0+cols]
+			for dx := range cols {
+				r[dx] = val
+			}
+		}
+		return
+	}
+	yStart := max(0, -py0)
+	yEnd := min(rows, ph-py0)
+	xStart := max(0, -px0)
+	xEnd := min(cols, pw-px0)
+	for dy := yStart; dy < yEnd; dy++ {
+		r := dst[(py0+dy)*pw:]
+		for dx := xStart; dx < xEnd; dx++ {
+			r[px0+dx] = val
+		}
+	}
+}
+
+// copyBlockF32 将单精度空间样本块拷贝写入目标单精度平面的指定块区域
+// 入参: dst 目标单精度平面切片, pw 平面宽度, ph 平面高度, px0 目标块左上横坐标, py0 目标块左上纵坐标, rows 块行数, cols 块列数, src 行主序源样本块切片
+func copyBlockF32(dst []float32, pw, ph, px0, py0, rows, cols int, src []float32) {
+	if px0 >= 0 && px0+cols <= pw && py0 >= 0 && py0+rows <= ph {
+		if cols == 8 && rows == 8 {
+			for dy := range 8 {
+				dRow := dst[(py0+dy)*pw+px0:]
+				sRow := src[dy*8:]
+				_ = dRow[7]
+				_ = sRow[7]
+				dRow[0], dRow[1], dRow[2], dRow[3] = sRow[0], sRow[1], sRow[2], sRow[3]
+				dRow[4], dRow[5], dRow[6], dRow[7] = sRow[4], sRow[5], sRow[6], sRow[7]
+			}
+			return
+		}
+		for dy := range rows {
+			dOff := (py0+dy)*pw + px0
+			sOff := dy * cols
+			copy(dst[dOff:dOff+cols], src[sOff:sOff+cols])
+		}
+		return
+	}
+	yStart := max(0, -py0)
+	yEnd := min(rows, ph-py0)
+	xStart := max(0, -px0)
+	xEnd := min(cols, pw-px0)
+	if xStart >= xEnd {
+		return
+	}
+	copyW := xEnd - xStart
+	for dy := yStart; dy < yEnd; dy++ {
+		dOff := (py0+dy)*pw + px0 + xStart
+		sOff := dy*cols + xStart
+		copy(dst[dOff:dOff+copyW], src[sOff:sOff+copyW])
+	}
+}
+
+// buildVarDCTBiasLUT 预计算|qv|<=64范围内的三通道反量化偏置查表以消除循环内浮点除法
+// 入参: oim Opsin逆矩阵与量化偏置参数
+// 返回: [3][129]float32 单精度偏置查表, [3][129]float64 双精度偏置查表
+func buildVarDCTBiasLUT(oim OpsinInverseMatrix) ([3][129]float32, [3][129]float64) {
+	var lut32 [3][129]float32
+	var lut64 [3][129]float64
+	qbn := float64(oim.QuantBiasNumerator)
+	for c := range 3 {
+		qb := float64(oim.QuantBias[c])
+		for qv := -64; qv <= 64; qv++ {
+			var qf float64
+			if qv == 0 {
+				qf = 0
+			} else if qv == 1 || qv == -1 {
+				qf = float64(qv) * qb
+			} else {
+				qf = float64(qv) - qbn/float64(qv)
+			}
+			lut64[c][qv+64] = qf
+			lut32[c][qv+64] = float32(qf)
+		}
+	}
+	return lut32, lut64
+}
+
+// decodeVarDCTPassGroup 解码单个VarDCT高频分组在指定Pass中的非零系数计数、交流系数残差与非零包围盒
 // 入参: br 分组位流读取器, vd VarDCT帧数据结构, fh 当前帧头, passIdx 当前Pass索引, groupIdx 当前分组索引
 // 返回: error 熵解码或系数校验错误
 func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, passIdx, groupIdx int) error {
@@ -1528,6 +1678,17 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 	nbBlockCtx := vd.bctx.numBlockCtx
 	offset := 495 * nbBlockCtx * hfp
 	ed := hp.ed.cloneForStream(0)
+	var fr entropyFastReader
+	if err := fr.init(ed, br); err != nil {
+		return err
+	}
+	mode := 0
+	if ed.usePrefix {
+		mode |= 2
+	}
+	if ed.lz77.enabled {
+		mode |= 1
+	}
 	var shift uint
 	if passIdx < len(fh.passes.Shift) {
 		shift = uint(fh.passes.Shift[passIdx])
@@ -1570,6 +1731,8 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 			info := dctTypes[meta.dctType]
 			numBlocks := info.coveredX * info.coveredY
 			size := numBlocks * 64
+			colShift := uint(bits.TrailingZeros(uint(info.coeffCols)))
+			colMask := info.coeffCols - 1
 			for _, c := range chanOrder {
 				hs := vd.chanHShift[c]
 				vs := vd.chanVShift[c]
@@ -1607,7 +1770,17 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 				} else {
 					nzCtx = bCtx + nbBlockCtx*(4+predNZ/2)
 				}
-				nzU, err := ed.readUint(br, nzCtx+offset)
+				var nzU uint32
+				switch mode {
+				case 0:
+					nzU, err = fr.readUintANSNoLZ(nzCtx + offset)
+				case 1:
+					nzU, err = fr.readUintANSLZ(nzCtx + offset)
+				case 2:
+					nzU, err = fr.readUintPrefixNoLZ(nzCtx + offset)
+				default:
+					nzU, err = fr.readUintPrefixLZ(nzCtx + offset)
+				}
 				if err != nil {
 					return err
 				}
@@ -1615,10 +1788,14 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 				if nz > size-numBlocks {
 					return formatErr("vardct", "non_zeros exceeds block size")
 				}
-				avgNZ := (nz + numBlocks - 1) / numBlocks
-				for dy := range info.coveredY {
-					for dx := range info.coveredX {
-						nzGrid[c][(cby+dy)*nw+(cbx+dx)] = avgNZ
+				if numBlocks == 1 {
+					nzGrid[c][cby*nw+cbx] = nz
+				} else {
+					avgNZ := (nz + numBlocks - 1) / numBlocks
+					for dy := range info.coveredY {
+						for dx := range info.coveredX {
+							nzGrid[c][(cby+dy)*nw+(cbx+dx)] = avgNZ
+						}
 					}
 				}
 				if nz == 0 {
@@ -1631,6 +1808,7 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 				baseCtx := bCtx*458 + 37*nbBlockCtx + offset
 				blkIdx := gcy*vd.lfBlocksW[c] + gcx
 				qArr := vd.blockCoeffs[c][blkIdx]
+				maxX, maxY := 0, 0
 				if qArr == nil {
 					if coeffPos+size > len(coeffSlab) {
 						need := max(slabChunk, size)
@@ -1642,43 +1820,174 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 					qArr = coeffSlab[coeffPos : coeffPos+size : coeffPos+size]
 					coeffPos += size
 					vd.blockCoeffs[c][blkIdx] = qArr
+				} else {
+					prevB := vd.blockBounds[c][blkIdx]
+					maxX = int(prevB & 0xff)
+					maxY = int(prevB >> 8)
 				}
 				remNZ := nz
 				prev := 1
 				if remNZ > size/16 {
 					prev = 0
 				}
-				for k := numBlocks; k < size && remNZ > 0; k++ {
-					if remNZ > size-k {
-						return formatErr("vardct", "remaining non_zeros exceeds remaining coefficients")
-					}
-					nzIdx := (remNZ + numBlocks - 1) / numBlocks
-					kIdx := k / numBlocks
-					cCtx := (coeffNumNonzeroContext[nzIdx]+coeffFreqContext[kIdx])*2 + prev + baseCtx
-					u, err := ed.readUint(br, cCtx)
-					if err != nil {
-						return err
-					}
-					if u != 0 {
-						val64 := int64(unpackSigned(u)) << shift
-						pos := int(order[k])
-						sum64 := int64(qArr[pos]) + val64
-						if sum64 < math.MinInt32 || sum64 > math.MaxInt32 {
-							return formatErr("vardct", "AC coefficient overflow")
+				if numBlocks == 1 && mode == 0 {
+					_ = order[63]
+					_ = qArr[63]
+					state := fr.state
+					buf := fr.buf
+					nbits := fr.bits
+					clusters := fr.clusters
+					configs := fr.configs
+					ansTable := fr.ansTable
+					for k := 1; k < 64 && remNZ > 0; k++ {
+						if remNZ > 64-k {
+							fr.state, fr.buf, fr.bits = state, buf, nbits
+							return formatErr("vardct", "remaining non_zeros exceeds remaining coefficients")
 						}
-						qArr[pos] = int32(sum64)
-						remNZ--
-						prev = 1
-					} else {
-						prev = 0
+						cCtx := (coeffNumNonzeroContext[remNZ]+coeffFreqContext[k])*2 + prev + baseCtx
+						cl := clusters[cCtx]
+						e := ansTable[(uint32(cl)<<ansLogTabSize)|(state&ansTabMask)]
+						tok := e & 0xff
+						state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+						if state < (1 << 16) {
+							if nbits < 16 {
+								fr.buf, fr.bits = buf, nbits
+								fr.refill()
+								buf, nbits = fr.buf, fr.bits
+								if nbits < 16 {
+									fr.state = state
+									return fr.failEOF(16)
+								}
+							}
+							state = (state << 16) | uint32(buf&0xffff)
+							buf >>= 16
+							nbits -= 16
+						}
+						cfg := configs[cl]
+						var u uint32
+						if tok < cfg.split {
+							u = tok
+						} else {
+							fr.state, fr.buf, fr.bits = state, buf, nbits
+							var uerr error
+							u, uerr = fr.readHybridFast(cfg, tok)
+							if uerr != nil {
+								return uerr
+							}
+							buf, nbits = fr.buf, fr.bits
+						}
+						if u != 0 {
+							val64 := int64(unpackSigned(u)) << shift
+							pos := int(order[k])
+							sum64 := int64(qArr[pos]) + val64
+							if sum64 < math.MinInt32 || sum64 > math.MaxInt32 {
+								fr.state, fr.buf, fr.bits = state, buf, nbits
+								return formatErr("vardct", "AC coefficient overflow")
+							}
+							qArr[pos] = int32(sum64)
+							if px := pos & 7; px > maxX {
+								maxX = px
+							}
+							if py := pos >> 3; py > maxY {
+								maxY = py
+							}
+							remNZ--
+							prev = 1
+						} else {
+							prev = 0
+						}
+					}
+					fr.state, fr.buf, fr.bits = state, buf, nbits
+				} else if numBlocks == 1 && mode == 2 {
+					_ = order[63]
+					_ = qArr[63]
+					for k := 1; k < 64 && remNZ > 0; k++ {
+						if remNZ > 64-k {
+							return formatErr("vardct", "remaining non_zeros exceeds remaining coefficients")
+						}
+						cCtx := (coeffNumNonzeroContext[remNZ]+coeffFreqContext[k])*2 + prev + baseCtx
+						u, uerr := fr.readUintPrefixNoLZ(cCtx)
+						if uerr != nil {
+							return uerr
+						}
+						if u != 0 {
+							val64 := int64(unpackSigned(u)) << shift
+							pos := int(order[k])
+							sum64 := int64(qArr[pos]) + val64
+							if sum64 < math.MinInt32 || sum64 > math.MaxInt32 {
+								return formatErr("vardct", "AC coefficient overflow")
+							}
+							qArr[pos] = int32(sum64)
+							if px := pos & 7; px > maxX {
+								maxX = px
+							}
+							if py := pos >> 3; py > maxY {
+								maxY = py
+							}
+							remNZ--
+							prev = 1
+						} else {
+							prev = 0
+						}
+					}
+				} else {
+					for k := numBlocks; k < size && remNZ > 0; k++ {
+						if remNZ > size-k {
+							return formatErr("vardct", "remaining non_zeros exceeds remaining coefficients")
+						}
+						var nzIdx, kIdx int
+						if numBlocks == 1 {
+							nzIdx = remNZ
+							kIdx = k
+						} else {
+							nzIdx = (remNZ + numBlocks - 1) / numBlocks
+							kIdx = k / numBlocks
+						}
+						cCtx := (coeffNumNonzeroContext[nzIdx]+coeffFreqContext[kIdx])*2 + prev + baseCtx
+						var u uint32
+						var uerr error
+						switch mode {
+						case 0:
+							u, uerr = fr.readUintANSNoLZ(cCtx)
+						case 1:
+							u, uerr = fr.readUintANSLZ(cCtx)
+						case 2:
+							u, uerr = fr.readUintPrefixNoLZ(cCtx)
+						default:
+							u, uerr = fr.readUintPrefixLZ(cCtx)
+						}
+						if uerr != nil {
+							return uerr
+						}
+						if u != 0 {
+							val64 := int64(unpackSigned(u)) << shift
+							pos := int(order[k])
+							sum64 := int64(qArr[pos]) + val64
+							if sum64 < math.MinInt32 || sum64 > math.MaxInt32 {
+								return formatErr("vardct", "AC coefficient overflow")
+							}
+							qArr[pos] = int32(sum64)
+							if px := pos & colMask; px > maxX {
+								maxX = px
+							}
+							if py := pos >> colShift; py > maxY {
+								maxY = py
+							}
+							remNZ--
+							prev = 1
+						} else {
+							prev = 0
+						}
 					}
 				}
 				if remNZ != 0 {
 					return formatErr("vardct", "non_zeros did not reach zero")
 				}
+				vd.blockBounds[c][blkIdx] = uint16((maxY << 8) | maxX)
 			}
 		}
 	}
+	fr.sync()
 	return ed.finish(br)
 }
 
@@ -1689,7 +1998,7 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 	return reconstructVarDCTPlanesROI(ctx, vd, fh, hdr, workers, nil)
 }
 
-// reconstructVarDCTPlanesROI 并行执行VarDCT反量化与逆变换，roi非空时按各通道子采样移位仅分配并重建局部矩形区域以节省内存与算力
+// reconstructVarDCTPlanesROI 并行执行VarDCT反量化与逆变换，结合偏置查表、非零包围盒与单精度SIMD IDCT加速重建
 // 入参: ctx 控制取消的Context, vd VarDCT帧数据结构, fh 当前帧头, hdr 码流头, workers 并发工作Goroutine数量, roi 可选编码坐标系局部重建矩形（含色度子采样时左上角须对齐8<<maxShift）
 // 返回: [][]float32 重建后的三通道浮点图像平面, []int 各通道平面宽度, []int 各通道平面高度, error 并行处理或取消错误
 func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *frameHeader, hdr *codestreamHeader, workers int, roi *image.Rectangle) ([][]float32, []int, []int, error) {
@@ -1736,6 +2045,10 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 		qmScale[2] = math.Pow(0.8, float64(int(fh.bQMScale)-2))
 	}
 	oim := hdr.opsinMatrix
+	biasLUT32, biasLUT64 := buildVarDCTBiasLUT(oim)
+	qbnF32 := float32(oim.QuantBiasNumerator)
+	qbnF64 := float64(oim.QuantBiasNumerator)
+	invColourFactor := 1.0 / float64(vd.corr.colourFactor)
 	rf := fh.restoration
 	err := runWorkers(ctx, workers, numGroups, func(_ context.Context, g int) error {
 		gx := g % gxCount
@@ -1759,6 +2072,15 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 		}
 		work := getVarDCTWork()
 		defer putVarDCTWork(work)
+		var dqCache32 [17][3][]float32
+		dq8x8 := [3][]float32{
+			vd.dequant.matrixF32(0, 0),
+			vd.dequant.matrixF32(0, 1),
+			vd.dequant.matrixF32(0, 2),
+		}
+		dqCache32[0] = dq8x8
+		var dc8 [3][64]float32
+		var samp8 [64]float32
 		for by := range gbh {
 			for bx := range gbw {
 				gbx := bx0 + bx
@@ -1775,7 +2097,8 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 				if !meta.isStart {
 					continue
 				}
-				info := dctTypes[meta.dctType]
+				dt := int(meta.dctType)
+				info := dctTypes[dt]
 				if useLocal && !vd.anySub && (gbx*8+info.cols <= ox || gbx*8 >= ox+roiW || gby*8+info.rows <= oy || gby*8 >= oy+roiH) {
 					continue
 				}
@@ -1786,11 +2109,264 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 						continue
 					}
 				}
-				size := info.rows * info.cols
 				mulBase := invGS / float64(meta.hfMul)
-				var dCoeffs [3][]float64
+				if dt == dct8x8 {
+					var active [3]bool
+					var hasAC [3]bool
+					var yLastPos int
+					for c := range 3 {
+						chHS := vd.chanHShift[c]
+						chVS := vd.chanVShift[c]
+						if (bx&((1<<chHS)-1)) != 0 || (by&((1<<chVS)-1)) != 0 {
+							continue
+						}
+						active[c] = true
+						gcx := gbx >> chHS
+						gcy := gby >> chVS
+						blkIdx := gcy*vd.lfBlocksW[c] + gcx
+						qArr := vd.blockCoeffs[c][blkIdx]
+						if qArr == nil {
+							continue
+						}
+						hasAC[c] = true
+						dc := &dc8[c]
+						*dc = [64]float32{}
+						b := vd.blockBounds[c][blkIdx]
+						lastPos := int(b>>8)*8 + int(b&0xff)
+						if c == 1 {
+							yLastPos = lastPos
+						}
+						dqMat := dq8x8[c]
+						mulC := float32(mulBase * qmScale[c])
+						lut := &biasLUT32[c]
+						_ = qArr[lastPos]
+						_ = dqMat[lastPos]
+						for pos := 1; pos <= lastPos; pos++ {
+							qv := qArr[pos]
+							if qv == 0 {
+								continue
+							}
+							var qf float32
+							if uint32(qv+64) <= 128 {
+								qf = lut[qv+64]
+							} else {
+								f := float32(qv)
+								qf = f - qbnF32/f
+							}
+							dc[pos] = qf * mulC * dqMat[pos]
+						}
+					}
+					if !vd.anySub && hasAC[1] {
+						cIdx := (gby/8)*vd.corrW + (gbx / 8)
+						kX := float32(float64(vd.corr.baseCorrX) + float64(vd.xFromY[cIdx])*invColourFactor)
+						kB := float32(float64(vd.corr.baseCorrB) + float64(vd.bFromY[cIdx])*invColourFactor)
+						cflX := active[0] && kX != 0
+						cflB := active[2] && kB != 0
+						if cflX && !hasAC[0] {
+							dc8[0] = [64]float32{}
+							hasAC[0] = true
+						}
+						if cflB && !hasAC[2] {
+							dc8[2] = [64]float32{}
+							hasAC[2] = true
+						}
+						if cflX || cflB {
+							dcY := &dc8[1]
+							dcX := &dc8[0]
+							dcB := &dc8[2]
+							for pos := 1; pos <= yLastPos; pos++ {
+								if yv := dcY[pos]; yv != 0 {
+									if cflX {
+										dcX[pos] += kX * yv
+									}
+									if cflB {
+										dcB[pos] += kB * yv
+									}
+								}
+							}
+						}
+					}
+					for c := range 3 {
+						if !active[c] {
+							continue
+						}
+						gcx := gbx >> vd.chanHShift[c]
+						gcy := gby >> vd.chanVShift[c]
+						pw, ph := ws[c], hs[c]
+						px0 := gcx*8 - oxCh[c]
+						py0 := gcy*8 - oyCh[c]
+						dcVal := float32(vd.lfPlanes[c][gcy*vd.lfBlocksW[c]+gcx])
+						if !hasAC[c] {
+							fillBlockConstF32(planes[c], pw, ph, px0, py0, 8, 8, dcVal)
+							continue
+						}
+						dc8[c][0] = dcVal
+						args := idctColF32Args{src: &dc8[c][0], dst: &samp8[0], c: &idctSIMDConstF32}
+						idct2D8x8F32SIMD(&args)
+						copyBlockF32(planes[c], pw, ph, px0, py0, 8, 8, samp8[:])
+					}
+					continue
+				}
+				size := info.rows * info.cols
 				cx := info.coeffCols / 8
 				cy := info.coeffRows / 8
+				if dt == dct16x16 || dt == dct32x32 {
+					var active [3]bool
+					var hasAC [3]bool
+					var dCoeffs32 [3][]float32
+					var yMaxX, yMaxY int
+					for c := range 3 {
+						chHS := vd.chanHShift[c]
+						chVS := vd.chanVShift[c]
+						if (bx&((1<<chHS)-1)) != 0 || (by&((1<<chVS)-1)) != 0 {
+							continue
+						}
+						active[c] = true
+						gcx := gbx >> chHS
+						gcy := gby >> chVS
+						blkIdx := gcy*vd.lfBlocksW[c] + gcx
+						qArr := vd.blockCoeffs[c][blkIdx]
+						if qArr == nil {
+							continue
+						}
+						hasAC[c] = true
+						if cap(work.dcBuf32[c]) < size {
+							work.dcBuf32[c] = make([]float32, size)
+						}
+						dc := work.dcBuf32[c][:size]
+						clear(dc)
+						b := vd.blockBounds[c][blkIdx]
+						maxX := int(b & 0xff)
+						maxY := int(b >> 8)
+						if c == 1 {
+							yMaxX, yMaxY = maxX, maxY
+						}
+						dqMat := dqCache32[info.quantIdx][c]
+						if dqMat == nil {
+							dqMat = vd.dequant.matrixF32(info.quantIdx, c)
+							dqCache32[info.quantIdx][c] = dqMat
+						}
+						mulC := float32(mulBase * qmScale[c])
+						lut := &biasLUT32[c]
+						cCols := info.coeffCols
+						for y := 0; y <= maxY; y++ {
+							rOff := y * cCols
+							xStart := 0
+							if y < cy {
+								xStart = cx
+							}
+							for x := xStart; x <= maxX; x++ {
+								pos := rOff + x
+								qv := qArr[pos]
+								if qv == 0 {
+									continue
+								}
+								var qf float32
+								if uint32(qv+64) <= 128 {
+									qf = lut[qv+64]
+								} else {
+									f := float32(qv)
+									qf = f - qbnF32/f
+								}
+								dc[pos] = qf * mulC * dqMat[pos]
+							}
+						}
+						dCoeffs32[c] = dc
+					}
+					if !vd.anySub && hasAC[1] && (active[0] || active[2]) {
+						cIdx := (gby/8)*vd.corrW + (gbx / 8)
+						kX := float32(float64(vd.corr.baseCorrX) + float64(vd.xFromY[cIdx])*invColourFactor)
+						kB := float32(float64(vd.corr.baseCorrB) + float64(vd.bFromY[cIdx])*invColourFactor)
+						cflX := active[0] && kX != 0
+						cflB := active[2] && kB != 0
+						if cflX && dCoeffs32[0] == nil {
+							if cap(work.dcBuf32[0]) < size {
+								work.dcBuf32[0] = make([]float32, size)
+							}
+							dc0 := work.dcBuf32[0][:size]
+							clear(dc0)
+							dCoeffs32[0] = dc0
+							hasAC[0] = true
+						}
+						if cflB && dCoeffs32[2] == nil {
+							if cap(work.dcBuf32[2]) < size {
+								work.dcBuf32[2] = make([]float32, size)
+							}
+							dc2 := work.dcBuf32[2][:size]
+							clear(dc2)
+							dCoeffs32[2] = dc2
+							hasAC[2] = true
+						}
+						if cflX || cflB {
+							dcY := dCoeffs32[1]
+							dcX := dCoeffs32[0]
+							dcB := dCoeffs32[2]
+							cCols := info.coeffCols
+							for y := 0; y <= yMaxY; y++ {
+								rOff := y * cCols
+								xStart := 0
+								if y < cy {
+									xStart = cx
+								}
+								for x := xStart; x <= yMaxX; x++ {
+									pos := rOff + x
+									if yv := dcY[pos]; yv != 0 {
+										if cflX {
+											dcX[pos] += kX * yv
+										}
+										if cflB {
+											dcB[pos] += kB * yv
+										}
+									}
+								}
+							}
+						}
+					}
+					lfN := info.coveredX * info.coveredY
+					if cap(work.lfBuf) < lfN {
+						work.lfBuf = make([]float64, lfN)
+					}
+					lfBlk := work.lfBuf[:lfN]
+					if cap(work.sampBuf32) < size {
+						work.sampBuf32 = make([]float32, size)
+					}
+					samples32 := work.sampBuf32[:size]
+					if size > 256 && cap(work.dctScratch32) < 2*size {
+						work.dctScratch32 = make([]float32, 2*size)
+					}
+					for c := range 3 {
+						if !active[c] {
+							continue
+						}
+						chHS := vd.chanHShift[c]
+						chVS := vd.chanVShift[c]
+						gcx := gbx >> chHS
+						gcy := gby >> chVS
+						pw, ph := ws[c], hs[c]
+						px0 := gcx*8 - oxCh[c]
+						py0 := gcy*8 - oyCh[c]
+						dc := dCoeffs32[c]
+						if dc == nil {
+							if cap(work.dcBuf32[c]) < size {
+								work.dcBuf32[c] = make([]float32, size)
+							}
+							dc = work.dcBuf32[c][:size]
+							clear(dc)
+						}
+						for dy := range info.coveredY {
+							for dx := range info.coveredX {
+								lfBlk[dy*info.coveredX+dx] = vd.lfPlanes[c][(gcy+dy)*vd.lfBlocksW[c]+(gcx+dx)]
+							}
+						}
+						computeLLFF32(lfBlk, dt, dc)
+						idct2DIntoF32(dc, samples32, info.rows, info.cols, work.dctScratch32)
+						copyBlockF32(planes[c], pw, ph, px0, py0, info.rows, info.cols, samples32)
+					}
+					continue
+				}
+				var dCoeffs [3][]float64
+				var yMaxX, yMaxY int
+				yHasAC := false
 				for c := range 3 {
 					chHS := vd.chanHShift[c]
 					chVS := vd.chanVShift[c]
@@ -1807,26 +2383,35 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 					dc := work.dcBuf[c][:size]
 					clear(dc)
 					if qArr != nil {
+						b := vd.blockBounds[c][blkIdx]
+						maxX := int(b & 0xff)
+						maxY := int(b >> 8)
+						if c == 1 {
+							yMaxX, yMaxY = maxX, maxY
+							yHasAC = true
+						}
 						dqMat := vd.dequant.matrix(info.quantIdx, c)
 						mulC := mulBase * qmScale[c]
-						qb := float64(oim.QuantBias[c])
-						qbn := float64(oim.QuantBiasNumerator)
-						for y := range info.coeffRows {
-							rOff := y * info.coeffCols
-							for x := range info.coeffCols {
-								if x < cx && y < cy {
-									continue
-								}
+						lut := &biasLUT64[c]
+						cCols := info.coeffCols
+						for y := 0; y <= maxY; y++ {
+							rOff := y * cCols
+							xStart := 0
+							if y < cy {
+								xStart = cx
+							}
+							for x := xStart; x <= maxX; x++ {
 								pos := rOff + x
 								qv := qArr[pos]
 								if qv == 0 {
 									continue
 								}
-								qf := float64(qv)
-								if qv == 1 || qv == -1 {
-									qf *= qb
+								var qf float64
+								if uint32(qv+64) <= 128 {
+									qf = lut[qv+64]
 								} else {
-									qf -= qbn / qf
+									f := float64(qv)
+									qf = f - qbnF64/f
 								}
 								dc[pos] = qf * mulC * dqMat[pos]
 							}
@@ -1834,24 +2419,25 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 					}
 					dCoeffs[c] = dc
 				}
-				if !vd.anySub && dCoeffs[1] != nil && (dCoeffs[0] != nil || dCoeffs[2] != nil) {
+				if !vd.anySub && yHasAC && dCoeffs[1] != nil && (dCoeffs[0] != nil || dCoeffs[2] != nil) {
 					cflX := dCoeffs[0] != nil
 					cflB := dCoeffs[2] != nil
 					cIdx := (gby/8)*vd.corrW + (gbx / 8)
-					kX := float64(vd.corr.baseCorrX) + float64(vd.xFromY[cIdx])/float64(vd.corr.colourFactor)
-					kB := float64(vd.corr.baseCorrB) + float64(vd.bFromY[cIdx])/float64(vd.corr.colourFactor)
+					kX := float64(vd.corr.baseCorrX) + float64(vd.xFromY[cIdx])*invColourFactor
+					kB := float64(vd.corr.baseCorrB) + float64(vd.bFromY[cIdx])*invColourFactor
 					dcY := dCoeffs[1]
 					dcX := dCoeffs[0]
 					dcB := dCoeffs[2]
-					for y := range info.coeffRows {
-						rOff := y * info.coeffCols
-						for x := range info.coeffCols {
-							if x < cx && y < cy {
-								continue
-							}
+					cCols := info.coeffCols
+					for y := 0; y <= yMaxY; y++ {
+						rOff := y * cCols
+						xStart := 0
+						if y < cy {
+							xStart = cx
+						}
+						for x := xStart; x <= yMaxX; x++ {
 							pos := rOff + x
-							yv := dcY[pos]
-							if yv != 0 {
+							if yv := dcY[pos]; yv != 0 {
 								if cflX {
 									dcX[pos] += kX * yv
 								}
@@ -1887,8 +2473,8 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 							lfBlk[dy*info.coveredX+dx] = vd.lfPlanes[c][(gcy+dy)*vd.lfBlocksW[c]+(gcx+dx)]
 						}
 					}
-					computeLLF(lfBlk, int(meta.dctType), dCoeffs[c])
-					transformCoeffsToSamplesInto(dCoeffs[c], samples, int(meta.dctType), work.dctScratch)
+					computeLLF(lfBlk, dt, dCoeffs[c])
+					transformCoeffsToSamplesInto(dCoeffs[c], samples, dt, work.dctScratch)
 					pw, ph := ws[c], hs[c]
 					px0 := gcx*8 - oxCh[c]
 					py0 := gcy*8 - oyCh[c]
@@ -1978,6 +2564,9 @@ func reconstructVarDCTPlanesReduced(ctx context.Context, vd *vardctFrameData, fh
 		qmScale[2] = math.Pow(0.8, float64(int(fh.bQMScale)-2))
 	}
 	oim := hdr.opsinMatrix
+	_, biasLUT64 := buildVarDCTBiasLUT(oim)
+	qbnF64 := float64(oim.QuantBiasNumerator)
+	invColourFactor := 1.0 / float64(vd.corr.colourFactor)
 	err := runWorkers(ctx, workers, numGroups, func(_ context.Context, g int) error {
 		gx := g % gxCount
 		gy := g / gxCount
@@ -2016,6 +2605,8 @@ func reconstructVarDCTPlanesReduced(ctx context.Context, vd *vardctFrameData, fh
 				var dCoeffs [3][]float64
 				cx := info.coeffCols / 8
 				cy := info.coeffRows / 8
+				var yMaxX, yMaxY int
+				yHasAC := false
 				for c := range 3 {
 					chHS := vd.chanHShift[c]
 					chVS := vd.chanVShift[c]
@@ -2032,26 +2623,35 @@ func reconstructVarDCTPlanesReduced(ctx context.Context, vd *vardctFrameData, fh
 					dc := work.dcBuf[c][:size]
 					clear(dc)
 					if qArr != nil {
+						b := vd.blockBounds[c][blkIdx]
+						maxX := int(b & 0xff)
+						maxY := int(b >> 8)
+						if c == 1 {
+							yMaxX, yMaxY = maxX, maxY
+							yHasAC = true
+						}
 						dqMat := vd.dequant.matrix(info.quantIdx, c)
 						mulC := mulBase * qmScale[c]
-						qb := float64(oim.QuantBias[c])
-						qbn := float64(oim.QuantBiasNumerator)
-						for y := range info.coeffRows {
-							rOff := y * info.coeffCols
-							for x := range info.coeffCols {
-								if x < cx && y < cy {
-									continue
-								}
+						lut := &biasLUT64[c]
+						cCols := info.coeffCols
+						for y := 0; y <= maxY; y++ {
+							rOff := y * cCols
+							xStart := 0
+							if y < cy {
+								xStart = cx
+							}
+							for x := xStart; x <= maxX; x++ {
 								pos := rOff + x
 								qv := qArr[pos]
 								if qv == 0 {
 									continue
 								}
-								qf := float64(qv)
-								if qv == 1 || qv == -1 {
-									qf *= qb
+								var qf float64
+								if uint32(qv+64) <= 128 {
+									qf = lut[qv+64]
 								} else {
-									qf -= qbn / qf
+									f := float64(qv)
+									qf = f - qbnF64/f
 								}
 								dc[pos] = qf * mulC * dqMat[pos]
 							}
@@ -2059,19 +2659,21 @@ func reconstructVarDCTPlanesReduced(ctx context.Context, vd *vardctFrameData, fh
 					}
 					dCoeffs[c] = dc
 				}
-				if !vd.anySub && dCoeffs[1] != nil && (dCoeffs[0] != nil || dCoeffs[2] != nil) {
+				if !vd.anySub && yHasAC && dCoeffs[1] != nil && (dCoeffs[0] != nil || dCoeffs[2] != nil) {
 					cflX := dCoeffs[0] != nil
 					cflB := dCoeffs[2] != nil
 					cIdx := (gby/8)*vd.corrW + (gbx / 8)
-					kX := float64(vd.corr.baseCorrX) + float64(vd.xFromY[cIdx])/float64(vd.corr.colourFactor)
-					kB := float64(vd.corr.baseCorrB) + float64(vd.bFromY[cIdx])/float64(vd.corr.colourFactor)
+					kX := float64(vd.corr.baseCorrX) + float64(vd.xFromY[cIdx])*invColourFactor
+					kB := float64(vd.corr.baseCorrB) + float64(vd.bFromY[cIdx])*invColourFactor
 					dcY, dcX, dcB := dCoeffs[1], dCoeffs[0], dCoeffs[2]
-					for y := range info.coeffRows {
-						rOff := y * info.coeffCols
-						for x := range info.coeffCols {
-							if x < cx && y < cy {
-								continue
-							}
+					cCols := info.coeffCols
+					for y := 0; y <= yMaxY; y++ {
+						rOff := y * cCols
+						xStart := 0
+						if y < cy {
+							xStart = cx
+						}
+						for x := xStart; x <= yMaxX; x++ {
 							pos := rOff + x
 							if yv := dcY[pos]; yv != 0 {
 								if cflX {

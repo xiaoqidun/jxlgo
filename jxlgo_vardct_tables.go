@@ -16,6 +16,7 @@ package jxlgo
 
 import (
 	"math"
+	"math/bits"
 	"slices"
 	"sync"
 )
@@ -96,6 +97,13 @@ var dctTypes = [numDCTType]dctTypeInfo{
 	dct128x256: {128, 256, 16, 32, 16, 12, 128, 256, true},
 }
 
+// llfScaleTableF64、llfScaleTableF32与s2Sec64Table静态预建大块LLF缩放表与64点Lee逆余弦缩放表
+var (
+	llfScaleTableF64 = buildLLFScaleTableF64()
+	llfScaleTableF32 = buildLLFScaleTableF32(&llfScaleTableF64)
+	s2Sec64Table     = buildS2Sec64Table()
+)
+
 // quantMatrixDims 保存17种VarDCT反量化矩阵的行列尺寸表
 var quantMatrixDims = [17][2]int{
 	{8, 8}, {8, 8}, {8, 8}, {8, 8},
@@ -141,16 +149,14 @@ var afvBasis = [16][16]float64{
 
 // quantSeqA、quantSeqB、quantSeqC、defaultDCT4x4Params、defaultDCT4x8Params保存VarDCT默认反量化矩阵的共享频带衰减序列与子块基准参数
 var (
-	quantSeqA = []float64{-1.025, -0.78, -0.65012, -0.19041574084286472, -0.20819395464, -0.421064, -0.32733845535848671}
-	quantSeqB = []float64{-0.3041958212306401, -0.3633036457487539, -0.35660379990111464, -0.3443074455424403, -0.33699592683512467, -0.30180866526242109, -0.27321683125358037}
-	quantSeqC = []float64{-1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5}
-
+	quantSeqA           = []float64{-1.025, -0.78, -0.65012, -0.19041574084286472, -0.20819395464, -0.421064, -0.32733845535848671}
+	quantSeqB           = []float64{-0.3041958212306401, -0.3633036457487539, -0.35660379990111464, -0.3443074455424403, -0.33699592683512467, -0.30180866526242109, -0.27321683125358037}
+	quantSeqC           = []float64{-1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5}
 	defaultDCT4x4Params = [3][]float64{
 		{2200, 0, 0, 0},
 		{392, 0, 0, 0},
 		{112, -0.25, -0.25, -0.5},
 	}
-
 	defaultDCT4x8Params = [3][]float64{
 		{2198.050556016380522, -0.96269623020744692, -0.76194253026666783, -0.6551140670773547},
 		{764.3655248643528689, -0.92630200888366945, -0.9675229603596517, -0.27845290869168118},
@@ -178,6 +184,47 @@ type dctTypeInfo struct {
 	coeffRows  int
 	coeffCols  int
 	isLargeDCT bool
+}
+
+// buildLLFScaleTableF64 静态预计算6种大尺寸DCT块对应的LLF余弦乘积缩放查找表
+// 返回: [6][32]float64 按尺寸对数偏移索引的双精度缩放表
+func buildLLFScaleTableF64() [6][32]float64 {
+	var t [6][32]float64
+	for p := range 6 {
+		b := 8 << p
+		bf := float64(b)
+		limit := b / 8
+		t[p][0] = 1.0
+		for c := 1; c < limit; c++ {
+			cf := float64(c)
+			inv := math.Cos(cf*math.Pi/(2.0*bf)) * math.Cos(cf*math.Pi/bf) * math.Cos(2.0*cf*math.Pi/bf)
+			t[p][c] = 1.0 / inv
+		}
+	}
+	return t
+}
+
+// buildLLFScaleTableF32 由双精度LLF缩放表转换生成单精度LLF缩放表
+// 入参: src 双精度LLF缩放表指针
+// 返回: [6][32]float32 按尺寸对数偏移索引的单精度缩放表
+func buildLLFScaleTableF32(src *[6][32]float64) [6][32]float32 {
+	var t [6][32]float32
+	for p := range 6 {
+		for c := range 32 {
+			t[p][c] = float32(src[p][c])
+		}
+	}
+	return t
+}
+
+// buildS2Sec64Table 静态预计算64点归一化Lee IDCT所需的sqrt(2)/(2*cos)表
+// 返回: [32]float64 长度为32的双精度系数表
+func buildS2Sec64Table() [32]float64 {
+	var t [32]float64
+	for k := range 32 {
+		t[k] = math.Sqrt2 * 0.5 / math.Cos(math.Pi*(float64(k)+0.5)/64.0)
+	}
+	return t
 }
 
 // naturalCoeffOrder 按扫描顺序组编号懒初始化并返回自然低频优先之字形扫描顺序表
@@ -502,48 +549,6 @@ func idct1D32WithSec(in, out, sec16, s2Sec16, s2Sec32 []float64) {
 		out[i] = u + v
 		out[31-i] = u - v
 	}
-}
-
-// idct1D 执行归一化一维DCT-III逆向变换
-// 入参: in 输入频率系数切片, out 输出空间样本切片, n 变换长度（2的整数次幂）
-func idct1D(in, out []float64, n int) {
-	switch n {
-	case 1:
-		out[0] = in[0]
-		return
-	case 2:
-		a, b := in[0], in[1]
-		out[0] = a + b
-		out[1] = a - b
-		return
-	case 4:
-		idct1D4(in, out)
-		return
-	case 8:
-		idct1D8(in, out)
-		return
-	case 16:
-		_, s2Sec16 := getLeeInv2Cos(4)
-		idct1D16WithSec(in, out, s2Sec16)
-		return
-	case 32:
-		sec16, s2Sec16 := getLeeInv2Cos(4)
-		_, s2Sec32 := getLeeInv2Cos(5)
-		idct1D32WithSec(in, out, sec16, s2Sec16, s2Sec32)
-		return
-	}
-	p := log2Pow2(n)
-	var secs [9][]float64
-	for k := 4; k <= p; k++ {
-		secs[k], _ = getLeeInv2Cos(k)
-	}
-	var scaled [256]float64
-	var scratch [1024]float64
-	scaled[0] = in[0]
-	for m := 1; m < n; m++ {
-		scaled[m] = math.Sqrt2 * in[m]
-	}
-	idct1DFast(scaled[:n], out, scratch[:], n, p, &secs)
 }
 
 // idct1DFast 基于预计算旋转因子的Lee分治算法递归执行一维快速IDCT逆向变换
@@ -967,6 +972,96 @@ func dct2D(samples []float64, rows, cols int) []float64 {
 	return out
 }
 
+// transposeSquareF64 对方阵执行4x4缓存友好分块转置
+// 入参: src 行主序输入方阵, dst 行主序输出方阵, n 方阵边长（4的倍数）
+func transposeSquareF64(src, dst []float64, n int) {
+	_ = src[n*n-1]
+	_ = dst[n*n-1]
+	for r := 0; r < n; r += 4 {
+		s0 := src[r*n:]
+		s1 := src[(r+1)*n:]
+		s2 := src[(r+2)*n:]
+		s3 := src[(r+3)*n:]
+		for c := 0; c < n; c += 4 {
+			d0 := dst[c*n+r:]
+			d1 := dst[(c+1)*n+r:]
+			d2 := dst[(c+2)*n+r:]
+			d3 := dst[(c+3)*n+r:]
+			d0[0], d0[1], d0[2], d0[3] = s0[c], s1[c], s2[c], s3[c]
+			d1[0], d1[1], d1[2], d1[3] = s0[c+1], s1[c+1], s2[c+1], s3[c+1]
+			d2[0], d2[1], d2[2], d2[3] = s0[c+2], s1[c+2], s2[c+2], s3[c+2]
+			d3[0], d3[1], d3[2], d3[3] = s0[c+3], s1[c+3], s2[c+3], s3[c+3]
+		}
+	}
+}
+
+// transposeSquareF32 对单精度方阵执行4x4缓存友好分块转置
+// 入参: src 行主序输入方阵, dst 行主序输出方阵, n 方阵边长（4的倍数）
+func transposeSquareF32(src, dst []float32, n int) {
+	_ = src[n*n-1]
+	_ = dst[n*n-1]
+	for r := 0; r < n; r += 4 {
+		s0 := src[r*n:]
+		s1 := src[(r+1)*n:]
+		s2 := src[(r+2)*n:]
+		s3 := src[(r+3)*n:]
+		for c := 0; c < n; c += 4 {
+			d0 := dst[c*n+r:]
+			d1 := dst[(c+1)*n+r:]
+			d2 := dst[(c+2)*n+r:]
+			d3 := dst[(c+3)*n+r:]
+			d0[0], d0[1], d0[2], d0[3] = s0[c], s1[c], s2[c], s3[c]
+			d1[0], d1[1], d1[2], d1[3] = s0[c+1], s1[c+1], s2[c+1], s3[c+1]
+			d2[0], d2[1], d2[2], d2[3] = s0[c+2], s1[c+2], s2[c+2], s3[c+2]
+			d3[0], d3[1], d3[2], d3[3] = s0[c+3], s1[c+3], s2[c+3], s3[c+3]
+		}
+	}
+}
+
+// idctCol64F64 基于SIMD 32点双精度列IDCT与一级Lee分解执行64行逐列IDCT
+// 入参: src 64xcols源矩阵, dst 64xcols目标矩阵, work 长度至少为64*cols的临时缓冲, cols 列数
+func idctCol64F64(src, dst, work []float64, cols int) {
+	half := 32 * cols
+	ev := work[:half]
+	od := work[half : 2*half]
+	copy(ev[:cols], src[:cols])
+	copy(od[:cols], src[cols:2*cols])
+	for r := 1; r < 32; r++ {
+		copy(ev[r*cols:(r+1)*cols], src[2*r*cols:(2*r+1)*cols])
+		sPrev := src[(2*r-1)*cols : 2*r*cols]
+		sNext := src[(2*r+1)*cols : (2*r+2)*cols]
+		dRow := od[r*cols : (r+1)*cols]
+		_ = sPrev[cols-1]
+		_ = sNext[cols-1]
+		_ = dRow[cols-1]
+		for c := range cols {
+			dRow[c] = sPrev[c] + sNext[c]
+		}
+	}
+	strideBytes := int64(cols) * 8
+	evArgs := idctColF64Args{src: &ev[0], dst: &ev[0], c: &idctSIMDConstF64, strideBytes: strideBytes, cols: int64(cols), unscaled: 0}
+	odArgs := idctColF64Args{src: &od[0], dst: &od[0], c: &idctSIMDConstF64, strideBytes: strideBytes, cols: int64(cols), unscaled: 1}
+	idctCol32F64SIMD(&evArgs)
+	idctCol32F64SIMD(&odArgs)
+	for r := range 32 {
+		s := s2Sec64Table[r]
+		eRow := ev[r*cols : (r+1)*cols]
+		oRow := od[r*cols : (r+1)*cols]
+		dTop := dst[r*cols : (r+1)*cols]
+		dBot := dst[(63-r)*cols : (64-r)*cols]
+		_ = eRow[cols-1]
+		_ = oRow[cols-1]
+		_ = dTop[cols-1]
+		_ = dBot[cols-1]
+		for c := range cols {
+			u := eRow[c]
+			v := oRow[c] * s
+			dTop[c] = u + v
+			dBot[c] = u - v
+		}
+	}
+}
+
 // idct2DInto 将二维频率系数逆变换为空间样本并写入指定输出切片以复用临时缓冲
 // 入参: coeffs 输入二维频率系数, out 输出空间样本切片, rows 目标样本行数, cols 目标样本列数, scratch 可选复用的临时工作缓冲
 func idct2DInto(coeffs, out []float64, rows, cols int, scratch []float64) {
@@ -976,7 +1071,47 @@ func idct2DInto(coeffs, out []float64, rows, cols int, scratch []float64) {
 		return
 	}
 	if rows == 8 && cols == 8 {
-		idct2D8x8(coeffs, out)
+		args := idctColF64Args{src: &coeffs[0], dst: &out[0], c: &idctSIMDConstF64}
+		idct2D8x8F64SIMD(&args)
+		return
+	}
+	if rows == 16 && cols == 16 {
+		var tmp1, tmp2 [256]float64
+		a1 := idctColF64Args{src: &coeffs[0], dst: &tmp1[0], c: &idctSIMDConstF64, strideBytes: 16 * 8, cols: 16}
+		idctCol16F64SIMD(&a1)
+		transposeSquareF64(tmp1[:], tmp2[:], 16)
+		a2 := idctColF64Args{src: &tmp2[0], dst: &out[0], c: &idctSIMDConstF64, strideBytes: 16 * 8, cols: 16}
+		idctCol16F64SIMD(&a2)
+		return
+	}
+	if rows == 32 && cols == 32 {
+		var buf []float64
+		if len(scratch) >= 2048 {
+			buf = scratch[:2048]
+		} else {
+			buf = make([]float64, 2048)
+		}
+		tmp1 := buf[:1024]
+		tmp2 := buf[1024:2048]
+		a1 := idctColF64Args{src: &coeffs[0], dst: &tmp1[0], c: &idctSIMDConstF64, strideBytes: 32 * 8, cols: 32}
+		idctCol32F64SIMD(&a1)
+		transposeSquareF64(tmp1, tmp2, 32)
+		a2 := idctColF64Args{src: &tmp2[0], dst: &out[0], c: &idctSIMDConstF64, strideBytes: 32 * 8, cols: 32}
+		idctCol32F64SIMD(&a2)
+		return
+	}
+	if rows == 64 && cols == 64 {
+		var buf []float64
+		if len(scratch) >= 8192 {
+			buf = scratch[:8192]
+		} else {
+			buf = make([]float64, 8192)
+		}
+		tmp1 := buf[:4096]
+		tmp2 := buf[4096:8192]
+		idctCol64F64(coeffs, tmp1, tmp2, 64)
+		transposeSquareF64(tmp1, tmp2, 64)
+		idctCol64F64(tmp2, out, tmp1, 64)
 		return
 	}
 	var stk [128]float64
@@ -1000,6 +1135,41 @@ func idct2DInto(coeffs, out []float64, rows, cols int, scratch []float64) {
 	columnIDCT(dct1, out, rows, cols)
 }
 
+// idct2DIntoF32 使用SIMD单精度内核将8x8、16x16或32x32频率系数块逆变换为单精度空间样本
+// 入参: coeffs 输入单精度二维频率系数, out 输出单精度空间样本切片, rows 目标样本行数, cols 目标样本列数, scratch 可选复用的单精度临时缓冲
+func idct2DIntoF32(coeffs, out []float32, rows, cols int, scratch []float32) {
+	if rows == 8 && cols == 8 {
+		args := idctColF32Args{src: &coeffs[0], dst: &out[0], c: &idctSIMDConstF32}
+		idct2D8x8F32SIMD(&args)
+		return
+	}
+	if rows == 16 && cols == 16 {
+		var tmp1, tmp2 [256]float32
+		a1 := idctColF32Args{src: &coeffs[0], dst: &tmp1[0], c: &idctSIMDConstF32, strideBytes: 16 * 4, cols: 16}
+		idctCol16F32SIMD(&a1)
+		transposeSquareF32(tmp1[:], tmp2[:], 16)
+		a2 := idctColF32Args{src: &tmp2[0], dst: &out[0], c: &idctSIMDConstF32, strideBytes: 16 * 4, cols: 16}
+		idctCol16F32SIMD(&a2)
+		return
+	}
+	if rows == 32 && cols == 32 {
+		var buf []float32
+		if len(scratch) >= 2048 {
+			buf = scratch[:2048]
+		} else {
+			buf = make([]float32, 2048)
+		}
+		tmp1 := buf[:1024]
+		tmp2 := buf[1024:2048]
+		a1 := idctColF32Args{src: &coeffs[0], dst: &tmp1[0], c: &idctSIMDConstF32, strideBytes: 32 * 4, cols: 32}
+		idctCol32F32SIMD(&a1)
+		transposeSquareF32(tmp1, tmp2, 32)
+		a2 := idctColF32Args{src: &tmp2[0], dst: &out[0], c: &idctSIMDConstF32, strideBytes: 32 * 4, cols: 32}
+		idctCol32F32SIMD(&a2)
+		return
+	}
+}
+
 // idct2D 分配输出切片并执行可分离二维逆向IDCT变换
 // 入参: coeffs 输入二维频率系数, rows 目标样本行数, cols 目标样本列数
 // 返回: []float64 重建后的空间样本切片
@@ -1009,12 +1179,15 @@ func idct2D(coeffs []float64, rows, cols int) []float64 {
 	return out
 }
 
-// scaleF 计算大尺寸VarDCT块低频子块LLF对应的JXL余弦乘积缩放因子
+// scaleF 查表返回大尺寸VarDCT块低频子块LLF对应的JXL余弦乘积缩放因子
 // 入参: c 低频频率坐标, b 对应维度的完整变换尺寸
 // 返回: float64 对应的低频系数缩放倍率
 func scaleF(c, b int) float64 {
 	if c == 0 {
 		return 1.0
+	}
+	if b >= 8 && b <= 256 && (b&(b-1)) == 0 && c > 0 && c < 32 {
+		return llfScaleTableF64[bits.TrailingZeros(uint(b))-3][c]
 	}
 	bf := float64(b)
 	cf := float64(c)
@@ -1022,7 +1195,7 @@ func scaleF(c, b int) float64 {
 	return 1.0 / inv
 }
 
-// computeLLF 将8x8网格低频平面值正向变换并缩放填入大尺寸DCT块的低频系数区
+// computeLLF 将8x8网格低频平面值正向变换并查表缩放填入大尺寸DCT块的低频系数区
 // 入参: lfBlock 覆盖网格的低频平面值切片, dctType 变长DCT类型编号, dstCoeffs 待写入低频项的目标系数数组
 func computeLLF(lfBlock []float64, dctType int, dstCoeffs []float64) {
 	info := dctTypes[dctType]
@@ -1045,10 +1218,49 @@ func computeLLF(lfBlock []float64, dctType int, dstCoeffs []float64) {
 		dc = dcLarge[:n]
 		dct2DInto(lfBlock, dc, rows, cols, scLarge[:3*n])
 	}
+	sfRow := &llfScaleTableF64[bits.TrailingZeros(uint(info.coeffRows))-3]
+	sfCol := &llfScaleTableF64[bits.TrailingZeros(uint(info.coeffCols))-3]
 	for y := range cy {
-		sfY := scaleF(y, info.coeffRows)
+		sfY := sfRow[y]
+		dOff := y * info.coeffCols
+		sOff := y * cx
 		for x := range cx {
-			dstCoeffs[y*info.coeffCols+x] = dc[y*cx+x] * sfY * scaleF(x, info.coeffCols)
+			dstCoeffs[dOff+x] = dc[sOff+x] * sfY * sfCol[x]
+		}
+	}
+}
+
+// computeLLFF32 将8x8网格低频平面值正向变换并查表缩放填入单精度大尺寸DCT块的低频系数区
+// 入参: lfBlock 覆盖网格的双精度低频平面值切片, dctType 变长DCT类型编号, dstCoeffs 待写入低频项的单精度目标系数数组
+func computeLLFF32(lfBlock []float64, dctType int, dstCoeffs []float32) {
+	info := dctTypes[dctType]
+	if !info.isLargeDCT || (info.coveredX == 1 && info.coveredY == 1) {
+		dstCoeffs[0] = float32(lfBlock[0])
+		return
+	}
+	rows, cols := info.coveredY, info.coveredX
+	cx := info.coeffCols / 8
+	cy := info.coeffRows / 8
+	n := rows * cols
+	var dc []float64
+	var dcSmall [64]float64
+	if n <= 64 {
+		dc = dcSmall[:n]
+		dct2DInto(lfBlock, dc, rows, cols, nil)
+	} else {
+		var dcLarge [1024]float64
+		var scLarge [3072]float64
+		dc = dcLarge[:n]
+		dct2DInto(lfBlock, dc, rows, cols, scLarge[:3*n])
+	}
+	sfRow := &llfScaleTableF64[bits.TrailingZeros(uint(info.coeffRows))-3]
+	sfCol := &llfScaleTableF64[bits.TrailingZeros(uint(info.coeffCols))-3]
+	for y := range cy {
+		sfY := sfRow[y]
+		dOff := y * info.coeffCols
+		sOff := y * cx
+		for x := range cx {
+			dstCoeffs[dOff+x] = float32(dc[sOff+x] * sfY * sfCol[x])
 		}
 	}
 }

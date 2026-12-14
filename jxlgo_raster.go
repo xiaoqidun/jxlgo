@@ -21,6 +21,8 @@ import (
 	"image/color"
 	"math"
 	"math/bits"
+	"runtime"
+	"sync"
 )
 
 // Raster 表示解码或待编码的高精度多通道像素平面
@@ -119,6 +121,19 @@ func (r *Raster) Clone() *Raster {
 		}
 	}
 	return cp
+}
+
+// FloatPlanes 返回光栅的浮点像素平面切片，当仅保存无损IntPlanes时按需并行物化转换而不修改接收者
+// 返回: [][]float32 浮点像素平面切片
+func (r *Raster) FloatPlanes() [][]float32 {
+	if r == nil || r.Width <= 0 || r.Height <= 0 || r.ColorChannels <= 0 {
+		return nil
+	}
+	hi, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
+	if hi != 0 || nPixU > uint(int(^uint(0)>>1)) {
+		return nil
+	}
+	return r.floatPlanes(int(nPixU))
 }
 
 // Bounds 返回Raster的像素边界矩形，接收者为nil或尺寸无效时返回空矩形
@@ -306,6 +321,228 @@ func (r *Raster) Display(ctx context.Context, opts *DisplayOptions) (image.Image
 	return target.Image(), nil
 }
 
+// clampInt32ToU8 将int32样本钳制到0至255范围的uint8值
+// 入参: v 原始整数样本值
+// 返回: uint8 钳制后的8位无符号样本
+func clampInt32ToU8(v int32) uint8 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= 255 {
+		return 255
+	}
+	return uint8(v)
+}
+
+// clampInt32ToU16 将int32样本钳制到0至65535范围的uint16值
+// 入参: v 原始整数样本值
+// 返回: uint16 钳制后的16位无符号样本
+func clampInt32ToU16(v int32) uint16 {
+	if v <= 0 {
+		return 0
+	}
+	if v >= 65535 {
+		return 65535
+	}
+	return uint16(v)
+}
+
+// parallelRows 按行区间将图像处理任务切分到多核并发执行，小图直接内联执行避免调度开销
+// 入参: w 图像宽度, h 图像高度, fn 处理闭开行区间[y0,y1)的工作函数
+func parallelRows(w, h int, fn func(y0, y1 int)) {
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || w*h < 65536 || h < 32 {
+		fn(0, h)
+		return
+	}
+	if maxW := h / 16; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for i := 1; i < nw; i++ {
+		y0 := i * h / nw
+		y1 := (i + 1) * h / nw
+		go func(sy, ey int) {
+			fn(sy, ey)
+			wg.Done()
+		}(y0, y1)
+	}
+	fn(0, h/nw)
+	wg.Wait()
+}
+
+// imageFromIntPlanes 在仅持有无损8位或16位整数平面且无CMYK黑版时直接输出标准库image.Image，避免浮点平面分配
+// 入参: nPix 单平面像素总数, alphaIdx Alpha通道索引, highDepth 是否输出16位高色深图像
+// 返回: image.Image 转换后的标准库图像, bool 是否命中整数直通快路径
+func (r *Raster) imageFromIntPlanes(nPix, alphaIdx int, highDepth bool) (image.Image, bool) {
+	if r.BitDepth.FloatSample || (r.BitDepth.BitsPerSample != 8 && r.BitDepth.BitsPerSample != 16) {
+		return nil, false
+	}
+	if len(r.IntPlanes) < r.ColorChannels {
+		return nil, false
+	}
+	bps := r.BitDepth.BitsPerSample
+	if (bps == 16) != highDepth {
+		return nil, false
+	}
+	var aInt []int32
+	premul := false
+	if alphaIdx >= 0 {
+		chIdx := r.ColorChannels + alphaIdx
+		if chIdx >= len(r.IntPlanes) || len(r.IntPlanes[chIdx]) < nPix {
+			return nil, false
+		}
+		ecBD := r.ExtraChannels[alphaIdx].BitDepth
+		if ecBD.FloatSample || ecBD.BitsPerSample != bps {
+			return nil, false
+		}
+		aInt = r.IntPlanes[chIdx]
+		premul = r.ExtraChannels[alphaIdx].AlphaAssociated
+	}
+	w, h := r.Width, r.Height
+	rect := image.Rect(0, 0, w, h)
+	if r.ColorChannels == 1 && alphaIdx < 0 {
+		yP := r.IntPlanes[0]
+		if len(yP) < nPix {
+			return nil, false
+		}
+		if highDepth {
+			img := image.NewGray16(rect)
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					sRow := yP[y*w : (y+1)*w]
+					dRow := img.Pix[y*img.Stride : y*img.Stride+w*2]
+					for x, sv := range sRow {
+						v := clampInt32ToU16(sv)
+						dRow[x*2] = byte(v >> 8)
+						dRow[x*2+1] = byte(v)
+					}
+				}
+			})
+			return img, true
+		}
+		img := image.NewGray(rect)
+		parallelRows(w, h, func(y0, y1 int) {
+			for y := y0; y < y1; y++ {
+				sRow := yP[y*w : (y+1)*w]
+				dRow := img.Pix[y*img.Stride : y*img.Stride+w]
+				for x, sv := range sRow {
+					dRow[x] = clampInt32ToU8(sv)
+				}
+			}
+		})
+		return img, true
+	}
+	var rInt, gInt, bInt []int32
+	if r.ColorChannels == 1 {
+		rInt, gInt, bInt = r.IntPlanes[0], r.IntPlanes[0], r.IntPlanes[0]
+	} else if len(r.IntPlanes) >= 3 {
+		rInt, gInt, bInt = r.IntPlanes[0], r.IntPlanes[1], r.IntPlanes[2]
+	}
+	if len(rInt) < nPix || len(gInt) < nPix || len(bInt) < nPix {
+		return nil, false
+	}
+	if highDepth {
+		if premul {
+			img := image.NewRGBA64(rect)
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					off := y * w
+					dRow := img.Pix[y*img.Stride : y*img.Stride+w*8]
+					for x := range w {
+						av := clampInt32ToU16(aInt[off+x])
+						rv := min(clampInt32ToU16(rInt[off+x]), av)
+						gv := min(clampInt32ToU16(gInt[off+x]), av)
+						bv := min(clampInt32ToU16(bInt[off+x]), av)
+						o := x * 8
+						dRow[o], dRow[o+1] = byte(rv>>8), byte(rv)
+						dRow[o+2], dRow[o+3] = byte(gv>>8), byte(gv)
+						dRow[o+4], dRow[o+5] = byte(bv>>8), byte(bv)
+						dRow[o+6], dRow[o+7] = byte(av>>8), byte(av)
+					}
+				}
+			})
+			return img, true
+		}
+		img := image.NewNRGBA64(rect)
+		parallelRows(w, h, func(y0, y1 int) {
+			for y := y0; y < y1; y++ {
+				off := y * w
+				dRow := img.Pix[y*img.Stride : y*img.Stride+w*8]
+				if aInt != nil {
+					for x := range w {
+						rv := clampInt32ToU16(rInt[off+x])
+						gv := clampInt32ToU16(gInt[off+x])
+						bv := clampInt32ToU16(bInt[off+x])
+						av := clampInt32ToU16(aInt[off+x])
+						o := x * 8
+						dRow[o], dRow[o+1] = byte(rv>>8), byte(rv)
+						dRow[o+2], dRow[o+3] = byte(gv>>8), byte(gv)
+						dRow[o+4], dRow[o+5] = byte(bv>>8), byte(bv)
+						dRow[o+6], dRow[o+7] = byte(av>>8), byte(av)
+					}
+				} else {
+					for x := range w {
+						rv := clampInt32ToU16(rInt[off+x])
+						gv := clampInt32ToU16(gInt[off+x])
+						bv := clampInt32ToU16(bInt[off+x])
+						o := x * 8
+						dRow[o], dRow[o+1] = byte(rv>>8), byte(rv)
+						dRow[o+2], dRow[o+3] = byte(gv>>8), byte(gv)
+						dRow[o+4], dRow[o+5] = byte(bv>>8), byte(bv)
+						dRow[o+6], dRow[o+7] = 0xff, 0xff
+					}
+				}
+			}
+		})
+		return img, true
+	}
+	if premul {
+		img := image.NewRGBA(rect)
+		parallelRows(w, h, func(y0, y1 int) {
+			for y := y0; y < y1; y++ {
+				off := y * w
+				dRow := img.Pix[y*img.Stride : y*img.Stride+w*4]
+				for x := range w {
+					av := clampInt32ToU8(aInt[off+x])
+					o := x * 4
+					dRow[o] = min(clampInt32ToU8(rInt[off+x]), av)
+					dRow[o+1] = min(clampInt32ToU8(gInt[off+x]), av)
+					dRow[o+2] = min(clampInt32ToU8(bInt[off+x]), av)
+					dRow[o+3] = av
+				}
+			}
+		})
+		return img, true
+	}
+	img := image.NewNRGBA(rect)
+	parallelRows(w, h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			off := y * w
+			dRow := img.Pix[y*img.Stride : y*img.Stride+w*4]
+			if aInt != nil {
+				for x := range w {
+					o := x * 4
+					dRow[o] = clampInt32ToU8(rInt[off+x])
+					dRow[o+1] = clampInt32ToU8(gInt[off+x])
+					dRow[o+2] = clampInt32ToU8(bInt[off+x])
+					dRow[o+3] = clampInt32ToU8(aInt[off+x])
+				}
+			} else {
+				for x := range w {
+					o := x * 4
+					dRow[o] = clampInt32ToU8(rInt[off+x])
+					dRow[o+1] = clampInt32ToU8(gInt[off+x])
+					dRow[o+2] = clampInt32ToU8(bInt[off+x])
+					dRow[o+3] = 255
+				}
+			}
+		}
+	})
+	return img, true
+}
+
 // Image 将Raster转换为最匹配的标准库image.Image
 // 返回: image.Image 转换后的标准库图像
 func (r *Raster) Image() image.Image {
@@ -317,8 +554,6 @@ func (r *Raster) Image() image.Image {
 		return image.NewNRGBA(image.Rectangle{})
 	}
 	nPix := int(nPixU)
-	planes := r.floatPlanes(nPix)
-	rect := image.Rect(0, 0, r.Width, r.Height)
 	alphaIdx := r.AlphaIndex()
 	blackIdx := r.BlackIndex()
 	highDepth := r.BitDepth.FloatSample || r.BitDepth.BitsPerSample > 8
@@ -328,6 +563,13 @@ func (r *Raster) Image() image.Image {
 	if blackIdx >= 0 && (r.ExtraChannels[blackIdx].BitDepth.FloatSample || r.ExtraChannels[blackIdx].BitDepth.BitsPerSample > 8) {
 		highDepth = true
 	}
+	if len(r.Planes) == 0 && blackIdx < 0 {
+		if img, ok := r.imageFromIntPlanes(nPix, alphaIdx, highDepth); ok {
+			return img
+		}
+	}
+	planes := r.floatPlanes(nPix)
+	rect := image.Rect(0, 0, r.Width, r.Height)
 	if r.ColorChannels == 3 && blackIdx >= 0 && len(planes) > 3+blackIdx {
 		cPlane := planes[0]
 		mPlane := planes[1]
@@ -1202,6 +1444,561 @@ func (f PixelFormat) BytesPerPixel() int {
 	}
 }
 
+// packWriteSample 将单个浮点样本按目标采样类型与字节序写入字节切片并返回写入字节数
+// 入参: buf 目标字节切片, v 浮点样本值, st 目标采样类型, bo 字节序
+// 返回: int 实际写入字节数
+func packWriteSample(buf []byte, v float32, st SampleType, bo binary.ByteOrder) int {
+	switch st {
+	case SampleUint8:
+		buf[0] = floatToUint8(v)
+		return 1
+	case SampleUint16:
+		bo.PutUint16(buf[:2], floatToUint16(v))
+		return 2
+	case SampleFloat16:
+		bo.PutUint16(buf[:2], f32ToF16IEEE(v))
+		return 2
+	default:
+		bo.PutUint32(buf[:4], math.Float32bits(v))
+		return 4
+	}
+}
+
+// packIntToBuffer 在仅持有无损8位或16位整数平面且格式匹配时直接多核打包至PixelBuffer，避免浮点平面物化
+// 入参: dst 目标像素缓冲区, nPix 单平面像素总数, stride 行步长, alphaIdx Alpha通道索引, bo 字节序
+// 返回: bool 是否命中整数直通打包快路径
+func (r *Raster) packIntToBuffer(dst *PixelBuffer, nPix, stride, alphaIdx int, bo binary.ByteOrder) bool {
+	if r.BitDepth.FloatSample || len(r.IntPlanes) < r.ColorChannels {
+		return false
+	}
+	st := dst.Format.SampleType
+	layout := dst.Format.Layout
+	if layout == PixelCMYK || layout == PixelCMYKA {
+		return false
+	}
+	if r.ColorChannels >= 3 && (layout == PixelGray || layout == PixelGrayAlpha) {
+		return false
+	}
+	if st != SampleUint8 && st != SampleUint16 {
+		return false
+	}
+	wantBPS := uint32(8)
+	if st == SampleUint16 {
+		wantBPS = 16
+	}
+	if r.BitDepth.BitsPerSample != wantBPS {
+		return false
+	}
+	hasDstAlpha := layout == PixelGrayAlpha || layout == PixelRGBA || layout == PixelBGRA || layout == PixelARGB || layout == PixelABGR
+	wantPremul := hasDstAlpha && dst.Format.Premultiplied
+	var aP []int32
+	srcPremul := false
+	if alphaIdx >= 0 {
+		chIdx := r.ColorChannels + alphaIdx
+		if chIdx >= len(r.IntPlanes) || len(r.IntPlanes[chIdx]) < nPix {
+			return false
+		}
+		ecBD := r.ExtraChannels[alphaIdx].BitDepth
+		if ecBD.FloatSample || ecBD.BitsPerSample != wantBPS {
+			return false
+		}
+		aP = r.IntPlanes[chIdx]
+		srcPremul = r.ExtraChannels[alphaIdx].AlphaAssociated
+	}
+	if aP != nil && ((!hasDstAlpha && srcPremul) || (hasDstAlpha && wantPremul != srcPremul)) {
+		return false
+	}
+	rP := r.IntPlanes[0]
+	var gP, bP []int32
+	if r.ColorChannels >= 3 {
+		gP, bP = r.IntPlanes[1], r.IntPlanes[2]
+	} else {
+		gP, bP = rP, rP
+	}
+	if len(rP) < nPix || len(gP) < nPix || len(bP) < nPix {
+		return false
+	}
+	w, h := r.Width, r.Height
+	data := dst.Data
+	if st == SampleUint8 {
+		parallelRows(w, h, func(y0, y1 int) {
+			for y := y0; y < y1; y++ {
+				in := y * w
+				out := data[y*stride:]
+				switch layout {
+				case PixelGray:
+					for x := range w {
+						out[x] = clampInt32ToU8(rP[in+x])
+					}
+				case PixelGrayAlpha:
+					if aP != nil {
+						for x := range w {
+							o := x * 2
+							out[o] = clampInt32ToU8(rP[in+x])
+							out[o+1] = clampInt32ToU8(aP[in+x])
+						}
+					} else {
+						for x := range w {
+							o := x * 2
+							out[o] = clampInt32ToU8(rP[in+x])
+							out[o+1] = 255
+						}
+					}
+				case PixelRGB:
+					for x := range w {
+						o := x * 3
+						out[o] = clampInt32ToU8(rP[in+x])
+						out[o+1] = clampInt32ToU8(gP[in+x])
+						out[o+2] = clampInt32ToU8(bP[in+x])
+					}
+				case PixelBGR:
+					for x := range w {
+						o := x * 3
+						out[o] = clampInt32ToU8(bP[in+x])
+						out[o+1] = clampInt32ToU8(gP[in+x])
+						out[o+2] = clampInt32ToU8(rP[in+x])
+					}
+				case PixelRGBA:
+					if aP != nil {
+						for x := range w {
+							o := x * 4
+							out[o] = clampInt32ToU8(rP[in+x])
+							out[o+1] = clampInt32ToU8(gP[in+x])
+							out[o+2] = clampInt32ToU8(bP[in+x])
+							out[o+3] = clampInt32ToU8(aP[in+x])
+						}
+					} else {
+						for x := range w {
+							o := x * 4
+							out[o] = clampInt32ToU8(rP[in+x])
+							out[o+1] = clampInt32ToU8(gP[in+x])
+							out[o+2] = clampInt32ToU8(bP[in+x])
+							out[o+3] = 255
+						}
+					}
+				case PixelBGRA:
+					if aP != nil {
+						for x := range w {
+							o := x * 4
+							out[o] = clampInt32ToU8(bP[in+x])
+							out[o+1] = clampInt32ToU8(gP[in+x])
+							out[o+2] = clampInt32ToU8(rP[in+x])
+							out[o+3] = clampInt32ToU8(aP[in+x])
+						}
+					} else {
+						for x := range w {
+							o := x * 4
+							out[o] = clampInt32ToU8(bP[in+x])
+							out[o+1] = clampInt32ToU8(gP[in+x])
+							out[o+2] = clampInt32ToU8(rP[in+x])
+							out[o+3] = 255
+						}
+					}
+				case PixelARGB:
+					if aP != nil {
+						for x := range w {
+							o := x * 4
+							out[o] = clampInt32ToU8(aP[in+x])
+							out[o+1] = clampInt32ToU8(rP[in+x])
+							out[o+2] = clampInt32ToU8(gP[in+x])
+							out[o+3] = clampInt32ToU8(bP[in+x])
+						}
+					} else {
+						for x := range w {
+							o := x * 4
+							out[o] = 255
+							out[o+1] = clampInt32ToU8(rP[in+x])
+							out[o+2] = clampInt32ToU8(gP[in+x])
+							out[o+3] = clampInt32ToU8(bP[in+x])
+						}
+					}
+				case PixelABGR:
+					if aP != nil {
+						for x := range w {
+							o := x * 4
+							out[o] = clampInt32ToU8(aP[in+x])
+							out[o+1] = clampInt32ToU8(bP[in+x])
+							out[o+2] = clampInt32ToU8(gP[in+x])
+							out[o+3] = clampInt32ToU8(rP[in+x])
+						}
+					} else {
+						for x := range w {
+							o := x * 4
+							out[o] = 255
+							out[o+1] = clampInt32ToU8(bP[in+x])
+							out[o+2] = clampInt32ToU8(gP[in+x])
+							out[o+3] = clampInt32ToU8(rP[in+x])
+						}
+					}
+				case PixelRGBX:
+					for x := range w {
+						o := x * 4
+						out[o] = clampInt32ToU8(rP[in+x])
+						out[o+1] = clampInt32ToU8(gP[in+x])
+						out[o+2] = clampInt32ToU8(bP[in+x])
+						out[o+3] = 255
+					}
+				case PixelBGRX:
+					for x := range w {
+						o := x * 4
+						out[o] = clampInt32ToU8(bP[in+x])
+						out[o+1] = clampInt32ToU8(gP[in+x])
+						out[o+2] = clampInt32ToU8(rP[in+x])
+						out[o+3] = 255
+					}
+				}
+			}
+		})
+		return true
+	}
+	parallelRows(w, h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			in := y * w
+			out := data[y*stride:]
+			switch layout {
+			case PixelGray:
+				for x := range w {
+					bo.PutUint16(out[x*2:x*2+2], clampInt32ToU16(rP[in+x]))
+				}
+			case PixelGrayAlpha:
+				for x := range w {
+					o := x * 4
+					av := uint16(65535)
+					if aP != nil {
+						av = clampInt32ToU16(aP[in+x])
+					}
+					bo.PutUint16(out[o:o+2], clampInt32ToU16(rP[in+x]))
+					bo.PutUint16(out[o+2:o+4], av)
+				}
+			case PixelRGB:
+				for x := range w {
+					o := x * 6
+					bo.PutUint16(out[o:o+2], clampInt32ToU16(rP[in+x]))
+					bo.PutUint16(out[o+2:o+4], clampInt32ToU16(gP[in+x]))
+					bo.PutUint16(out[o+4:o+6], clampInt32ToU16(bP[in+x]))
+				}
+			case PixelBGR:
+				for x := range w {
+					o := x * 6
+					bo.PutUint16(out[o:o+2], clampInt32ToU16(bP[in+x]))
+					bo.PutUint16(out[o+2:o+4], clampInt32ToU16(gP[in+x]))
+					bo.PutUint16(out[o+4:o+6], clampInt32ToU16(rP[in+x]))
+				}
+			case PixelRGBA:
+				for x := range w {
+					o := x * 8
+					av := uint16(65535)
+					if aP != nil {
+						av = clampInt32ToU16(aP[in+x])
+					}
+					bo.PutUint16(out[o:o+2], clampInt32ToU16(rP[in+x]))
+					bo.PutUint16(out[o+2:o+4], clampInt32ToU16(gP[in+x]))
+					bo.PutUint16(out[o+4:o+6], clampInt32ToU16(bP[in+x]))
+					bo.PutUint16(out[o+6:o+8], av)
+				}
+			case PixelBGRA:
+				for x := range w {
+					o := x * 8
+					av := uint16(65535)
+					if aP != nil {
+						av = clampInt32ToU16(aP[in+x])
+					}
+					bo.PutUint16(out[o:o+2], clampInt32ToU16(bP[in+x]))
+					bo.PutUint16(out[o+2:o+4], clampInt32ToU16(gP[in+x]))
+					bo.PutUint16(out[o+4:o+6], clampInt32ToU16(rP[in+x]))
+					bo.PutUint16(out[o+6:o+8], av)
+				}
+			case PixelARGB:
+				for x := range w {
+					o := x * 8
+					av := uint16(65535)
+					if aP != nil {
+						av = clampInt32ToU16(aP[in+x])
+					}
+					bo.PutUint16(out[o:o+2], av)
+					bo.PutUint16(out[o+2:o+4], clampInt32ToU16(rP[in+x]))
+					bo.PutUint16(out[o+4:o+6], clampInt32ToU16(gP[in+x]))
+					bo.PutUint16(out[o+6:o+8], clampInt32ToU16(bP[in+x]))
+				}
+			case PixelABGR:
+				for x := range w {
+					o := x * 8
+					av := uint16(65535)
+					if aP != nil {
+						av = clampInt32ToU16(aP[in+x])
+					}
+					bo.PutUint16(out[o:o+2], av)
+					bo.PutUint16(out[o+2:o+4], clampInt32ToU16(bP[in+x]))
+					bo.PutUint16(out[o+4:o+6], clampInt32ToU16(gP[in+x]))
+					bo.PutUint16(out[o+6:o+8], clampInt32ToU16(rP[in+x]))
+				}
+			case PixelRGBX:
+				for x := range w {
+					o := x * 8
+					bo.PutUint16(out[o:o+2], clampInt32ToU16(rP[in+x]))
+					bo.PutUint16(out[o+2:o+4], clampInt32ToU16(gP[in+x]))
+					bo.PutUint16(out[o+4:o+6], clampInt32ToU16(bP[in+x]))
+					bo.PutUint16(out[o+6:o+8], 65535)
+				}
+			case PixelBGRX:
+				for x := range w {
+					o := x * 8
+					bo.PutUint16(out[o:o+2], clampInt32ToU16(bP[in+x]))
+					bo.PutUint16(out[o+2:o+4], clampInt32ToU16(gP[in+x]))
+					bo.PutUint16(out[o+4:o+6], clampInt32ToU16(rP[in+x]))
+					bo.PutUint16(out[o+6:o+8], 65535)
+				}
+			}
+		}
+	})
+	return true
+}
+
+// packFloatFast 针对高频浮点到U8/U16/F32无复杂色彩与预乘变换的布局执行无闭包多核特化打包
+// 入参: data 目标字节切片, w 图像宽度, h 图像高度, stride 行步长, rP 红色平面, gP 绿色平面, bP 蓝色平面, aP 可选Alpha平面, st 目标采样类型, layout 目标像素布局, bo 字节序
+// 返回: bool 是否命中浮点特化快路径
+func packFloatFast(data []byte, w, h, stride int, rP, gP, bP, aP []float32, st SampleType, layout PixelLayout, bo binary.ByteOrder) bool {
+	switch st {
+	case SampleUint8:
+		switch layout {
+		case PixelRGB:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					for x := range w {
+						o := x * 3
+						out[o] = floatToUint8(rP[in+x])
+						out[o+1] = floatToUint8(gP[in+x])
+						out[o+2] = floatToUint8(bP[in+x])
+					}
+				}
+			})
+			return true
+		case PixelBGR:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					for x := range w {
+						o := x * 3
+						out[o] = floatToUint8(bP[in+x])
+						out[o+1] = floatToUint8(gP[in+x])
+						out[o+2] = floatToUint8(rP[in+x])
+					}
+				}
+			})
+			return true
+		case PixelRGBA:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					if aP != nil {
+						for x := range w {
+							o := x * 4
+							out[o] = floatToUint8(rP[in+x])
+							out[o+1] = floatToUint8(gP[in+x])
+							out[o+2] = floatToUint8(bP[in+x])
+							out[o+3] = floatToUint8(aP[in+x])
+						}
+					} else {
+						for x := range w {
+							o := x * 4
+							out[o] = floatToUint8(rP[in+x])
+							out[o+1] = floatToUint8(gP[in+x])
+							out[o+2] = floatToUint8(bP[in+x])
+							out[o+3] = 255
+						}
+					}
+				}
+			})
+			return true
+		case PixelBGRA:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					if aP != nil {
+						for x := range w {
+							o := x * 4
+							out[o] = floatToUint8(bP[in+x])
+							out[o+1] = floatToUint8(gP[in+x])
+							out[o+2] = floatToUint8(rP[in+x])
+							out[o+3] = floatToUint8(aP[in+x])
+						}
+					} else {
+						for x := range w {
+							o := x * 4
+							out[o] = floatToUint8(bP[in+x])
+							out[o+1] = floatToUint8(gP[in+x])
+							out[o+2] = floatToUint8(rP[in+x])
+							out[o+3] = 255
+						}
+					}
+				}
+			})
+			return true
+		case PixelRGBX:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					for x := range w {
+						o := x * 4
+						out[o] = floatToUint8(rP[in+x])
+						out[o+1] = floatToUint8(gP[in+x])
+						out[o+2] = floatToUint8(bP[in+x])
+						out[o+3] = 255
+					}
+				}
+			})
+			return true
+		case PixelBGRX:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					for x := range w {
+						o := x * 4
+						out[o] = floatToUint8(bP[in+x])
+						out[o+1] = floatToUint8(gP[in+x])
+						out[o+2] = floatToUint8(rP[in+x])
+						out[o+3] = 255
+					}
+				}
+			})
+			return true
+		case PixelGray:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					for x := range w {
+						out[x] = floatToUint8(rP[in+x])
+					}
+				}
+			})
+			return true
+		}
+	case SampleUint16:
+		switch layout {
+		case PixelRGB:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					for x := range w {
+						o := x * 6
+						bo.PutUint16(out[o:o+2], floatToUint16(rP[in+x]))
+						bo.PutUint16(out[o+2:o+4], floatToUint16(gP[in+x]))
+						bo.PutUint16(out[o+4:o+6], floatToUint16(bP[in+x]))
+					}
+				}
+			})
+			return true
+		case PixelRGBA:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					for x := range w {
+						o := x * 8
+						av := uint16(65535)
+						if aP != nil {
+							av = floatToUint16(aP[in+x])
+						}
+						bo.PutUint16(out[o:o+2], floatToUint16(rP[in+x]))
+						bo.PutUint16(out[o+2:o+4], floatToUint16(gP[in+x]))
+						bo.PutUint16(out[o+4:o+6], floatToUint16(bP[in+x]))
+						bo.PutUint16(out[o+6:o+8], av)
+					}
+				}
+			})
+			return true
+		case PixelBGRA:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					for x := range w {
+						o := x * 8
+						av := uint16(65535)
+						if aP != nil {
+							av = floatToUint16(aP[in+x])
+						}
+						bo.PutUint16(out[o:o+2], floatToUint16(bP[in+x]))
+						bo.PutUint16(out[o+2:o+4], floatToUint16(gP[in+x]))
+						bo.PutUint16(out[o+4:o+6], floatToUint16(rP[in+x]))
+						bo.PutUint16(out[o+6:o+8], av)
+					}
+				}
+			})
+			return true
+		case PixelGray:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					for x := range w {
+						bo.PutUint16(out[x*2:x*2+2], floatToUint16(rP[in+x]))
+					}
+				}
+			})
+			return true
+		}
+	case SampleFloat32:
+		switch layout {
+		case PixelRGB:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					for x := range w {
+						o := x * 12
+						bo.PutUint32(out[o:o+4], math.Float32bits(rP[in+x]))
+						bo.PutUint32(out[o+4:o+8], math.Float32bits(gP[in+x]))
+						bo.PutUint32(out[o+8:o+12], math.Float32bits(bP[in+x]))
+					}
+				}
+			})
+			return true
+		case PixelRGBA:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					const oneBits = uint32(0x3f800000)
+					for x := range w {
+						o := x * 16
+						av := oneBits
+						if aP != nil {
+							av = math.Float32bits(aP[in+x])
+						}
+						bo.PutUint32(out[o:o+4], math.Float32bits(rP[in+x]))
+						bo.PutUint32(out[o+4:o+8], math.Float32bits(gP[in+x]))
+						bo.PutUint32(out[o+8:o+12], math.Float32bits(bP[in+x]))
+						bo.PutUint32(out[o+12:o+16], av)
+					}
+				}
+			})
+			return true
+		case PixelGray:
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					in := y * w
+					out := data[y*stride:]
+					for x := range w {
+						bo.PutUint32(out[x*4:x*4+4], math.Float32bits(rP[in+x]))
+					}
+				}
+			})
+			return true
+		}
+	}
+	return false
+}
+
 // PackTo 将光栅平面按目标像素格式与行步长打包写入交错像素缓冲，dst.Data为nil时自动分配
 // 入参: dst 目标交错像素缓冲
 // 返回: error 光栅或缓冲参数无效时返回错误
@@ -1218,20 +2015,6 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 		return formatErr("raster", "raster dimensions overflow")
 	}
 	nPix := int(nPixU)
-	planes := r.floatPlanes(nPix)
-	if len(planes) < r.ColorChannels {
-		return formatErr("raster", "invalid raster dimensions or planes")
-	}
-	rP := planes[0]
-	var gP, bP []float32
-	if r.ColorChannels >= 3 {
-		gP, bP = planes[1], planes[2]
-	} else {
-		gP, bP = rP, rP
-	}
-	if len(rP) < nPix || len(gP) < nPix || len(bP) < nPix {
-		return formatErr("raster", "truncated raster planes")
-	}
 	bpp := dst.Format.BytesPerPixel()
 	if bpp == 0 {
 		return formatErr("raster", "unsupported pixel format")
@@ -1262,45 +2045,51 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 	} else if uint(len(dst.Data)) < minBytes {
 		return formatErr("raster", "pixel buffer data too small")
 	}
-	dst.Width = r.Width
-	dst.Height = r.Height
-	dst.Stride = stride
 	bo := dst.Format.ByteOrder
 	if bo == nil {
 		bo = binary.LittleEndian
 	}
 	alphaIdx := r.AlphaIndex()
+	blackIdx := r.BlackIndex()
+	if len(r.Planes) == 0 && blackIdx < 0 && r.packIntToBuffer(dst, nPix, stride, alphaIdx, bo) {
+		dst.Width = r.Width
+		dst.Height = r.Height
+		dst.Stride = stride
+		ceCopy := r.ColorEncoding
+		dst.ColorEncoding = &ceCopy
+		if len(r.ICCProfile) > 0 {
+			dst.ICCProfile = append([]byte(nil), r.ICCProfile...)
+		} else {
+			dst.ICCProfile = nil
+		}
+		return nil
+	}
+	planes := r.floatPlanes(nPix)
+	if len(planes) < r.ColorChannels {
+		return formatErr("raster", "invalid raster dimensions or planes")
+	}
+	rP := planes[0]
+	var gP, bP []float32
+	if r.ColorChannels >= 3 {
+		gP, bP = planes[1], planes[2]
+	} else {
+		gP, bP = rP, rP
+	}
+	if len(rP) < nPix || len(gP) < nPix || len(bP) < nPix {
+		return formatErr("raster", "truncated raster planes")
+	}
+	dst.Width = r.Width
+	dst.Height = r.Height
+	dst.Stride = stride
 	var aP []float32
 	srcPremul := false
 	if alphaIdx >= 0 && r.ColorChannels+alphaIdx < len(planes) && len(planes[r.ColorChannels+alphaIdx]) >= nPix {
 		aP = planes[r.ColorChannels+alphaIdx]
 		srcPremul = r.ExtraChannels[alphaIdx].AlphaAssociated
 	}
-	blackIdx := r.BlackIndex()
 	var kP []float32
 	if blackIdx >= 0 && r.ColorChannels+blackIdx < len(planes) && len(planes[r.ColorChannels+blackIdx]) >= nPix {
 		kP = planes[r.ColorChannels+blackIdx]
-	}
-	writeSample := func(buf []byte, v float32) int {
-		switch dst.Format.SampleType {
-		case SampleUint8:
-			buf[0] = floatToUint8(v)
-			return 1
-		case SampleUint16:
-			bo.PutUint16(buf[:2], floatToUint16(v))
-			return 2
-		case SampleFloat16:
-			bo.PutUint16(buf[:2], f32ToF16IEEE(v))
-			return 2
-		default:
-			bo.PutUint32(buf[:4], math.Float32bits(v))
-			return 4
-		}
-	}
-	var grayPrep packGrayPrep
-	if r.ColorChannels >= 3 && (dst.Format.Layout == PixelGray || dst.Format.Layout == PixelGrayAlpha) {
-		wr, wg, wb := hlgLumaWeights(r.ColorEncoding)
-		grayPrep = initPackGrayPrep(r.ColorEncoding, r.ICCProfile, r.ToneMapping.IntensityTarget, wr, wg, wb, r.OpsinInverseMatrix)
 	}
 	isFloatDst := dst.Format.SampleType == SampleFloat16 || dst.Format.SampleType == SampleFloat32
 	hasDstAlpha := dst.Format.Layout == PixelGrayAlpha || dst.Format.Layout == PixelRGBA ||
@@ -1308,95 +2097,130 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 	wantPremul := hasDstAlpha && dst.Format.Premultiplied
 	isGrayDst := dst.Format.Layout == PixelGray || dst.Format.Layout == PixelGrayAlpha
 	unpremulForGray := isGrayDst && r.ColorChannels >= 3
-	for y := range r.Height {
-		rowIn := y * r.Width
-		rowOut := y * stride
-		for x := range r.Width {
-			idx := rowIn + x
-			off := rowOut + x*bpp
-			rv, gv, bv := rP[idx], gP[idx], bP[idx]
-			av := float32(1.0)
-			if aP != nil {
-				av = aP[idx]
+	if kP == nil && !unpremulForGray && (aP == nil || (hasDstAlpha && wantPremul == srcPremul) || (!hasDstAlpha && !srcPremul)) {
+		if packFloatFast(dst.Data, r.Width, r.Height, stride, rP, gP, bP, aP, dst.Format.SampleType, dst.Format.Layout, bo) {
+			ceCopy := r.ColorEncoding
+			dst.ColorEncoding = &ceCopy
+			if len(r.ICCProfile) > 0 {
+				dst.ICCProfile = append([]byte(nil), r.ICCProfile...)
+			} else {
+				dst.ICCProfile = nil
 			}
-			if dst.Format.Layout == PixelCMYK || dst.Format.Layout == PixelCMYKA {
-				var cVal, mVal, yVal, kVal float32
-				ur, ug, ub := float64(rv), float64(gv), float64(bv)
-				var uk float64
+			return nil
+		}
+	}
+	var grayPrep packGrayPrep
+	if unpremulForGray {
+		wr, wg, wb := hlgLumaWeights(r.ColorEncoding)
+		grayPrep = initPackGrayPrep(r.ColorEncoding, r.ICCProfile, r.ToneMapping.IntensityTarget, wr, wg, wb, r.OpsinInverseMatrix)
+	}
+	st := dst.Format.SampleType
+	layout := dst.Format.Layout
+	parallelRows(r.Width, r.Height, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			rowIn := y * r.Width
+			rowOut := y * stride
+			for x := range r.Width {
+				idx := rowIn + x
+				off := rowOut + x*bpp
+				rv, gv, bv := rP[idx], gP[idx], bP[idx]
+				av := float32(1.0)
+				if aP != nil {
+					av = aP[idx]
+				}
+				if layout == PixelCMYK || layout == PixelCMYKA {
+					var cVal, mVal, yVal, kVal float32
+					ur, ug, ub := float64(rv), float64(gv), float64(bv)
+					var uk float64
+					if kP != nil {
+						uk = float64(kP[idx])
+					}
+					if srcPremul {
+						af := clamp01(float64(av))
+						if af > 1e-6 {
+							inv := 1.0 / af
+							ur *= inv
+							ug *= inv
+							ub *= inv
+							uk *= inv
+						} else if kP != nil {
+							ur, ug, ub, uk = 1, 1, 1, 1
+						} else {
+							ur, ug, ub, uk = 0, 0, 0, 0
+						}
+					}
+					if kP != nil {
+						if isFloatDst {
+							cVal = float32(1.0 - ur)
+							mVal = float32(1.0 - ug)
+							yVal = float32(1.0 - ub)
+							kVal = float32(1.0 - uk)
+						} else {
+							cVal = float32(1.0 - clamp01(ur))
+							mVal = float32(1.0 - clamp01(ug))
+							yVal = float32(1.0 - clamp01(ub))
+							kVal = float32(1.0 - clamp01(uk))
+						}
+					} else {
+						rc, gc, bc := clamp01(ur), clamp01(ug), clamp01(ub)
+						k := 1.0 - max(rc, max(gc, bc))
+						if k < 1.0-1e-6 {
+							inv := 1.0 / (1.0 - k)
+							cVal = float32((1.0 - rc - k) * inv)
+							mVal = float32((1.0 - gc - k) * inv)
+							yVal = float32((1.0 - bc - k) * inv)
+						}
+						kVal = float32(k)
+					}
+					if layout == PixelCMYKA && dst.Format.Premultiplied {
+						af := float32(clamp01(float64(av)))
+						cVal *= af
+						mVal *= af
+						yVal *= af
+						kVal *= af
+					}
+					off += packWriteSample(dst.Data[off:], cVal, st, bo)
+					off += packWriteSample(dst.Data[off:], mVal, st, bo)
+					off += packWriteSample(dst.Data[off:], yVal, st, bo)
+					off += packWriteSample(dst.Data[off:], kVal, st, bo)
+					if layout == PixelCMYKA {
+						packWriteSample(dst.Data[off:], av, st, bo)
+					}
+					continue
+				}
 				if kP != nil {
-					uk = float64(kP[idx])
-				}
-				if srcPremul {
-					af := clamp01(float64(av))
-					if af > 1e-6 {
-						inv := 1.0 / af
-						ur *= inv
-						ug *= inv
-						ub *= inv
-						uk *= inv
-					} else if kP != nil {
-						ur, ug, ub, uk = 1, 1, 1, 1
-					} else {
-						ur, ug, ub, uk = 0, 0, 0, 0
+					kv := float32(clamp01(float64(kP[idx])))
+					if srcPremul {
+						af := clamp01(float64(av))
+						if af > 1e-6 {
+							kv = float32(clamp01(float64(kP[idx]) / af))
+						} else {
+							kv = 0
+						}
 					}
+					rv *= kv
+					gv *= kv
+					bv *= kv
 				}
-				if kP != nil {
-					if isFloatDst {
-						cVal = float32(1.0 - ur)
-						mVal = float32(1.0 - ug)
-						yVal = float32(1.0 - ub)
-						kVal = float32(1.0 - uk)
-					} else {
-						cVal = float32(1.0 - clamp01(ur))
-						mVal = float32(1.0 - clamp01(ug))
-						yVal = float32(1.0 - clamp01(ub))
-						kVal = float32(1.0 - clamp01(uk))
+				if aP != nil && (unpremulForGray || !hasDstAlpha) {
+					if srcPremul {
+						af := float32(clamp01(float64(av)))
+						if af > 1e-6 {
+							inv := 1.0 / af
+							rv *= inv
+							gv *= inv
+							bv *= inv
+						} else {
+							rv, gv, bv = 0, 0, 0
+						}
 					}
-				} else {
-					rc, gc, bc := clamp01(ur), clamp01(ug), clamp01(ub)
-					k := 1.0 - max(rc, max(gc, bc))
-					if k < 1.0-1e-6 {
-						inv := 1.0 / (1.0 - k)
-						cVal = float32((1.0 - rc - k) * inv)
-						mVal = float32((1.0 - gc - k) * inv)
-						yVal = float32((1.0 - bc - k) * inv)
-					}
-					kVal = float32(k)
-				}
-				if dst.Format.Layout == PixelCMYKA && dst.Format.Premultiplied {
+				} else if aP != nil && hasDstAlpha && wantPremul != srcPremul {
 					af := float32(clamp01(float64(av)))
-					cVal *= af
-					mVal *= af
-					yVal *= af
-					kVal *= af
-				}
-				off += writeSample(dst.Data[off:], cVal)
-				off += writeSample(dst.Data[off:], mVal)
-				off += writeSample(dst.Data[off:], yVal)
-				off += writeSample(dst.Data[off:], kVal)
-				if dst.Format.Layout == PixelCMYKA {
-					writeSample(dst.Data[off:], av)
-				}
-				continue
-			}
-			if kP != nil {
-				kv := float32(clamp01(float64(kP[idx])))
-				if srcPremul {
-					af := clamp01(float64(av))
-					if af > 1e-6 {
-						kv = float32(clamp01(float64(kP[idx]) / af))
-					} else {
-						kv = 0
-					}
-				}
-				rv *= kv
-				gv *= kv
-				bv *= kv
-			}
-			if aP != nil && (unpremulForGray || !hasDstAlpha) {
-				if srcPremul {
-					af := float32(clamp01(float64(av)))
-					if af > 1e-6 {
+					if wantPremul {
+						rv *= af
+						gv *= af
+						bv *= af
+					} else if af > 1e-6 {
 						inv := 1.0 / af
 						rv *= inv
 						gv *= inv
@@ -1405,79 +2229,65 @@ func (r *Raster) PackTo(dst *PixelBuffer) error {
 						rv, gv, bv = 0, 0, 0
 					}
 				}
-			} else if aP != nil && hasDstAlpha && wantPremul != srcPremul {
-				af := float32(clamp01(float64(av)))
-				if wantPremul {
-					rv *= af
-					gv *= af
-					bv *= af
-				} else if af > 1e-6 {
-					inv := 1.0 / af
-					rv *= inv
-					gv *= inv
-					bv *= inv
-				} else {
-					rv, gv, bv = 0, 0, 0
-				}
-			}
-			switch dst.Format.Layout {
-			case PixelGray:
-				lv := rv
-				if r.ColorChannels >= 3 {
-					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, &grayPrep)
-				}
-				writeSample(dst.Data[off:], lv)
-			case PixelGrayAlpha:
-				lv := rv
-				if r.ColorChannels >= 3 {
-					lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, &grayPrep)
-					if wantPremul {
-						lv *= float32(clamp01(float64(av)))
+				switch layout {
+				case PixelGray:
+					lv := rv
+					if r.ColorChannels >= 3 {
+						lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, &grayPrep)
 					}
+					packWriteSample(dst.Data[off:], lv, st, bo)
+				case PixelGrayAlpha:
+					lv := rv
+					if r.ColorChannels >= 3 {
+						lv = packRGBToGray(rv, gv, bv, r.ColorEncoding, &grayPrep)
+						if wantPremul {
+							lv *= float32(clamp01(float64(av)))
+						}
+					}
+					off += packWriteSample(dst.Data[off:], lv, st, bo)
+					packWriteSample(dst.Data[off:], av, st, bo)
+				case PixelRGB:
+					off += packWriteSample(dst.Data[off:], rv, st, bo)
+					off += packWriteSample(dst.Data[off:], gv, st, bo)
+					packWriteSample(dst.Data[off:], bv, st, bo)
+				case PixelRGBA:
+					off += packWriteSample(dst.Data[off:], rv, st, bo)
+					off += packWriteSample(dst.Data[off:], gv, st, bo)
+					off += packWriteSample(dst.Data[off:], bv, st, bo)
+					packWriteSample(dst.Data[off:], av, st, bo)
+				case PixelBGR:
+					off += packWriteSample(dst.Data[off:], bv, st, bo)
+					off += packWriteSample(dst.Data[off:], gv, st, bo)
+					packWriteSample(dst.Data[off:], rv, st, bo)
+				case PixelBGRA:
+					off += packWriteSample(dst.Data[off:], bv, st, bo)
+					off += packWriteSample(dst.Data[off:], gv, st, bo)
+					off += packWriteSample(dst.Data[off:], rv, st, bo)
+					packWriteSample(dst.Data[off:], av, st, bo)
+				case PixelARGB:
+					off += packWriteSample(dst.Data[off:], av, st, bo)
+					off += packWriteSample(dst.Data[off:], rv, st, bo)
+					off += packWriteSample(dst.Data[off:], gv, st, bo)
+					packWriteSample(dst.Data[off:], bv, st, bo)
+				case PixelABGR:
+					off += packWriteSample(dst.Data[off:], av, st, bo)
+					off += packWriteSample(dst.Data[off:], bv, st, bo)
+					off += packWriteSample(dst.Data[off:], gv, st, bo)
+					packWriteSample(dst.Data[off:], rv, st, bo)
+				case PixelRGBX:
+					off += packWriteSample(dst.Data[off:], rv, st, bo)
+					off += packWriteSample(dst.Data[off:], gv, st, bo)
+					off += packWriteSample(dst.Data[off:], bv, st, bo)
+					packWriteSample(dst.Data[off:], 1.0, st, bo)
+				case PixelBGRX:
+					off += packWriteSample(dst.Data[off:], bv, st, bo)
+					off += packWriteSample(dst.Data[off:], gv, st, bo)
+					off += packWriteSample(dst.Data[off:], rv, st, bo)
+					packWriteSample(dst.Data[off:], 1.0, st, bo)
 				}
-				off += writeSample(dst.Data[off:], lv)
-				writeSample(dst.Data[off:], av)
-			case PixelRGB:
-				off += writeSample(dst.Data[off:], rv)
-				off += writeSample(dst.Data[off:], gv)
-				writeSample(dst.Data[off:], bv)
-			case PixelRGBA:
-				off += writeSample(dst.Data[off:], rv)
-				off += writeSample(dst.Data[off:], gv)
-				off += writeSample(dst.Data[off:], bv)
-				writeSample(dst.Data[off:], av)
-			case PixelBGR:
-				off += writeSample(dst.Data[off:], bv)
-				off += writeSample(dst.Data[off:], gv)
-				writeSample(dst.Data[off:], rv)
-			case PixelBGRA:
-				off += writeSample(dst.Data[off:], bv)
-				off += writeSample(dst.Data[off:], gv)
-				off += writeSample(dst.Data[off:], rv)
-				writeSample(dst.Data[off:], av)
-			case PixelARGB:
-				off += writeSample(dst.Data[off:], av)
-				off += writeSample(dst.Data[off:], rv)
-				off += writeSample(dst.Data[off:], gv)
-				writeSample(dst.Data[off:], bv)
-			case PixelABGR:
-				off += writeSample(dst.Data[off:], av)
-				off += writeSample(dst.Data[off:], bv)
-				off += writeSample(dst.Data[off:], gv)
-				writeSample(dst.Data[off:], rv)
-			case PixelRGBX:
-				off += writeSample(dst.Data[off:], rv)
-				off += writeSample(dst.Data[off:], gv)
-				off += writeSample(dst.Data[off:], bv)
-				writeSample(dst.Data[off:], 1.0)
-			case PixelBGRX:
-				off += writeSample(dst.Data[off:], bv)
-				off += writeSample(dst.Data[off:], gv)
-				off += writeSample(dst.Data[off:], rv)
-				writeSample(dst.Data[off:], 1.0)
 			}
 		}
-	}
+	})
 	ceCopy := r.ColorEncoding
 	dst.ColorEncoding = &ceCopy
 	if len(r.ICCProfile) > 0 {
@@ -2146,7 +2956,7 @@ func rasterFromRGBA16(w, h int, bounds, rect image.Rectangle, stride int, pix []
 // 返回: uint8 量化后的8位像素值
 func floatToUint8(v float32) uint8 {
 	fv := float64(v)
-	if math.IsNaN(fv) || fv <= 0 {
+	if !(fv > 0) {
 		return 0
 	}
 	if fv >= 1 {
@@ -2160,13 +2970,78 @@ func floatToUint8(v float32) uint8 {
 // 返回: uint16 量化后的16位像素值
 func floatToUint16(v float32) uint16 {
 	fv := float64(v)
-	if math.IsNaN(fv) || fv <= 0 {
+	if !(fv > 0) {
 		return 0
 	}
 	if fv >= 1 {
 		return 65535
 	}
 	return uint16(fv*65535.0 + 0.5)
+}
+
+// convertModularIntRangeToFloat 将整数样本区间按外提倒数乘法或浮点位模式批量转换为单精度浮点
+// 入参: dst 目标单精度切片, src 源整数切片, bd 样本位深描述
+func convertModularIntRangeToFloat(dst []float32, src []int32, bd BitDepth) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if !bd.FloatSample {
+		if bd.BitsPerSample == 0 || bd.BitsPerSample > 32 {
+			clear(dst)
+			return
+		}
+		if bd.BitsPerSample == 32 {
+			const inv32 = 1.0 / 4294967295.0
+			for i, v := range src[:n] {
+				dst[i] = float32(float64(uint32(v)) * inv32)
+			}
+			return
+		}
+		invDenom := 1.0 / float64((uint64(1)<<bd.BitsPerSample)-1)
+		for i, v := range src[:n] {
+			dst[i] = float32(float64(v) * invDenom)
+		}
+		return
+	}
+	if bd.BitsPerSample == 32 && bd.ExpBits == 8 {
+		for i, v := range src[:n] {
+			dst[i] = math.Float32frombits(uint32(v))
+		}
+		return
+	}
+	for i, v := range src[:n] {
+		dst[i] = modularIntToFloat(v, bd)
+	}
+}
+
+// convertModularIntPlaneToFloatInto 并行将整幅Modular整数通道平面按位深转换为单精度浮点写入目标切片
+// 入参: dst 目标单精度浮点平面, src 源Modular整数平面, bd 样本位深描述
+func convertModularIntPlaneToFloatInto(dst []float32, src []int32, bd BitDepth) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 {
+		convertModularIntRangeToFloat(dst, src, bd)
+		return
+	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for i := 1; i < nw; i++ {
+		s := i * n / nw
+		e := (i + 1) * n / nw
+		go func(d []float32, q []int32) {
+			convertModularIntRangeToFloat(d, q, bd)
+			wg.Done()
+		}(dst[s:e], src[s:e])
+	}
+	convertModularIntRangeToFloat(dst[:n/nw], src[:n/nw], bd)
+	wg.Wait()
 }
 
 // floatPlanes 按通道融合Planes与IntPlanes返回光栅的浮点像素平面切片
@@ -2224,9 +3099,7 @@ func (r *Raster) floatPlanes(nPix int) [][]float32 {
 			chBD = r.ExtraChannels[c-r.ColorChannels].BitDepth
 		}
 		fp := make([]float32, cnt)
-		for i := range cnt {
-			fp[i] = modularIntToFloat(ip[i], chBD)
-		}
+		convertModularIntPlaneToFloatInto(fp, ip[:cnt], chBD)
 		planes[c] = fp
 	}
 	return planes

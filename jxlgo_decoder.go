@@ -1289,11 +1289,9 @@ func (d *Decoder) DecodeHDR(ctx context.Context, displayHeadroom float64) (*Rast
 		return nil, err
 	}
 	if !opts.KeepOrientation && !opts.Uncoalesced && hdr.orientation > OrientationIdentity && gmOri == OrientationIdentity {
-		srcW, srcH := gmRaster.Width, gmRaster.Height
-		for i := range gmRaster.Planes {
-			gmRaster.Planes[i], gmRaster.Width, gmRaster.Height = applyOrientationPlane(gmRaster.Planes[i], srcW, srcH, hdr.orientation)
+		if err := gmRaster.ApplyOrientation(hdr.orientation); err != nil {
+			return nil, err
 		}
-		gmRaster.IntPlanes = nil
 	}
 	if outROI != nil && !outROI.Empty() {
 		fullW, fullH := int(hdr.width), int(hdr.height)
@@ -2357,17 +2355,20 @@ func cropRaster(src *Raster, rect image.Rectangle) *Raster {
 		return src
 	}
 	rw, rh := rect.Dx(), rect.Dy()
-	planes := make([][]float32, len(src.Planes))
-	for c, p := range src.Planes {
-		dst := make([]float32, rw*rh)
-		for y := range rh {
-			sOff := (rect.Min.Y+y)*src.Width + rect.Min.X
-			copy(dst[y*rw:(y+1)*rw], p[sOff:sOff+rw])
+	var planes [][]float32
+	if len(src.Planes) > 0 {
+		planes = make([][]float32, len(src.Planes))
+		for c, p := range src.Planes {
+			dst := make([]float32, rw*rh)
+			for y := range rh {
+				sOff := (rect.Min.Y+y)*src.Width + rect.Min.X
+				copy(dst[y*rw:(y+1)*rw], p[sOff:sOff+rw])
+			}
+			planes[c] = dst
 		}
-		planes[c] = dst
 	}
 	var intPlanes [][]int32
-	if len(src.IntPlanes) == len(src.Planes) {
+	if len(src.IntPlanes) > 0 && (len(src.Planes) == 0 || len(src.IntPlanes) == len(src.Planes)) {
 		intPlanes = make([][]int32, len(src.IntPlanes))
 		for c, p := range src.IntPlanes {
 			dst := make([]int32, rw*rh)
@@ -3099,6 +3100,90 @@ func decodeSingleFrameWithSource(
 	if useLocalROI {
 		workW, workH = localRect.Dx(), localRect.Dy()
 	}
+	lazyFloat := preserveInt && !fh.canReference && fh.lfLevel == 0 && fh.blendingInfo.Mode == BlendReplace &&
+		(fh.fullFrame || opts.Uncoalesced) &&
+		!(hdr.colorEncoding.ColorSpace == ColorSpaceGray && numColor == 3) &&
+		opts.OutputColorEncoding == nil && len(opts.OutputICCProfile) == 0 && opts.DisplayNits == 0 &&
+		len(gmod.channels) >= numColor+numExtra
+	if lazyFloat {
+		for e, ec := range hdr.extraChannels {
+			if fh.ecUpsampling[e] != 1 || ec.DimShift != 0 || ec.BitDepth.FloatSample {
+				lazyFloat = false
+				break
+			}
+			if opts.RenderSpotColor && ec.Type == ExtraChannelSpotColor {
+				lazyFloat = false
+				break
+			}
+			if opts.UnpremultiplyAlpha && ec.Type == ExtraChannelAlpha && ec.AlphaAssociated {
+				lazyFloat = false
+				break
+			}
+		}
+	}
+	if lazyFloat {
+		for i := range numColor + numExtra {
+			ch := &gmod.channels[i]
+			if ch.w != codedW || ch.h != codedH || len(ch.data) < codedW*codedH {
+				lazyFloat = false
+				break
+			}
+		}
+	}
+	if lazyFloat {
+		isVisible := fh.normalFrame && (opts.Uncoalesced || fh.duration > 0 || fh.isLast)
+		if !isVisible {
+			return nil, nil
+		}
+		outW, outH := codedW, codedH
+		if useLocalROI {
+			sw, sh := roi.Dx(), roi.Dy()
+			for i := range numColor + numExtra {
+				src := gmod.channels[i].data
+				dst := make([]int32, sw*sh)
+				for y := range sh {
+					sOff := (roi.Min.Y+y)*codedW + roi.Min.X
+					copy(dst[y*sw:(y+1)*sw], src[sOff:sOff+sw])
+				}
+				rawIntPlanes[i] = dst
+			}
+			outW, outH = sw, sh
+		} else {
+			for i := range numColor + numExtra {
+				rawIntPlanes[i] = gmod.channels[i].data
+			}
+		}
+		if !opts.KeepOrientation && !opts.Uncoalesced && hdr.orientation > OrientationIdentity {
+			srcW, srcH := outW, outH
+			for i := range rawIntPlanes {
+				rawIntPlanes[i], outW, outH = applyOrientationPlane(rawIntPlanes[i], srcW, srcH, hdr.orientation)
+			}
+		}
+		res := &Raster{
+			Width:              outW,
+			Height:             outH,
+			ColorChannels:      numColor,
+			BitDepth:           hdr.bitDepth,
+			ColorEncoding:      hdr.colorEncoding,
+			ICCProfile:         append([]byte(nil), hdr.iccProfile...),
+			ToneMapping:        hdr.toneMapping,
+			OpsinInverseMatrix: hdr.opsinMatrix,
+			ExtraChannels:      append([]ExtraChannelInfo(nil), hdr.extraChannels...),
+			IntPlanes:          rawIntPlanes,
+		}
+		if !useLocalROI && outROI != nil && !outROI.Empty() {
+			targetRect := *outROI
+			if opts.Uncoalesced {
+				targetRect = outROI.Sub(image.Pt(int(fh.x0), int(fh.y0)))
+			}
+			cropRect := targetRect.Intersect(image.Rect(0, 0, res.Width, res.Height))
+			if cropRect.Empty() {
+				return nil, formatErr("decoder", "region outside decoded frame bounds")
+			}
+			res = cropRaster(res, cropRect)
+		}
+		return res, nil
+	}
 	if vd != nil {
 		var recROI *image.Rectangle
 		if useLocalROI {
@@ -3168,12 +3253,10 @@ func decodeSingleFrameWithSource(
 					for y := range workH {
 						sOff := (oy+y)*codedW + ox
 						dOff := y * workW
-						for x := range workW {
-							v := ch.data[sOff+x]
-							p[dOff+x] = modularIntToFloat(v, hdr.bitDepth)
-							if ip != nil {
-								ip[dOff+x] = v
-							}
+						srcRow := ch.data[sOff : sOff+workW]
+						convertModularIntRangeToFloat(p[dOff:dOff+workW], srcRow, hdr.bitDepth)
+						if ip != nil {
+							copy(ip[dOff:dOff+workW], srcRow)
 						}
 					}
 					planes[c] = p
@@ -3191,9 +3274,7 @@ func decodeSingleFrameWithSource(
 						p[i] = float32(ch.data[i]) * scale
 					}
 				} else {
-					for i := range p {
-						p[i] = modularIntToFloat(ch.data[i], hdr.bitDepth)
-					}
+					convertModularIntPlaneToFloatInto(p, ch.data, hdr.bitDepth)
 				}
 				planes[c] = p
 				ws[c] = ch.w
@@ -3226,12 +3307,10 @@ func decodeSingleFrameWithSource(
 			for y := range workH {
 				sOff := (oy+y)*codedW + ox
 				dOff := y * workW
-				for x := range workW {
-					v := ch.data[sOff+x]
-					p[dOff+x] = modularIntToFloat(v, ec.BitDepth)
-					if ip != nil {
-						ip[dOff+x] = v
-					}
+				srcRow := ch.data[sOff : sOff+workW]
+				convertModularIntRangeToFloat(p[dOff:dOff+workW], srcRow, ec.BitDepth)
+				if ip != nil {
+					copy(ip[dOff:dOff+workW], srcRow)
 				}
 			}
 			planes[numColor+e] = p
@@ -3243,9 +3322,7 @@ func decodeSingleFrameWithSource(
 			continue
 		}
 		p := make([]float32, ch.w*ch.h)
-		for i := range p {
-			p[i] = modularIntToFloat(ch.data[i], ec.BitDepth)
-		}
+		convertModularIntPlaneToFloatInto(p, ch.data, ec.BitDepth)
 		planes[numColor+e] = p
 		ws[numColor+e] = ch.w
 		hs[numColor+e] = ch.h
@@ -3270,11 +3347,9 @@ func decodeSingleFrameWithSource(
 				append([]float32(nil), planes[0]...),
 				append([]float32(nil), planes[0]...),
 			}
-			applyGaborish(tmp3, workW, workH, fh.restoration, opts.Workers)
-			applyEPF(tmp3, workW, workH, fh.restoration, false, nil, 0, opts.Workers)
+			applyRestorationFilters(tmp3, workW, workH, fh.restoration, false, nil, 0, opts.Workers)
 			planes[0] = tmp3[0]
 		} else {
-			applyGaborish(planes[:numColor], workW, workH, fh.restoration, opts.Workers)
 			if vd != nil && numColor == 3 {
 				if useLocalROI {
 					sbw := (workW + 7) / 8
@@ -3285,12 +3360,12 @@ func decodeSingleFrameWithSource(
 					for by := range sbh {
 						copy(localSigma[by*sbw:(by+1)*sbw], vd.sigmaMap[(by0+by)*vd.blocksW+bx0:(by0+by)*vd.blocksW+bx0+sbw])
 					}
-					applyEPF(planes[:3], workW, workH, fh.restoration, true, localSigma, sbw, opts.Workers)
+					applyRestorationFilters(planes[:3], workW, workH, fh.restoration, true, localSigma, sbw, opts.Workers)
 				} else {
-					applyEPF(planes[:3], workW, workH, fh.restoration, true, vd.sigmaMap, vd.blocksW, opts.Workers)
+					applyRestorationFilters(planes[:3], workW, workH, fh.restoration, true, vd.sigmaMap, vd.blocksW, opts.Workers)
 				}
 			} else {
-				applyEPF(planes[:numColor], workW, workH, fh.restoration, false, nil, 0, opts.Workers)
+				applyRestorationFilters(planes[:numColor], workW, workH, fh.restoration, false, nil, 0, opts.Workers)
 			}
 		}
 	}
@@ -4916,9 +4991,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 				}
 				ch := &gmod.channels[e]
 				ep := make([]float32, ch.w*ch.h)
-				for i := range ep {
-					ep[i] = modularIntToFloat(ch.data[i], hdr.extraChannels[e].BitDepth)
-				}
+				convertModularIntPlaneToFloatInto(ep, ch.data, hdr.extraChannels[e].BitDepth)
 				if ch.w != dw || ch.h != dh {
 					ep = downsamplePlaneArea(ep, ch.w, ch.h, dw, dh)
 				}
@@ -5101,9 +5174,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 					p[i] = float32(ch.data[i]) * sc
 				}
 			} else {
-				for i := range p {
-					p[i] = modularIntToFloat(ch.data[i], hdr.bitDepth)
-				}
+				convertModularIntPlaneToFloatInto(p, ch.data, hdr.bitDepth)
 			}
 			if ch.w != dw || ch.h != dh {
 				p = downsamplePlaneArea(p, ch.w, ch.h, dw, dh)
@@ -5114,9 +5185,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 	for e := range numExtra {
 		ch := &gmod.channels[numColor+e]
 		p := make([]float32, ch.w*ch.h)
-		for i := range p {
-			p[i] = modularIntToFloat(ch.data[i], hdr.extraChannels[e].BitDepth)
-		}
+		convertModularIntPlaneToFloatInto(p, ch.data, hdr.extraChannels[e].BitDepth)
 		if ch.w != dw || ch.h != dh {
 			p = downsamplePlaneArea(p, ch.w, ch.h, dw, dh)
 		}

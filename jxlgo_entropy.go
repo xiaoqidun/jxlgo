@@ -15,9 +15,11 @@
 package jxlgo
 
 import (
+	"encoding/binary"
 	"math"
 	"math/bits"
 	"sort"
+	"sync"
 )
 
 // ansLogTabSize、lz77WinSize、huffRootBits等常量定义ANS状态表规模、LZ77滑动窗口大小与哈夫曼根查找表位数
@@ -28,10 +30,19 @@ const (
 	ansSignature  = 0x130000
 	lz77WinSize   = 1 << 20
 	lz77WinMask   = lz77WinSize - 1
-	huffRootBits  = 8
+	huffRootBits  = 10
 	huffRootSize  = 1 << huffRootBits
 	huffRootMask  = huffRootSize - 1
+	ansPoolMaxCl  = 256
 )
+
+// ansTableBuf 封装可池化复用的扁平ANS查找表切片缓冲
+type ansTableBuf struct {
+	data []uint32
+}
+
+// ansTablePools 按2的幂聚类数分桶复用扁平ANS查找表，避免高频大块内存分配
+var ansTablePools [9]sync.Pool
 
 // kCodeLengthCodeOrder、kSpecialDistances、ansLogCountLUT等表保存码长前缀解码顺序、LZ77二维距离偏移与ANS对数频次查找表
 var (
@@ -112,14 +123,6 @@ type huffTable struct {
 	subOff  []uint32
 }
 
-// ansDist 表示单个ANS分布的归一化频次与别名查表结构
-type ansDist struct {
-	counts  []uint32
-	symbols []uint16
-	offsets []uint16
-	cutoffs []uint16
-}
-
 // entropyDecoder 表示支持前缀码、rANS及LZ77的JXL熵解码器
 type entropyDecoder struct {
 	numDist         int
@@ -131,10 +134,10 @@ type entropyDecoder struct {
 	configs         []hybridUintConfig
 	usePrefix       bool
 	logAlphabetSize uint32
-	logBucketSize   uint32
-	bucketMask      uint32
 	huff            []huffTable
-	ans             []ansDist
+	ansTable        []uint32
+	ansBuf          *ansTableBuf
+	ansSingle       []int16
 	state           uint32
 	stateInited     bool
 	window          []uint32
@@ -142,6 +145,23 @@ type entropyDecoder struct {
 	copyPos         uint64
 	numDecoded      uint64
 	distMultiplier  uint32
+}
+
+// entropyFastReader 在解码热循环内寄存器化位流与rANS状态以消除重复结构体访存与分发分支
+type entropyFastReader struct {
+	ed       *entropyDecoder
+	br       *bitReader
+	data     []byte
+	dataLen  int
+	bytePos  int
+	overrun  int
+	buf      uint64
+	bits     int
+	state    uint32
+	clusters []uint8
+	configs  []hybridUintConfig
+	ansTable []uint32
+	huff     []huffTable
 }
 
 // entropyToken 表示待熵编码的上下文编号与无符号整数值对
@@ -566,37 +586,38 @@ func readPrefixCode(br *bitReader, alphabetSize int) (huffTable, error) {
 	return buildHuffTable(lengths, -1)
 }
 
-// readANSDistribution 从位读取器解析单个ANS概率分布并构建别名解码表
-// 入参: br 源位读取器, logAlphabetSize 字母表大小的对数位宽
-// 返回: ansDist 构建完成的ANS分布结构, error 读取或分布校验错误
-func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error) {
+// readANSDistributionInto 从位读取器解析单个ANS概率分布并直接填充4096项紧凑扁平查找表
+// 入参: br 源位读取器, logAlphabetSize 字母表大小的对数位宽, dstTable 长度为4096的目标查找表切片
+// 返回: int16 单符号分布时的唯一符号值（否则为-1）, error 读取或分布校验错误
+func readANSDistributionInto(br *bitReader, logAlphabetSize uint32, dstTable []uint32) (int16, error) {
 	tableSize := 1 << logAlphabetSize
-	counts := make([]uint32, tableSize)
+	var countsBuf [256]uint32
+	counts := countsBuf[:tableSize]
 	var alphabetSize int
 	b1, err := br.readBool()
 	if err != nil {
-		return ansDist{}, err
+		return -1, err
 	}
 	if b1 {
 		b2, err := br.readBool()
 		if err != nil {
-			return ansDist{}, err
+			return -1, err
 		}
 		if b2 {
 			v1, err := readU8ANS(br)
 			if err != nil {
-				return ansDist{}, err
+				return -1, err
 			}
 			v2, err := readU8ANS(br)
 			if err != nil {
-				return ansDist{}, err
+				return -1, err
 			}
 			if v1 == v2 || int(v1) >= tableSize || int(v2) >= tableSize {
-				return ansDist{}, formatErr("entropy", "invalid 2-symbol ANS distribution")
+				return -1, formatErr("entropy", "invalid 2-symbol ANS distribution")
 			}
 			c1, err := br.readBits(12)
 			if err != nil {
-				return ansDist{}, err
+				return -1, err
 			}
 			counts[v1] = uint32(c1)
 			counts[v2] = ansTabSize - uint32(c1)
@@ -604,10 +625,10 @@ func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error)
 		} else {
 			x, err := readU8ANS(br)
 			if err != nil {
-				return ansDist{}, err
+				return -1, err
 			}
 			if int(x) >= tableSize {
-				return ansDist{}, formatErr("entropy", "invalid 1-symbol ANS distribution")
+				return -1, formatErr("entropy", "invalid 1-symbol ANS distribution")
 			}
 			counts[x] = ansTabSize
 			alphabetSize = 1 + int(x)
@@ -615,16 +636,16 @@ func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error)
 	} else {
 		flat, err := br.readBool()
 		if err != nil {
-			return ansDist{}, err
+			return -1, err
 		}
 		if flat {
 			sz, err := readU8ANS(br)
 			if err != nil {
-				return ansDist{}, err
+				return -1, err
 			}
 			alphabetSize = int(sz) + 1
 			if alphabetSize > tableSize {
-				return ansDist{}, formatErr("entropy", "flat ANS alphabet exceeds table size")
+				return -1, formatErr("entropy", "flat ANS alphabet exceeds table size")
 			}
 			base := uint32(ansTabSize / alphabetSize)
 			rem := ansTabSize % alphabetSize
@@ -639,7 +660,7 @@ func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error)
 			for length < 3 {
 				b, err := br.readBool()
 				if err != nil {
-					return ansDist{}, err
+					return -1, err
 				}
 				if b {
 					length++
@@ -649,39 +670,40 @@ func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error)
 			}
 			shiftExtra, err := br.readBits(int(length))
 			if err != nil {
-				return ansDist{}, err
+				return -1, err
 			}
 			shift := int(shiftExtra) + (1 << length) - 1
 			if shift > 13 {
-				return ansDist{}, formatErr("entropy", "ANS shift exceeds 13")
+				return -1, formatErr("entropy", "ANS shift exceeds 13")
 			}
 			sz, err := readU8ANS(br)
 			if err != nil {
-				return ansDist{}, err
+				return -1, err
 			}
 			alphabetSize = int(sz) + 3
 			if alphabetSize > tableSize {
-				return ansDist{}, formatErr("entropy", "ANS alphabet size exceeds table size")
+				return -1, formatErr("entropy", "ANS alphabet size exceeds table size")
 			}
-			logcounts := make([]int, alphabetSize)
-			same := make([]int, alphabetSize)
+			var logcountsBuf, sameBuf [256]int
+			logcounts := logcountsBuf[:alphabetSize]
+			same := sameBuf[:alphabetSize]
 			omitLog := -1
 			omitPos := -1
 			for i := 0; i < alphabetSize; i++ {
 				peek := br.peekBits(7)
 				entry := ansLogCountLUT[peek]
 				if _, err := br.readBits(int(entry.bits)); err != nil {
-					return ansDist{}, err
+					return -1, err
 				}
 				lc := int(entry.sym)
 				logcounts[i] = lc
 				if lc == 13 {
 					rle, err := readU8ANS(br)
 					if err != nil {
-						return ansDist{}, err
+						return -1, err
 					}
 					if i+int(rle)+3 >= alphabetSize {
-						return ansDist{}, formatErr("entropy", "ANS RLE exceeds alphabet size")
+						return -1, formatErr("entropy", "ANS RLE exceeds alphabet size")
 					}
 					same[i] = int(rle) + 5
 					i += int(rle) + 3
@@ -693,7 +715,7 @@ func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error)
 				}
 			}
 			if omitPos < 0 || (omitPos+1 < alphabetSize && logcounts[omitPos+1] == 13) {
-				return ansDist{}, formatErr("entropy", "invalid ANS omit position")
+				return -1, formatErr("entropy", "invalid ANS omit position")
 			}
 			var totalCount uint32
 			var prev uint32
@@ -721,7 +743,7 @@ func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error)
 						bitcount := min(max(0, shift-((12-code+1)>>1)), code-1)
 						extra, err := br.readBits(bitcount)
 						if err != nil {
-							return ansDist{}, err
+							return -1, err
 						}
 						counts[i] = (1 << (code - 1)) + (uint32(extra) << (code - 1 - bitcount))
 					}
@@ -729,24 +751,26 @@ func readANSDistribution(br *bitReader, logAlphabetSize uint32) (ansDist, error)
 				totalCount += counts[i]
 			}
 			if totalCount >= ansTabSize {
-				return ansDist{}, formatErr("entropy", "invalid ANS distribution total")
+				return -1, formatErr("entropy", "invalid ANS distribution total")
 			}
 			counts[omitPos] = ansTabSize - totalCount
 		}
 	}
-	return buildAliasTable(counts, alphabetSize, logAlphabetSize)
+	return buildAliasTableInto(counts, alphabetSize, logAlphabetSize, dstTable)
 }
 
-// buildAliasTable 根据归一化ANS符号频次构建O(1)解码所需的别名查找表
-// 入参: counts 总和为4096的符号频次切片, alphabetSize 有效字母表大小, logAlphabetSize 字母表大小的对数位宽
-// 返回: ansDist 包含别名表的ANS分布结构, error 分布为空或桶平衡失败错误
-func buildAliasTable(counts []uint32, alphabetSize int, logAlphabetSize uint32) (ansDist, error) {
+// buildAliasTableInto 根据归一化ANS符号频次直接构建4096项无分支紧凑扁平查找表
+// 入参: counts 总和为4096的符号频次切片, alphabetSize 有效字母表大小, logAlphabetSize 字母表大小的对数位宽, dstTable 长度为4096的目标查找表
+// 返回: int16 单符号分布时的唯一符号值（否则为-1）, error 分布为空或桶平衡失败错误
+func buildAliasTableInto(counts []uint32, alphabetSize int, logAlphabetSize uint32, dstTable []uint32) (int16, error) {
 	logBucketSize := ansLogTabSize - logAlphabetSize
 	bucketSize := uint32(1) << logBucketSize
+	bucketMask := bucketSize - 1
 	tableSize := 1 << logAlphabetSize
-	symbols := make([]uint16, tableSize)
-	offsets := make([]uint16, tableSize)
-	cutoffs := make([]uint16, tableSize)
+	var symbolsBuf, offsetsBuf, cutoffsBuf [256]uint16
+	symbols := symbolsBuf[:tableSize]
+	offsets := offsetsBuf[:tableSize]
+	cutoffs := cutoffsBuf[:tableSize]
 	nonZeroCount := 0
 	singleSym := 0
 	for i := range alphabetSize {
@@ -756,18 +780,19 @@ func buildAliasTable(counts []uint32, alphabetSize int, logAlphabetSize uint32) 
 		}
 	}
 	if nonZeroCount == 0 {
-		return ansDist{}, formatErr("entropy", "empty ANS distribution")
+		return -1, formatErr("entropy", "empty ANS distribution")
 	}
 	if nonZeroCount == 1 {
-		for i := range tableSize {
-			symbols[i] = uint16(singleSym)
-			offsets[i] = uint16(bucketSize * uint32(i))
-			cutoffs[i] = 0
+		base := uint32(singleSym) | ((ansTabSize - 1) << 20)
+		_ = dstTable[ansTabSize-1]
+		for idx := range ansTabSize {
+			dstTable[idx] = base | (uint32(idx) << 8)
 		}
-		return ansDist{counts: counts, symbols: symbols, offsets: offsets, cutoffs: cutoffs}, nil
+		return int16(singleSym), nil
 	}
-	overfull := make([]int, 0, tableSize)
-	underfull := make([]int, 0, tableSize)
+	var overBuf, underBuf [256]int
+	overfull := overBuf[:0]
+	underfull := underBuf[:0]
 	for i := range alphabetSize {
 		c := counts[i]
 		cutoffs[i] = uint16(c)
@@ -785,7 +810,7 @@ func buildAliasTable(counts []uint32, alphabetSize int, logAlphabetSize uint32) 
 	}
 	for len(overfull) > 0 {
 		if len(underfull) == 0 {
-			return ansDist{}, formatErr("entropy", "invalid ANS alias table balance")
+			return -1, formatErr("entropy", "invalid ANS alias table balance")
 		}
 		o := overfull[len(overfull)-1]
 		overfull = overfull[:len(overfull)-1]
@@ -810,7 +835,21 @@ func buildAliasTable(counts []uint32, alphabetSize int, logAlphabetSize uint32) 
 			offsets[i] -= cutoffs[i]
 		}
 	}
-	return ansDist{counts: counts, symbols: symbols, offsets: offsets, cutoffs: cutoffs}, nil
+	_ = dstTable[ansTabSize-1]
+	for idx := range ansTabSize {
+		i := uint32(idx) >> logBucketSize
+		pos := uint32(idx) & bucketMask
+		var sym, off uint32
+		if pos >= uint32(cutoffs[i]) {
+			sym = uint32(symbols[i])
+			off = uint32(offsets[i]) + pos
+		} else {
+			sym = i
+			off = pos
+		}
+		dstTable[idx] = sym | (off << 8) | ((counts[sym] - 1) << 20)
+	}
+	return -1, nil
 }
 
 // readContextMap 从位读取器解析上下文到聚类的映射表并可选执行MTF逆变换
@@ -954,8 +993,6 @@ func newEntropyDecoderInternal(br *bitReader, numDist int, allowLZ77 bool) (*ent
 			return nil, err
 		}
 		ed.logAlphabetSize = 5 + uint32(v)
-		ed.logBucketSize = ansLogTabSize - ed.logAlphabetSize
-		ed.bucketMask = (1 << ed.logBucketSize) - 1
 	}
 	ed.configs = make([]hybridUintConfig, numClusters)
 	for i := range numClusters {
@@ -996,15 +1033,54 @@ func newEntropyDecoderInternal(br *bitReader, numDist int, allowLZ77 bool) (*ent
 			}
 		}
 	} else {
-		ed.ans = make([]ansDist, numClusters)
+		ed.ansBuf = getANSTableBuf(numClusters)
+		ed.ansTable = ed.ansBuf.data[:numClusters*ansTabSize]
+		ed.ansSingle = make([]int16, numClusters)
 		for i := range numClusters {
-			ed.ans[i], err = readANSDistribution(br, ed.logAlphabetSize)
+			ed.ansSingle[i], err = readANSDistributionInto(br, ed.logAlphabetSize, ed.ansTable[i<<ansLogTabSize:(i+1)<<ansLogTabSize])
 			if err != nil {
+				ed.release()
 				return nil, err
 			}
 		}
 	}
 	return ed, nil
+}
+
+// getANSTableBuf 从分桶对象池获取或分配可容纳numClusters个4096项ANS分布的扁平缓冲
+// 入参: numClusters 分布聚类数量
+// 返回: *ansTableBuf 可用的扁平ANS缓冲指针
+func getANSTableBuf(numClusters int) *ansTableBuf {
+	need := numClusters * ansTabSize
+	if numClusters > 0 && numClusters <= ansPoolMaxCl {
+		idx := bits.Len(uint(numClusters - 1))
+		if b, ok := ansTablePools[idx].Get().(*ansTableBuf); ok {
+			if cap(b.data) >= need {
+				b.data = b.data[:need]
+				return b
+			}
+			ansTablePools[idx].Put(b)
+		}
+		capCl := 1 << idx
+		return &ansTableBuf{data: make([]uint32, need, capCl*ansTabSize)}
+	}
+	return &ansTableBuf{data: make([]uint32, need)}
+}
+
+// release 将当前熵解码器独占的扁平ANS查找表缓冲归还对象池复用
+func (ed *entropyDecoder) release() {
+	if ed == nil || ed.ansBuf == nil {
+		return
+	}
+	b := ed.ansBuf
+	ed.ansBuf = nil
+	ed.ansTable = nil
+	capCl := cap(b.data) >> ansLogTabSize
+	if capCl > 0 && capCl <= ansPoolMaxCl && (capCl&(capCl-1)) == 0 {
+		idx := bits.Len(uint(capCl - 1))
+		b.data = b.data[:capCl*ansTabSize]
+		ansTablePools[idx].Put(b)
+	}
 }
 
 // cloneForStream 共享只读码表并克隆独立解码状态以供单个子流使用
@@ -1021,10 +1097,9 @@ func (ed *entropyDecoder) cloneForStream(distMultiplier uint32) *entropyDecoder 
 		configs:         ed.configs,
 		usePrefix:       ed.usePrefix,
 		logAlphabetSize: ed.logAlphabetSize,
-		logBucketSize:   ed.logBucketSize,
-		bucketMask:      ed.bucketMask,
 		huff:            ed.huff,
-		ans:             ed.ans,
+		ansTable:        ed.ansTable,
+		ansSingle:       ed.ansSingle,
 		distMultiplier:  distMultiplier,
 	}
 }
@@ -1051,20 +1126,9 @@ func (ed *entropyDecoder) readSymbol(br *bitReader, cluster uint8) (uint32, erro
 		ed.state = uint32(s)
 		ed.stateInited = true
 	}
-	d := &ed.ans[cluster]
-	idx := ed.state & ansTabMask
-	i := idx >> ed.logBucketSize
-	pos := idx & ed.bucketMask
-	var sym uint32
-	var offset uint32
-	if pos >= uint32(d.cutoffs[i]) {
-		sym = uint32(d.symbols[i])
-		offset = uint32(d.offsets[i]) + pos
-	} else {
-		sym = i
-		offset = pos
-	}
-	ed.state = d.counts[sym]*(ed.state>>ansLogTabSize) + offset
+	e := ed.ansTable[(uint32(cluster)<<ansLogTabSize)|(ed.state&ansTabMask)]
+	sym := e & 0xff
+	ed.state = ((e>>20)+1)*(ed.state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 	if ed.state < (1 << 16) {
 		v, err := br.readBits(16)
 		if err != nil {
@@ -1235,17 +1299,405 @@ func (ed *entropyDecoder) singleSymbol(ctx int) (uint32, bool) {
 		}
 		return 0, false
 	}
-	if cl < len(ed.ans) {
-		for sym, cnt := range ed.ans[cl].counts {
-			if cnt == ansTabSize {
-				return uint32(sym), true
-			}
-			if cnt != 0 {
-				return 0, false
-			}
-		}
+	if cl < len(ed.ansSingle) && ed.ansSingle[cl] >= 0 {
+		return uint32(ed.ansSingle[cl]), true
 	}
 	return 0, false
+}
+
+// init 将熵解码器与位读取器的热状态加载至栈上寄存器化读取器，若需初始化rANS状态则立即读取32位初值
+// 入参: ed 目标熵解码器, br 源位读取器
+// 返回: error 初始rANS状态读取或校验错误
+func (fr *entropyFastReader) init(ed *entropyDecoder, br *bitReader) error {
+	if !ed.usePrefix && !ed.stateInited {
+		s, err := br.readBits(32)
+		if err != nil {
+			return err
+		}
+		if s < (1 << 16) {
+			return formatErr("entropy", "invalid initial ANS state")
+		}
+		ed.state = uint32(s)
+		ed.stateInited = true
+	}
+	fr.ed = ed
+	fr.br = br
+	fr.data = br.data
+	fr.dataLen = len(br.data)
+	fr.bytePos = br.bytePos
+	fr.overrun = br.overrun
+	fr.buf = br.buf
+	fr.bits = br.bits
+	fr.state = ed.state
+	fr.clusters = ed.clusters
+	fr.configs = ed.configs
+	fr.ansTable = ed.ansTable
+	fr.huff = ed.huff
+	return nil
+}
+
+// sync 将寄存器化位流与rANS状态同步写回底层bitReader与entropyDecoder
+func (fr *entropyFastReader) sync() {
+	fr.br.bytePos = fr.bytePos
+	fr.br.overrun = fr.overrun
+	fr.br.buf = fr.buf
+	fr.br.bits = fr.bits
+	fr.ed.state = fr.state
+}
+
+// refill 向寄存器化位缓存补充至少57位有效比特或读取至码流末尾
+func (fr *entropyFastReader) refill() {
+	pos := fr.bytePos*8 - fr.bits
+	byteIdx := pos >> 3
+	if fr.overrun == 0 && byteIdx+8 <= fr.dataLen {
+		shift := uint(pos & 7)
+		fr.buf = binary.LittleEndian.Uint64(fr.data[byteIdx:]) >> shift
+		fr.bytePos = byteIdx + 8
+		fr.bits = 64 - int(shift)
+		return
+	}
+	fr.refillSlow()
+}
+
+// refillSlow 在码流末尾或已越界时按字节填充寄存器化位缓存
+func (fr *entropyFastReader) refillSlow() {
+	for fr.bits <= 56 && fr.bytePos < fr.dataLen {
+		fr.buf |= uint64(fr.data[fr.bytePos]) << fr.bits
+		fr.bytePos++
+		fr.bits += 8
+	}
+}
+
+// failEOF 记录越界比特数并同步状态返回输入耗尽错误
+// 入参: need 本次读取所需比特数
+// 返回: error 输入不足错误
+func (fr *entropyFastReader) failEOF(need int) error {
+	fr.overrun += need - fr.bits
+	fr.buf = 0
+	fr.bits = 0
+	fr.sync()
+	return formatErr("bitstream", "unexpected end of bitstream")
+}
+
+// readPrefixSlow 处理超过哈夫曼根表位宽的二级子表查表解码
+// 入参: ht 目标哈夫曼查找表指针, v 根表索引低位
+// 返回: uint32 解码得到的原始符号令牌, error 越界读取错误
+func (fr *entropyFastReader) readPrefixSlow(ht *huffTable, v uint32) (uint32, error) {
+	if fr.bits < huffRootBits {
+		return 0, fr.failEOF(huffRootBits)
+	}
+	fr.buf >>= huffRootBits
+	fr.bits -= huffRootBits
+	sb := ht.subBits[v]
+	sv := uint32(fr.buf) & ((uint32(1) << sb) - 1)
+	se := ht.sub[ht.subOff[v]+sv]
+	b := int(se.bits)
+	if fr.bits < b {
+		return 0, fr.failEOF(b)
+	}
+	fr.buf >>= uint(b)
+	fr.bits -= b
+	return uint32(se.sym), nil
+}
+
+// readBitsFast 从寄存器化位缓存读取不超过32位的无符号整数并在越界时同步overrun返回错误
+// 入参: n 读取比特数（0至31）
+// 返回: uint64 读取结果, error 输入不足错误
+func (fr *entropyFastReader) readBitsFast(n int) (uint64, error) {
+	if fr.bits < n {
+		fr.refill()
+		if fr.bits < n {
+			return 0, fr.failEOF(n)
+		}
+	}
+	v := fr.buf & ((uint64(1) << uint(n)) - 1)
+	fr.buf >>= uint(n)
+	fr.bits -= n
+	return v, nil
+}
+
+// readHybridFast 基于寄存器化位缓存解码混合无符号整数
+// 入参: cfg 混合无符号整数配置, token 原始符号令牌
+// 返回: uint32 解码结果, error 位宽或溢出错误
+func (fr *entropyFastReader) readHybridFast(cfg hybridUintConfig, token uint32) (uint32, error) {
+	if token < cfg.split {
+		return token, nil
+	}
+	n := cfg.splitExponent - cfg.msbInToken - cfg.lsbInToken + ((token - cfg.split) >> (cfg.msbInToken + cfg.lsbInToken))
+	if n >= 32 {
+		fr.sync()
+		return 0, formatErr("entropy", "hybrid uint bit width >= 32")
+	}
+	low := token & ((1 << cfg.lsbInToken) - 1)
+	t := (token >> cfg.lsbInToken) & ((1 << cfg.msbInToken) - 1)
+	t |= 1 << cfg.msbInToken
+	extra, err := fr.readBitsFast(int(n))
+	if err != nil {
+		return 0, err
+	}
+	res := ((uint64(t)<<n | extra) << cfg.lsbInToken) | uint64(low)
+	if res >= (uint64(1) << 32) {
+		fr.sync()
+		return 0, formatErr("entropy", "hybrid uint overflow 32-bit")
+	}
+	return uint32(res), nil
+}
+
+// readUintANSNoLZ 在无LZ77的rANS模式下以单次扁平查表和寄存器化位流解码下一个无符号整数
+// 入参: ctx 上下文索引
+// 返回: uint32 解码结果, error 读取或越界错误
+func (fr *entropyFastReader) readUintANSNoLZ(ctx int) (uint32, error) {
+	cluster := fr.clusters[ctx]
+	e := fr.ansTable[(uint32(cluster)<<ansLogTabSize)|(fr.state&ansTabMask)]
+	tok := e & 0xff
+	fr.state = ((e>>20)+1)*(fr.state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+	if fr.state < (1 << 16) {
+		if fr.bits < 16 {
+			fr.refill()
+			if fr.bits < 16 {
+				return 0, fr.failEOF(16)
+			}
+		}
+		fr.state = (fr.state << 16) | uint32(fr.buf&0xffff)
+		fr.buf >>= 16
+		fr.bits -= 16
+	}
+	cfg := fr.configs[cluster]
+	if tok < cfg.split {
+		return tok, nil
+	}
+	return fr.readHybridFast(cfg, tok)
+}
+
+// readUintPrefixNoLZ 在无LZ77的哈夫曼前缀码模式下以寄存器化位流解码下一个无符号整数
+// 入参: ctx 上下文索引
+// 返回: uint32 解码结果, error 读取或越界错误
+func (fr *entropyFastReader) readUintPrefixNoLZ(ctx int) (uint32, error) {
+	cluster := fr.clusters[ctx]
+	ht := &fr.huff[cluster]
+	if fr.bits < 15 {
+		fr.refill()
+	}
+	v := uint32(fr.buf) & huffRootMask
+	e := ht.root[v]
+	var tok uint32
+	if e.bits != 0xff {
+		b := int(e.bits)
+		if fr.bits < b {
+			return 0, fr.failEOF(b)
+		}
+		fr.buf >>= uint(b)
+		fr.bits -= b
+		tok = uint32(e.sym)
+	} else {
+		var err error
+		tok, err = fr.readPrefixSlow(ht, v)
+		if err != nil {
+			return 0, err
+		}
+	}
+	cfg := fr.configs[cluster]
+	if tok < cfg.split {
+		return tok, nil
+	}
+	return fr.readHybridFast(cfg, tok)
+}
+
+// startLZ77Copy 解析LZ77匹配长度与二维特殊距离并输出回溯复制的首个符号
+// 入参: tok 触发LZ77复制的原始令牌, usePrefix 是否使用前缀码模式
+// 返回: uint32 回溯复制的首个无符号整数, error 读取或溢出错误
+func (fr *entropyFastReader) startLZ77Copy(tok uint32, usePrefix bool) (uint32, error) {
+	ed := fr.ed
+	nCopy, err := fr.readHybridFast(ed.lzLenConf, tok-ed.lz77.minSymbol)
+	if err != nil {
+		return 0, err
+	}
+	if uint64(nCopy)+uint64(ed.lz77.minLength) > math.MaxUint32 {
+		fr.sync()
+		return 0, formatErr("entropy", "LZ77 copy length overflow")
+	}
+	ed.numToCopy = nCopy + ed.lz77.minLength
+	distCluster := fr.clusters[ed.lzDistCtx]
+	var distTok uint32
+	if usePrefix {
+		ht := &fr.huff[distCluster]
+		if fr.bits < 15 {
+			fr.refill()
+		}
+		v := uint32(fr.buf) & huffRootMask
+		e := ht.root[v]
+		if e.bits != 0xff {
+			b := int(e.bits)
+			if fr.bits < b {
+				return 0, fr.failEOF(b)
+			}
+			fr.buf >>= uint(b)
+			fr.bits -= b
+			distTok = uint32(e.sym)
+		} else {
+			distTok, err = fr.readPrefixSlow(ht, v)
+			if err != nil {
+				return 0, err
+			}
+		}
+	} else {
+		e := fr.ansTable[(uint32(distCluster)<<ansLogTabSize)|(fr.state&ansTabMask)]
+		distTok = e & 0xff
+		fr.state = ((e>>20)+1)*(fr.state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+		if fr.state < (1 << 16) {
+			if fr.bits < 16 {
+				fr.refill()
+				if fr.bits < 16 {
+					return 0, fr.failEOF(16)
+				}
+			}
+			fr.state = (fr.state << 16) | uint32(fr.buf&0xffff)
+			fr.buf >>= 16
+			fr.bits -= 16
+		}
+	}
+	dist, err := fr.readHybridFast(fr.configs[distCluster], distTok)
+	if err != nil {
+		return 0, err
+	}
+	var d64 int64
+	if ed.distMultiplier == 0 {
+		d64 = int64(dist) + 1
+	} else if dist < 120 {
+		sd := kSpecialDistances[dist]
+		d64 = int64(sd[0]) + int64(ed.distMultiplier)*int64(sd[1])
+		if d64 < 1 {
+			d64 = 1
+		}
+	} else {
+		d64 = int64(dist) - 119
+	}
+	maxDist := int64(min(ed.numDecoded, uint64(lz77WinSize)))
+	if d64 > maxDist {
+		d64 = maxDist
+	}
+	ed.lz77Ensure()
+	ed.copyPos = ed.numDecoded - uint64(d64)
+	r := ed.window[ed.copyPos&lz77WinMask]
+	ed.copyPos++
+	ed.numToCopy--
+	ed.window[ed.numDecoded&lz77WinMask] = r
+	ed.numDecoded++
+	return r, nil
+}
+
+// readUintANSLZ 在启用LZ77的rANS模式下以寄存器化状态解码下一个无符号整数
+// 入参: ctx 上下文索引
+// 返回: uint32 解码结果, error 读取或越界错误
+func (fr *entropyFastReader) readUintANSLZ(ctx int) (uint32, error) {
+	ed := fr.ed
+	if ed.numToCopy > 0 {
+		if ed.numDecoded >= uint64(len(ed.window)) && len(ed.window) < lz77WinSize {
+			ed.lz77Ensure()
+		}
+		r := ed.window[ed.copyPos&lz77WinMask]
+		ed.copyPos++
+		ed.numToCopy--
+		ed.window[ed.numDecoded&lz77WinMask] = r
+		ed.numDecoded++
+		return r, nil
+	}
+	cluster := fr.clusters[ctx]
+	e := fr.ansTable[(uint32(cluster)<<ansLogTabSize)|(fr.state&ansTabMask)]
+	tok := e & 0xff
+	fr.state = ((e>>20)+1)*(fr.state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+	if fr.state < (1 << 16) {
+		if fr.bits < 16 {
+			fr.refill()
+			if fr.bits < 16 {
+				return 0, fr.failEOF(16)
+			}
+		}
+		fr.state = (fr.state << 16) | uint32(fr.buf&0xffff)
+		fr.buf >>= 16
+		fr.bits -= 16
+	}
+	if tok >= ed.lz77.minSymbol {
+		return fr.startLZ77Copy(tok, false)
+	}
+	cfg := fr.configs[cluster]
+	var r uint32
+	if tok < cfg.split {
+		r = tok
+	} else {
+		var err error
+		r, err = fr.readHybridFast(cfg, tok)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if ed.numDecoded >= uint64(len(ed.window)) && len(ed.window) < lz77WinSize {
+		ed.lz77Ensure()
+	}
+	ed.window[ed.numDecoded&lz77WinMask] = r
+	ed.numDecoded++
+	return r, nil
+}
+
+// readUintPrefixLZ 在启用LZ77的哈夫曼前缀码模式下以寄存器化状态解码下一个无符号整数
+// 入参: ctx 上下文索引
+// 返回: uint32 解码结果, error 读取或越界错误
+func (fr *entropyFastReader) readUintPrefixLZ(ctx int) (uint32, error) {
+	ed := fr.ed
+	if ed.numToCopy > 0 {
+		if ed.numDecoded >= uint64(len(ed.window)) && len(ed.window) < lz77WinSize {
+			ed.lz77Ensure()
+		}
+		r := ed.window[ed.copyPos&lz77WinMask]
+		ed.copyPos++
+		ed.numToCopy--
+		ed.window[ed.numDecoded&lz77WinMask] = r
+		ed.numDecoded++
+		return r, nil
+	}
+	cluster := fr.clusters[ctx]
+	ht := &fr.huff[cluster]
+	if fr.bits < 15 {
+		fr.refill()
+	}
+	v := uint32(fr.buf) & huffRootMask
+	e := ht.root[v]
+	var tok uint32
+	if e.bits != 0xff {
+		b := int(e.bits)
+		if fr.bits < b {
+			return 0, fr.failEOF(b)
+		}
+		fr.buf >>= uint(b)
+		fr.bits -= b
+		tok = uint32(e.sym)
+	} else {
+		var err error
+		tok, err = fr.readPrefixSlow(ht, v)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if tok >= ed.lz77.minSymbol {
+		return fr.startLZ77Copy(tok, true)
+	}
+	cfg := fr.configs[cluster]
+	var r uint32
+	if tok < cfg.split {
+		r = tok
+	} else {
+		var err error
+		r, err = fr.readHybridFast(cfg, tok)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if ed.numDecoded >= uint64(len(ed.window)) && len(ed.window) < lz77WinSize {
+		ed.lz77Ensure()
+	}
+	ed.window[ed.numDecoded&lz77WinMask] = r
+	ed.numDecoded++
+	return r, nil
 }
 
 // encodeHybridUintToken 将32位无符号整数按混合无符号整数配置拆分为令牌及附加位
@@ -2058,14 +2510,12 @@ func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, s
 	}
 	ee.allCounts = make([][]uint32, numClusters)
 	ee.invAlias = make([][][]uint16, numClusters)
-	logBucket := ansLogTabSize - logAlpha
-	bucketMask := (uint32(1) << logBucket) - 1
+	var aliasTbl [ansTabSize]uint32
 	for c := range numClusters {
 		counts, alphaSz := normalizeANSCounts(freqs[c], maxAlpha)
 		writeANSDistribution(bw, counts, alphaSz)
 		ee.allCounts[c] = counts
-		dist, err := buildAliasTable(counts, alphaSz, logAlpha)
-		if err != nil {
+		if _, err := buildAliasTableInto(counts, alphaSz, logAlpha, aliasTbl[:]); err != nil {
 			return nil, err
 		}
 		inv := make([][]uint16, maxAlpha)
@@ -2075,17 +2525,8 @@ func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, s
 			}
 		}
 		for x := range ansTabSize {
-			bi := uint32(x) >> logBucket
-			pos := uint32(x) & bucketMask
-			var sym, off uint32
-			if pos >= uint32(dist.cutoffs[bi]) {
-				sym = uint32(dist.symbols[bi])
-				off = uint32(dist.offsets[bi]) + pos
-			} else {
-				sym = bi
-				off = pos
-			}
-			inv[sym][off] = uint16(x)
+			e := aliasTbl[x]
+			inv[e&0xff][(e>>8)&ansTabMask] = uint16(x)
 		}
 		ee.invAlias[c] = inv
 	}
@@ -2432,14 +2873,12 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 	}
 	allCounts := make([][]uint32, totalClusters)
 	invAlias := make([][][]uint16, totalClusters)
-	const logBucket = ansLogTabSize - logAlpha
-	const bucketMask = (1 << logBucket) - 1
+	var aliasTbl [ansTabSize]uint32
 	for c := range totalClusters {
 		counts, alphaSz := normalizeANSCounts(freqs[c], maxAlpha)
 		writeANSDistribution(bw, counts, alphaSz)
 		allCounts[c] = counts
-		dist, err := buildAliasTable(counts, alphaSz, logAlpha)
-		if err != nil {
+		if _, err := buildAliasTableInto(counts, alphaSz, logAlpha, aliasTbl[:]); err != nil {
 			return err
 		}
 		inv := make([][]uint16, maxAlpha)
@@ -2449,17 +2888,8 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 			}
 		}
 		for x := range ansTabSize {
-			bi := uint32(x) >> logBucket
-			pos := uint32(x) & bucketMask
-			var sym, off uint32
-			if pos >= uint32(dist.cutoffs[bi]) {
-				sym = uint32(dist.symbols[bi])
-				off = uint32(dist.offsets[bi]) + pos
-			} else {
-				sym = bi
-				off = pos
-			}
-			inv[sym][off] = uint16(x)
+			e := aliasTbl[x]
+			inv[e&0xff][(e>>8)&ansTabMask] = uint16(x)
 		}
 		invAlias[c] = inv
 	}
@@ -2761,14 +3191,12 @@ func buildAndWriteEntropyEncoderWithLZ77(
 	}
 	ee.allCounts = make([][]uint32, totalClusters)
 	ee.invAlias = make([][][]uint16, totalClusters)
-	const logBucket = ansLogTabSize - logAlpha
-	const bucketMask = (1 << logBucket) - 1
+	var aliasTbl [ansTabSize]uint32
 	for c := range totalClusters {
 		counts, alphaSz := normalizeANSCounts(freqs[c], maxAlpha)
 		writeANSDistribution(bw, counts, alphaSz)
 		ee.allCounts[c] = counts
-		dist, err := buildAliasTable(counts, alphaSz, logAlpha)
-		if err != nil {
+		if _, err := buildAliasTableInto(counts, alphaSz, logAlpha, aliasTbl[:]); err != nil {
 			return nil, nil, err
 		}
 		inv := make([][]uint16, maxAlpha)
@@ -2778,17 +3206,8 @@ func buildAndWriteEntropyEncoderWithLZ77(
 			}
 		}
 		for x := range ansTabSize {
-			bi := uint32(x) >> logBucket
-			pos := uint32(x) & bucketMask
-			var sym, off uint32
-			if pos >= uint32(dist.cutoffs[bi]) {
-				sym = uint32(dist.symbols[bi])
-				off = uint32(dist.offsets[bi]) + pos
-			} else {
-				sym = bi
-				off = pos
-			}
-			inv[sym][off] = uint16(x)
+			e := aliasTbl[x]
+			inv[e&0xff][(e>>8)&ansTabMask] = uint16(x)
 		}
 		ee.invAlias[c] = inv
 	}

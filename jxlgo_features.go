@@ -1509,41 +1509,52 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 		}
 	}
 	cPrep.mode = cm
-	oldAlphas := make([]float64, numExtra)
-	for y := startY; y < endY; y++ {
-		sy := y - y0
-		dstRow := y * imgW
-		srcRow := sy * fw
-		for x := startX; x < endX; x++ {
-			sx := x - x0
-			di := dstRow + x
-			si := srcRow + sx
-			for e := range numExtra {
-				oldAlphas[e] = float64(out[numColor+e][di])
-			}
-			for e := range numExtra {
-				p := &ecPreps[e]
-				ch := numColor + e
-				var eOldA, eNewA float64
-				if p.needAlpha {
-					eOldA = oldAlphas[p.ac]
-					eNewA = float64(p.newAPlane[si])
+	spanW := endX - startX
+	spanH := endY - startY
+	parallelRows(spanW, spanH, func(ry0, ry1 int) {
+		var oldAlphasBuf [8]float64
+		var oldAlphas []float64
+		if numExtra <= len(oldAlphasBuf) {
+			oldAlphas = oldAlphasBuf[:numExtra]
+		} else {
+			oldAlphas = make([]float64, numExtra)
+		}
+		for ry := ry0; ry < ry1; ry++ {
+			y := startY + ry
+			sy := y - y0
+			dstRow := y * imgW
+			srcRow := sy * fw
+			for x := startX; x < endX; x++ {
+				sx := x - x0
+				di := dstRow + x
+				si := srcRow + sx
+				for e := range numExtra {
+					oldAlphas[e] = float64(out[numColor+e][di])
 				}
-				out[ch][di] = float32(blendSample(p.mode, float64(out[ch][di]), float64(framePlanes[ch][si]), eOldA, eNewA, p.premul, p.isA, p.clamp))
-			}
-			var cOldA, cNewA float64
-			if cPrep.needAlpha {
-				cOldA = oldAlphas[cPrep.ac]
-				cNewA = float64(cPrep.newAPlane[si])
-			}
-			for cc := range numColor {
-				out[cc][di] = float32(blendSample(cPrep.mode, float64(out[cc][di]), float64(framePlanes[cc][si]), cOldA, cNewA, cPrep.premul, false, cPrep.clamp))
-			}
-			if hasAlpha && cPrep.mode == BlendBlend && cPrep.needAlpha {
-				out[numColor+cPrep.ac][di] = float32(blendSample(BlendBlend, cOldA, cNewA, cOldA, cNewA, cPrep.premul, true, cPrep.clamp))
+				for e := range numExtra {
+					p := &ecPreps[e]
+					ch := numColor + e
+					var eOldA, eNewA float64
+					if p.needAlpha {
+						eOldA = oldAlphas[p.ac]
+						eNewA = float64(p.newAPlane[si])
+					}
+					out[ch][di] = float32(blendSample(p.mode, float64(out[ch][di]), float64(framePlanes[ch][si]), eOldA, eNewA, p.premul, p.isA, p.clamp))
+				}
+				var cOldA, cNewA float64
+				if cPrep.needAlpha {
+					cOldA = oldAlphas[cPrep.ac]
+					cNewA = float64(cPrep.newAPlane[si])
+				}
+				for cc := range numColor {
+					out[cc][di] = float32(blendSample(cPrep.mode, float64(out[cc][di]), float64(framePlanes[cc][si]), cOldA, cNewA, cPrep.premul, false, cPrep.clamp))
+				}
+				if hasAlpha && cPrep.mode == BlendBlend && cPrep.needAlpha {
+					out[numColor+cPrep.ac][di] = float32(blendSample(BlendBlend, cOldA, cNewA, cOldA, cNewA, cPrep.premul, true, cPrep.clamp))
+				}
 			}
 		}
-	}
+	})
 	return out, nil
 }
 

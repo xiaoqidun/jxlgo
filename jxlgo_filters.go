@@ -18,19 +18,21 @@ import (
 	"math"
 	"math/bits"
 	"sync"
-	"sync/atomic"
 )
 
-// filterPlanePoolMinBits等常量定义滤波器临时浮点平面分桶对象池的容量范围与并发条带高度
+// filterPlanePoolMinBits等常量定义滤波器对象池容量范围、行带分块尺寸与行填充边距
 const (
 	filterPlanePoolMinBits = 10
-	filterPlanePoolMaxBits = 24
+	filterPlanePoolMaxBits = 22
 	filterPlanePoolBuckets = filterPlanePoolMaxBits - filterPlanePoolMinBits + 1
 	filterPlanePoolMaxLen  = 1 << filterPlanePoolMaxBits
-	filterStripRows        = 16
+	filterTileW            = 256
+	filterChunkH           = 256
+	filterRowPad           = 8
+	filterWideThresh       = 1024
 )
 
-// epfCrossCoords、epfStep0Coords与filterPlanePools保存边缘保持滤波器邻域偏移表及分桶临时平面对象池
+// epfCrossCoords、epfStep0Coords与filterBufPools保存EPF邻域偏移表及滤波临时缓冲对象池
 var (
 	epfCrossCoords = [5][2]int{{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}}
 	epfStep0Coords = [13][2]int{
@@ -38,18 +40,96 @@ var (
 		{1, -1}, {1, 1}, {-1, 1}, {-1, -1},
 		{-2, 0}, {2, 0}, {0, 2}, {0, -2},
 	}
-	filterPlanePools [filterPlanePoolBuckets]sync.Pool
+	filterBufPools [filterPlanePoolBuckets]sync.Pool
+	filterPipePool sync.Pool
+	epfSkipInvF32  = math.Float32frombits(0x7f800000)
 )
 
-// float32Buf 包装临时浮点平面切片指针以避免sync.Pool装箱逃逸
+// float32Buf 包装临时浮点切片指针以避免sync.Pool装箱逃逸
 type float32Buf struct {
 	data []float32
 }
 
-// filterPlaneBucket 计算浮点平面长度对应的对象池分桶编号，超出上限返回-1
+// filterPlan 描述Gaborish与EPF多阶段融合流水线的激活状态、权重系数与依赖半径
+type filterPlan struct {
+	nCh       int
+	w         int
+	h         int
+	doGab     bool
+	doEPF     bool
+	doE0      bool
+	doE1      bool
+	doE2      bool
+	gabActive [3]bool
+	wc        [3]float32
+	wa        [3]float32
+	wd        [3]float32
+	isVarDCT  bool
+	sigmaMap  []float32
+	sigmaW    int
+	modSigma  float32
+	stepSM    [3]float32
+	s0        float32
+	s1        float32
+	s2        float32
+	sSum      float32
+	borderMul float32
+	rAfterE1  int
+	rAfterE0  int
+	rAfterGab int
+	totalR    int
+	delay     int
+}
+
+// filterRowSource 抽象单行源数据读取视图，支持从主平面与跨轮接缝快照无竞争读取
+type filterRowSource struct {
+	planes   [][]float32
+	w        int
+	h        int
+	seam     [][]float32
+	seamY0   int
+	seamRows int
+}
+
+// filterPipeState 保存单个列块在融合流水线执行期间的环形行缓冲与阶段推进游标
+type filterPipeState struct {
+	plan      *filterPlan
+	src       *filterRowSource
+	x0        int
+	x1        int
+	baseX     int
+	bufSpan   int
+	stride    int
+	inBuf     *float32Buf
+	inRing    [3][8][]float32
+	gabRing   [3][8][]float32
+	e0Ring    [3][8][]float32
+	e1Ring    [3][4][]float32
+	hRing     [4][]float32
+	vRing     [8][]float32
+	zeroRow   []float32
+	delayRing [3][4][]float32
+	outRow    [3][]float32
+	invBuf    []float32
+	inLoaded  int
+	gabDone   int
+	e0Done    int
+	hvDone    int
+	e1Done    int
+	gX0       int
+	gX1       int
+	e0X0      int
+	e0X1      int
+	e1X0      int
+	e1X1      int
+	hvX0      int
+	hvX1      int
+}
+
+// filterBufBucket 计算浮点切片长度对应的对象池分桶编号，超出上限返回-1
 // 入参: n 浮点元素数量
 // 返回: int 分桶索引（-1表示不可池化）
-func filterPlaneBucket(n int) int {
+func filterBufBucket(n int) int {
 	if n <= 0 || n > filterPlanePoolMaxLen {
 		return -1
 	}
@@ -60,32 +140,32 @@ func filterPlaneBucket(n int) int {
 	return b - filterPlanePoolMinBits
 }
 
-// getFilterPlaneBuf 从分桶对象池获取或分配长度为n的临时浮点平面缓冲
+// getFilterBuf 从分桶对象池获取或分配长度为n的临时浮点缓冲
 // 入参: n 所需浮点元素数量
-// 返回: *float32Buf 可用的浮点平面缓冲指针
-func getFilterPlaneBuf(n int) *float32Buf {
-	if idx := filterPlaneBucket(n); idx >= 0 {
-		if b, ok := filterPlanePools[idx].Get().(*float32Buf); ok {
+// 返回: *float32Buf 可用的浮点缓冲指针
+func getFilterBuf(n int) *float32Buf {
+	if idx := filterBufBucket(n); idx >= 0 {
+		if b, ok := filterBufPools[idx].Get().(*float32Buf); ok {
 			if cap(b.data) >= n {
 				b.data = b.data[:n]
 				return b
 			}
-			filterPlanePools[idx].Put(b)
+			filterBufPools[idx].Put(b)
 		}
 	}
 	return &float32Buf{data: make([]float32, n)}
 }
 
-// putFilterPlaneBuf 按容量上限将临时浮点平面缓冲归还对应分桶对象池
-// 入参: b 待归还的浮点平面缓冲指针
-func putFilterPlaneBuf(b *float32Buf) {
+// putFilterBuf 按容量上限将临时浮点缓冲归还对应分桶对象池
+// 入参: b 待归还的浮点缓冲指针
+func putFilterBuf(b *float32Buf) {
 	if b == nil {
 		return
 	}
 	c := cap(b.data)
-	if idx := filterPlaneBucket(c); idx >= 0 {
+	if idx := filterBufBucket(c); idx >= 0 {
 		b.data = b.data[:c]
-		filterPlanePools[idx].Put(b)
+		filterBufPools[idx].Put(b)
 	}
 }
 
@@ -94,42 +174,6 @@ func putFilterPlaneBuf(b *float32Buf) {
 // 返回: float32 绝对值结果
 func absf32(v float32) float32 {
 	return math.Float32frombits(math.Float32bits(v) & 0x7fffffff)
-}
-
-// runFilterRowStrips 按16行对齐水平条带并发调度滤波计算任务
-// 入参: w 平面宽度, h 平面高度, workers 并发工作Goroutine数量, minPixels 启用并发的最小像素阈值, fn 处理行区间[y0,y1)的回调
-func runFilterRowStrips(w, h, workers, minPixels int, fn func(y0, y1 int)) {
-	if h <= 0 {
-		return
-	}
-	if workers == 1 || w*h < minPixels || h <= filterStripRows {
-		fn(0, h)
-		return
-	}
-	numStrips := (h + filterStripRows - 1) / filterStripRows
-	nw := resolveWorkers(workers, numStrips)
-	if nw <= 1 {
-		fn(0, h)
-		return
-	}
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(nw)
-	for range nw {
-		go func() {
-			defer wg.Done()
-			for {
-				s := int(next.Add(1) - 1)
-				if s >= numStrips {
-					return
-				}
-				y0 := s * filterStripRows
-				y1 := min(y0+filterStripRows, h)
-				fn(y0, y1)
-			}
-		}()
-	}
-	wg.Wait()
 }
 
 // mirrorCoord 对越界坐标按边界镜像反射映射回[0,size)有效区间
@@ -174,7 +218,7 @@ func simpleUpsampleH(src []float32, w, h, dstW int) []float32 {
 }
 
 // simpleUpsampleV 使用0.25与0.75双抽头权重对浮点平面执行垂直2倍上采样
-// 入参: src 源通道平面, w 平面宽度, h 源平面高度, dstH 目标高度
+// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, dstH 目标高度
 // 返回: []float32 垂直上采样后的平面
 func simpleUpsampleV(src []float32, w, h, dstH int) []float32 {
 	dst := make([]float32, w*dstH)
@@ -244,511 +288,1407 @@ func applyJPEGUpsampling(planes [][]float32, ws, hs []int, jpegUp [3]uint8, targ
 	}
 }
 
-// applyGaborish 并行对单通道或三通道平面应用3x3对称Gaborish去模糊卷积恢复滤波，通过切片引用交换消除整平面拷贝
-// 入参: planes 通道浮点平面切片（长度1或3）, w 平面宽度, h 平面高度, rf 恢复滤波器配置, workers 并发工作Goroutine数量
-func applyGaborish(planes [][]float32, w, h int, rf RestorationFilter, workers int) {
-	if !rf.Gaborish || w <= 0 || h <= 0 {
-		return
+// buildFilterPlan 根据滤波器配置与平面维度构建融合流水线执行计划
+// 入参: planes 通道平面切片, w 平面宽度, h 平面高度, rf 恢复滤波器配置, isVarDCT 是否为VarDCT帧, sigmaMap 块强度图, sigmaW 强度图块列数
+// 返回: filterPlan 融合流水线执行计划, bool 是否存在激活阶段
+func buildFilterPlan(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool, sigmaMap []float32, sigmaW int) (filterPlan, bool) {
+	if w <= 0 || h <= 0 || len(planes) == 0 {
+		return filterPlan{}, false
 	}
 	nCh := 3
 	if len(planes) == 1 {
 		nCh = 1
 	}
-	n := w * h
-	var active [3]bool
-	var wc, wa, wd [3]float32
-	var outBufs [3]*float32Buf
-	anyActive := false
-	for c := range nCh {
-		w1 := float64(rf.GabWeights[c][0])
-		w2 := float64(rf.GabWeights[c][1])
-		denom := 1.0 + 4.0*w1 + 4.0*w2
-		if math.Abs(denom) < 1e-8 {
-			continue
-		}
-		invSum := 1.0 / denom
-		wc[c] = float32(invSum)
-		wa[c] = float32(w1 * invSum)
-		wd[c] = float32(w2 * invSum)
-		active[c] = true
-		outBufs[c] = getFilterPlaneBuf(n)
-		anyActive = true
-	}
-	if !anyActive {
-		return
-	}
-	defer func() {
+	var fp filterPlan
+	fp.nCh = nCh
+	fp.w = w
+	fp.h = h
+	if rf.Gaborish {
 		for c := range nCh {
-			if outBufs[c] != nil {
-				putFilterPlaneBuf(outBufs[c])
-			}
-		}
-	}()
-	runFilterRowStrips(w, h, workers, 8192, func(y0, y1 int) {
-		for c := range nCh {
-			if !active[c] {
+			w1 := float64(rf.GabWeights[c][0])
+			w2 := float64(rf.GabWeights[c][1])
+			denom := 1.0 + 4.0*w1 + 4.0*w2
+			if math.Abs(denom) < 1e-8 {
 				continue
 			}
-			src := planes[c]
-			dst := outBufs[c].data
-			wcc, waa, wdd := wc[c], wa[c], wd[c]
-			for y := y0; y < y1; y++ {
-				ym := (y - 1) * w
-				if y == 0 {
-					ym = 0
-				}
-				rowOff := y * w
-				yp := (y + 1) * w
-				if y+1 >= h {
-					yp = (h - 1) * w
-				}
-				rM := src[ym : ym+w]
-				r0 := src[rowOff : rowOff+w]
-				rP := src[yp : yp+w]
-				d0 := dst[rowOff : rowOff+w]
-				if w == 1 {
-					d0[0] = wcc*r0[0] + waa*(rM[0]+rP[0]+2*r0[0]) + wdd*(2*rM[0]+2*rP[0])
-					continue
-				}
-				_ = rM[w-1]
-				_ = r0[w-1]
-				_ = rP[w-1]
-				_ = d0[w-1]
-				d0[0] = wcc*r0[0] + waa*(rM[0]+rP[0]+r0[0]+r0[1]) + wdd*(rM[0]+rM[1]+rP[0]+rP[1])
-				for x := 1; x < w-1; x++ {
-					adj := rM[x] + rP[x] + r0[x-1] + r0[x+1]
-					diag := rM[x-1] + rM[x+1] + rP[x-1] + rP[x+1]
-					d0[x] = wcc*r0[x] + waa*adj + wdd*diag
-				}
-				last := w - 1
-				d0[last] = wcc*r0[last] + waa*(rM[last]+rP[last]+r0[last-1]+r0[last]) + wdd*(rM[last-1]+rM[last]+rP[last-1]+rP[last])
-			}
+			invSum := 1.0 / denom
+			fp.wc[c] = float32(invSum)
+			fp.wa[c] = float32(w1 * invSum)
+			fp.wd[c] = float32(w2 * invSum)
+			fp.gabActive[c] = true
+			fp.doGab = true
 		}
-	})
-	for c := range nCh {
-		if active[c] {
-			planes[c], outBufs[c].data = outBufs[c].data[:n], planes[c]
-		}
-	}
-}
-
-// epfPixelBorder 计算处于图像边界区域的单像素边缘保持滤波输出，使用镜像坐标处理越界邻域
-// 入参: src 源通道平面切片, dst 目标通道平面切片, nCh 通道数（1或3）, w 平面宽度, h 平面高度, x 像素列坐标, y 像素行坐标, step 当前EPF步编号, coords 邻域偏移表, invSigma 归一化滤波强度倒数, s0 第一通道权重, s1 第二通道权重, s2 第三通道权重, sSum 单通道总权重
-func epfPixelBorder(src [][]float32, dst [][]float32, nCh, w, h, x, y, step int, coords [][2]int, invSigma, s0, s1, s2, sSum float32) {
-	idx := y*w + x
-	if nCh == 1 {
-		p0 := src[0]
-		sumW := float32(1.0)
-		sum0 := p0[idx]
-		if step < 2 {
-			var aIdx [5]int
-			for ci, cc := range epfCrossCoords {
-				aIdx[ci] = mirrorCoord(y+cc[1], h)*w + mirrorCoord(x+cc[0], w)
-			}
-			a0, a1, a2, a3, a4 := p0[aIdx[0]], p0[aIdx[1]], p0[aIdx[2]], p0[aIdx[3]], p0[aIdx[4]]
-			for _, k := range coords[1:] {
-				kx, ky := k[0], k[1]
-				b0 := mirrorCoord(y+ky, h)*w + mirrorCoord(x+kx, w)
-				b1 := mirrorCoord(y+ky, h)*w + mirrorCoord(x+kx-1, w)
-				b2 := mirrorCoord(y+ky, h)*w + mirrorCoord(x+kx+1, w)
-				b3 := mirrorCoord(y+ky-1, h)*w + mirrorCoord(x+kx, w)
-				b4 := mirrorCoord(y+ky+1, h)*w + mirrorCoord(x+kx, w)
-				dist := (absf32(a0-p0[b0]) + absf32(a1-p0[b1]) + absf32(a2-p0[b2]) + absf32(a3-p0[b3]) + absf32(a4-p0[b4])) * sSum
-				wt := 1.0 - dist*invSigma
-				if wt > 0 {
-					sumW += wt
-					sum0 += p0[b0] * wt
-				}
-			}
-		} else {
-			a0 := p0[idx]
-			for _, k := range coords[1:] {
-				pi := mirrorCoord(y+k[1], h)*w + mirrorCoord(x+k[0], w)
-				dist := absf32(a0-p0[pi]) * sSum
-				wt := 1.0 - dist*invSigma
-				if wt > 0 {
-					sumW += wt
-					sum0 += p0[pi] * wt
-				}
-			}
-		}
-		dst[0][idx] = sum0 / sumW
-		return
-	}
-	p0, p1, p2 := src[0], src[1], src[2]
-	sumW := float32(1.0)
-	sum0, sum1, sum2 := p0[idx], p1[idx], p2[idx]
-	if step < 2 {
-		var aIdx [5]int
-		for ci, cc := range epfCrossCoords {
-			aIdx[ci] = mirrorCoord(y+cc[1], h)*w + mirrorCoord(x+cc[0], w)
-		}
-		a00, a01, a02, a03, a04 := p0[aIdx[0]], p0[aIdx[1]], p0[aIdx[2]], p0[aIdx[3]], p0[aIdx[4]]
-		a10, a11, a12, a13, a14 := p1[aIdx[0]], p1[aIdx[1]], p1[aIdx[2]], p1[aIdx[3]], p1[aIdx[4]]
-		a20, a21, a22, a23, a24 := p2[aIdx[0]], p2[aIdx[1]], p2[aIdx[2]], p2[aIdx[3]], p2[aIdx[4]]
-		for _, k := range coords[1:] {
-			kx, ky := k[0], k[1]
-			b0 := mirrorCoord(y+ky, h)*w + mirrorCoord(x+kx, w)
-			b1 := mirrorCoord(y+ky, h)*w + mirrorCoord(x+kx-1, w)
-			b2 := mirrorCoord(y+ky, h)*w + mirrorCoord(x+kx+1, w)
-			b3 := mirrorCoord(y+ky-1, h)*w + mirrorCoord(x+kx, w)
-			b4 := mirrorCoord(y+ky+1, h)*w + mirrorCoord(x+kx, w)
-			d0 := absf32(a00-p0[b0]) + absf32(a01-p0[b1]) + absf32(a02-p0[b2]) + absf32(a03-p0[b3]) + absf32(a04-p0[b4])
-			d1 := absf32(a10-p1[b0]) + absf32(a11-p1[b1]) + absf32(a12-p1[b2]) + absf32(a13-p1[b3]) + absf32(a14-p1[b4])
-			d2 := absf32(a20-p2[b0]) + absf32(a21-p2[b1]) + absf32(a22-p2[b2]) + absf32(a23-p2[b3]) + absf32(a24-p2[b4])
-			wt := 1.0 - (d0*s0+d1*s1+d2*s2)*invSigma
-			if wt > 0 {
-				sumW += wt
-				sum0 += p0[b0] * wt
-				sum1 += p1[b0] * wt
-				sum2 += p2[b0] * wt
-			}
-		}
-	} else {
-		a0, a1, a2 := p0[idx], p1[idx], p2[idx]
-		for _, k := range coords[1:] {
-			pi := mirrorCoord(y+k[1], h)*w + mirrorCoord(x+k[0], w)
-			dist := absf32(a0-p0[pi])*s0 + absf32(a1-p1[pi])*s1 + absf32(a2-p2[pi])*s2
-			wt := 1.0 - dist*invSigma
-			if wt > 0 {
-				sumW += wt
-				sum0 += p0[pi] * wt
-				sum1 += p1[pi] * wt
-				sum2 += p2[pi] * wt
-			}
-		}
-	}
-	invW := 1.0 / sumW
-	dst[0][idx] = sum0 * invW
-	dst[1][idx] = sum1 * invW
-	dst[2][idx] = sum2 * invW
-}
-
-// epfInnerCrossRow3Ch 计算Step0或Step1安全内区单行三通道EPF，零镜像坐标并使用固定偏移与十字中心预加载
-// 入参: p0 源通道0, p1 源通道1, p2 源通道2, o0 输出通道0, o1 输出通道1, o2 输出通道2, w 平面宽度, rowOff 当前行起始偏移, xStart 安全内区起始列, xEnd 安全内区结束列, yBorder 当前行是否处于8x8块边缘, offsets 相对像素偏移表, sm 步长系数, borderMul 块边界SAD倍率, s0 通道0权重, s1 通道1权重, s2 通道2权重, isVarDCT 是否为VarDCT帧, sigmaRow 当前块行起始偏移, sigmaMap 块强度图, modSigma 模块化固定强度
-func epfInnerCrossRow3Ch(p0, p1, p2, o0, o1, o2 []float32, w, rowOff, xStart, xEnd int, yBorder bool, offsets []int, sm, borderMul, s0, s1, s2 float32, isVarDCT bool, sigmaRow int, sigmaMap []float32, modSigma float32) {
-	for x := xStart; x < xEnd; {
-		var sigma float32
-		var segEnd int
-		if isVarDCT {
-			bx := x >> 3
-			sigma = sigmaMap[sigmaRow+bx]
-			segEnd = min((bx+1)<<3, xEnd)
-		} else {
-			sigma = modSigma
-			segEnd = xEnd
-		}
-		if !(sigma >= 0.3) {
-			copy(o0[rowOff+x:rowOff+segEnd], p0[rowOff+x:rowOff+segEnd])
-			copy(o1[rowOff+x:rowOff+segEnd], p1[rowOff+x:rowOff+segEnd])
-			copy(o2[rowOff+x:rowOff+segEnd], p2[rowOff+x:rowOff+segEnd])
-			x = segEnd
-			continue
-		}
-		baseInv := sm / sigma
-		borderInv := baseInv * borderMul
-		for ; x < segEnd; x++ {
-			invSigma := baseInv
-			if yBorder || (x&7) == 0 || (x&7) == 7 {
-				invSigma = borderInv
-			}
-			idx := rowOff + x
-			a0c, a0l, a0r, a0u, a0d := p0[idx], p0[idx-1], p0[idx+1], p0[idx-w], p0[idx+w]
-			a1c, a1l, a1r, a1u, a1d := p1[idx], p1[idx-1], p1[idx+1], p1[idx-w], p1[idx+w]
-			a2c, a2l, a2r, a2u, a2d := p2[idx], p2[idx-1], p2[idx+1], p2[idx-w], p2[idx+w]
-			sumW := float32(1.0)
-			sum0, sum1, sum2 := a0c, a1c, a2c
-			for _, off := range offsets {
-				pi := idx + off
-				d0 := absf32(a0c-p0[pi]) + absf32(a0l-p0[pi-1]) + absf32(a0r-p0[pi+1]) + absf32(a0u-p0[pi-w]) + absf32(a0d-p0[pi+w])
-				d1 := absf32(a1c-p1[pi]) + absf32(a1l-p1[pi-1]) + absf32(a1r-p1[pi+1]) + absf32(a1u-p1[pi-w]) + absf32(a1d-p1[pi+w])
-				d2 := absf32(a2c-p2[pi]) + absf32(a2l-p2[pi-1]) + absf32(a2r-p2[pi+1]) + absf32(a2u-p2[pi-w]) + absf32(a2d-p2[pi+w])
-				wt := 1.0 - (d0*s0+d1*s1+d2*s2)*invSigma
-				if wt > 0 {
-					sumW += wt
-					sum0 += p0[pi] * wt
-					sum1 += p1[pi] * wt
-					sum2 += p2[pi] * wt
-				}
-			}
-			invW := 1.0 / sumW
-			o0[idx] = sum0 * invW
-			o1[idx] = sum1 * invW
-			o2[idx] = sum2 * invW
-		}
-	}
-}
-
-// epfInnerCrossRow1Ch 计算Step0或Step1安全内区单行单通道EPF
-// 入参: p0 源通道0, o0 输出通道0, w 平面宽度, rowOff 当前行起始偏移, xStart 安全内区起始列, xEnd 安全内区结束列, yBorder 当前行是否处于8x8块边缘, offsets 相对像素偏移表, sm 步长系数, borderMul 块边界SAD倍率, sSum 单通道总权重, isVarDCT 是否为VarDCT帧, sigmaRow 当前块行起始偏移, sigmaMap 块强度图, modSigma 模块化固定强度
-func epfInnerCrossRow1Ch(p0, o0 []float32, w, rowOff, xStart, xEnd int, yBorder bool, offsets []int, sm, borderMul, sSum float32, isVarDCT bool, sigmaRow int, sigmaMap []float32, modSigma float32) {
-	for x := xStart; x < xEnd; {
-		var sigma float32
-		var segEnd int
-		if isVarDCT {
-			bx := x >> 3
-			sigma = sigmaMap[sigmaRow+bx]
-			segEnd = min((bx+1)<<3, xEnd)
-		} else {
-			sigma = modSigma
-			segEnd = xEnd
-		}
-		if !(sigma >= 0.3) {
-			copy(o0[rowOff+x:rowOff+segEnd], p0[rowOff+x:rowOff+segEnd])
-			x = segEnd
-			continue
-		}
-		baseInv := (sm / sigma) * sSum
-		borderInv := baseInv * borderMul
-		for ; x < segEnd; x++ {
-			invSigma := baseInv
-			if yBorder || (x&7) == 0 || (x&7) == 7 {
-				invSigma = borderInv
-			}
-			idx := rowOff + x
-			a0c, a0l, a0r, a0u, a0d := p0[idx], p0[idx-1], p0[idx+1], p0[idx-w], p0[idx+w]
-			sumW := float32(1.0)
-			sum0 := a0c
-			for _, off := range offsets {
-				pi := idx + off
-				d0 := absf32(a0c-p0[pi]) + absf32(a0l-p0[pi-1]) + absf32(a0r-p0[pi+1]) + absf32(a0u-p0[pi-w]) + absf32(a0d-p0[pi+w])
-				wt := 1.0 - d0*invSigma
-				if wt > 0 {
-					sumW += wt
-					sum0 += p0[pi] * wt
-				}
-			}
-			o0[idx] = sum0 / sumW
-		}
-	}
-}
-
-// epfInnerStep2Row3Ch 计算Step2安全内区单行三通道EPF，展开4点十字单点SAD
-// 入参: p0 源通道0, p1 源通道1, p2 源通道2, o0 输出通道0, o1 输出通道1, o2 输出通道2, w 平面宽度, rowOff 当前行起始偏移, xStart 安全内区起始列, xEnd 安全内区结束列, yBorder 当前行是否处于8x8块边缘, sm 步长系数, borderMul 块边界SAD倍率, s0 通道0权重, s1 通道1权重, s2 通道2权重, isVarDCT 是否为VarDCT帧, sigmaRow 当前块行起始偏移, sigmaMap 块强度图, modSigma 模块化固定强度
-func epfInnerStep2Row3Ch(p0, p1, p2, o0, o1, o2 []float32, w, rowOff, xStart, xEnd int, yBorder bool, sm, borderMul, s0, s1, s2 float32, isVarDCT bool, sigmaRow int, sigmaMap []float32, modSigma float32) {
-	for x := xStart; x < xEnd; {
-		var sigma float32
-		var segEnd int
-		if isVarDCT {
-			bx := x >> 3
-			sigma = sigmaMap[sigmaRow+bx]
-			segEnd = min((bx+1)<<3, xEnd)
-		} else {
-			sigma = modSigma
-			segEnd = xEnd
-		}
-		if !(sigma >= 0.3) {
-			copy(o0[rowOff+x:rowOff+segEnd], p0[rowOff+x:rowOff+segEnd])
-			copy(o1[rowOff+x:rowOff+segEnd], p1[rowOff+x:rowOff+segEnd])
-			copy(o2[rowOff+x:rowOff+segEnd], p2[rowOff+x:rowOff+segEnd])
-			x = segEnd
-			continue
-		}
-		baseInv := sm / sigma
-		borderInv := baseInv * borderMul
-		for ; x < segEnd; x++ {
-			invSigma := baseInv
-			if yBorder || (x&7) == 0 || (x&7) == 7 {
-				invSigma = borderInv
-			}
-			idx := rowOff + x
-			a0, a1, a2 := p0[idx], p1[idx], p2[idx]
-			sumW := float32(1.0)
-			sum0, sum1, sum2 := a0, a1, a2
-			pL := idx - 1
-			if wt := 1.0 - (absf32(a0-p0[pL])*s0+absf32(a1-p1[pL])*s1+absf32(a2-p2[pL])*s2)*invSigma; wt > 0 {
-				sumW += wt
-				sum0 += p0[pL] * wt
-				sum1 += p1[pL] * wt
-				sum2 += p2[pL] * wt
-			}
-			pR := idx + 1
-			if wt := 1.0 - (absf32(a0-p0[pR])*s0+absf32(a1-p1[pR])*s1+absf32(a2-p2[pR])*s2)*invSigma; wt > 0 {
-				sumW += wt
-				sum0 += p0[pR] * wt
-				sum1 += p1[pR] * wt
-				sum2 += p2[pR] * wt
-			}
-			pU := idx - w
-			if wt := 1.0 - (absf32(a0-p0[pU])*s0+absf32(a1-p1[pU])*s1+absf32(a2-p2[pU])*s2)*invSigma; wt > 0 {
-				sumW += wt
-				sum0 += p0[pU] * wt
-				sum1 += p1[pU] * wt
-				sum2 += p2[pU] * wt
-			}
-			pD := idx + w
-			if wt := 1.0 - (absf32(a0-p0[pD])*s0+absf32(a1-p1[pD])*s1+absf32(a2-p2[pD])*s2)*invSigma; wt > 0 {
-				sumW += wt
-				sum0 += p0[pD] * wt
-				sum1 += p1[pD] * wt
-				sum2 += p2[pD] * wt
-			}
-			invW := 1.0 / sumW
-			o0[idx] = sum0 * invW
-			o1[idx] = sum1 * invW
-			o2[idx] = sum2 * invW
-		}
-	}
-}
-
-// epfInnerStep2Row1Ch 计算Step2安全内区单行单通道EPF
-// 入参: p0 源通道0, o0 输出通道0, w 平面宽度, rowOff 当前行起始偏移, xStart 安全内区起始列, xEnd 安全内区结束列, yBorder 当前行是否处于8x8块边缘, sm 步长系数, borderMul 块边界SAD倍率, sSum 单通道总权重, isVarDCT 是否为VarDCT帧, sigmaRow 当前块行起始偏移, sigmaMap 块强度图, modSigma 模块化固定强度
-func epfInnerStep2Row1Ch(p0, o0 []float32, w, rowOff, xStart, xEnd int, yBorder bool, sm, borderMul, sSum float32, isVarDCT bool, sigmaRow int, sigmaMap []float32, modSigma float32) {
-	for x := xStart; x < xEnd; {
-		var sigma float32
-		var segEnd int
-		if isVarDCT {
-			bx := x >> 3
-			sigma = sigmaMap[sigmaRow+bx]
-			segEnd = min((bx+1)<<3, xEnd)
-		} else {
-			sigma = modSigma
-			segEnd = xEnd
-		}
-		if !(sigma >= 0.3) {
-			copy(o0[rowOff+x:rowOff+segEnd], p0[rowOff+x:rowOff+segEnd])
-			x = segEnd
-			continue
-		}
-		baseInv := (sm / sigma) * sSum
-		borderInv := baseInv * borderMul
-		for ; x < segEnd; x++ {
-			invSigma := baseInv
-			if yBorder || (x&7) == 0 || (x&7) == 7 {
-				invSigma = borderInv
-			}
-			idx := rowOff + x
-			a0 := p0[idx]
-			sumW := float32(1.0)
-			sum0 := a0
-			if wt := 1.0 - absf32(a0-p0[idx-1])*invSigma; wt > 0 {
-				sumW += wt
-				sum0 += p0[idx-1] * wt
-			}
-			if wt := 1.0 - absf32(a0-p0[idx+1])*invSigma; wt > 0 {
-				sumW += wt
-				sum0 += p0[idx+1] * wt
-			}
-			if wt := 1.0 - absf32(a0-p0[idx-w])*invSigma; wt > 0 {
-				sumW += wt
-				sum0 += p0[idx-w] * wt
-			}
-			if wt := 1.0 - absf32(a0-p0[idx+w])*invSigma; wt > 0 {
-				sumW += wt
-				sum0 += p0[idx+w] * wt
-			}
-			o0[idx] = sum0 / sumW
-		}
-	}
-}
-
-// applyEPF 并行对单通道或三通道平面执行多步边缘保持滤波以抑制块效应与振铃伪影，通过切片引用交换与对象池消除整平面拷贝
-// 入参: planes 通道浮点平面切片（长度1或3）, w 平面宽度, h 平面高度, rf 恢复滤波器配置, isVarDCT 是否为VarDCT编码帧, sigmaMap 按8x8块存储的滤波强度图, sigmaW 强度图块列数, workers 并发工作Goroutine数量
-func applyEPF(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool, sigmaMap []float32, sigmaW int, workers int) {
-	if rf.EPFIters == 0 || w <= 0 || h <= 0 {
-		return
 	}
 	modSigma := rf.EPFSigmaModular
 	if !(modSigma > 0) {
 		modSigma = 0
 	}
-	if !isVarDCT && !(modSigma >= 0.3) {
+	if rf.EPFIters > 0 && (isVarDCT || modSigma >= 0.3) {
+		fp.doEPF = true
+		fp.doE0 = rf.EPFIters == 3
+		fp.doE1 = true
+		fp.doE2 = rf.EPFIters >= 2
+		fp.isVarDCT = isVarDCT
+		fp.sigmaMap = sigmaMap
+		fp.sigmaW = sigmaW
+		fp.modSigma = modSigma
+		fourOneMinusInvSqrt2 := 4.0 * (1.0 - math.Sqrt(0.5))
+		fp.stepSM = [3]float32{
+			float32(1.65 * float64(rf.EPFPass0Scale) * fourOneMinusInvSqrt2),
+			float32(1.65 * fourOneMinusInvSqrt2),
+			float32(1.65 * float64(rf.EPFPass2Scale) * fourOneMinusInvSqrt2),
+		}
+		fp.s0 = rf.EPFChannelScale[0]
+		fp.s1 = rf.EPFChannelScale[1]
+		fp.s2 = rf.EPFChannelScale[2]
+		fp.sSum = fp.s0 + fp.s1 + fp.s2
+		fp.borderMul = rf.EPFBorderSADMul
+	}
+	if !fp.doGab && !fp.doEPF {
+		return fp, false
+	}
+	if fp.doE2 {
+		fp.rAfterE1 = 1
+	}
+	fp.rAfterE0 = fp.rAfterE1
+	if fp.doE1 {
+		fp.rAfterE0 += 2
+	}
+	fp.rAfterGab = fp.rAfterE0
+	if fp.doE0 {
+		fp.rAfterGab += 3
+	}
+	fp.totalR = fp.rAfterGab
+	if fp.doGab {
+		fp.totalR++
+	}
+	rFirst := 1
+	if fp.doGab {
+		rFirst = 1
+	} else if fp.doE0 {
+		rFirst = 3
+	} else if fp.doE1 {
+		rFirst = 2
+	}
+	rRest := fp.totalR - rFirst
+	if rFirst > rRest {
+		fp.delay = rFirst - rRest
+	}
+	return fp, true
+}
+
+// applyGaborish 使用融合行带流水线与SIMD内核对单通道或三通道平面应用3x3对称Gaborish去模糊卷积
+// 入参: planes 通道浮点平面切片（长度1或3）, w 平面宽度, h 平面高度, rf 恢复滤波器配置, workers 并发工作Goroutine数量
+func applyGaborish(planes [][]float32, w, h int, rf RestorationFilter, workers int) {
+	if !rf.Gaborish || w <= 0 || h <= 0 {
 		return
 	}
-	nCh := 3
-	if len(planes) == 1 {
-		nCh = 1
+	rfOnly := rf
+	rfOnly.EPFIters = 0
+	applyRestorationFilters(planes, w, h, rfOnly, false, nil, 0, workers)
+}
+
+// applyEPF 使用融合行带流水线与SIMD内核对单通道或三通道平面执行多步边缘保持滤波
+// 入参: planes 通道浮点平面切片（长度1或3）, w 平面宽度, h 平面高度, rf 恢复滤波器配置, isVarDCT 是否为VarDCT编码帧, sigmaMap 按8x8块存储的滤波强度图, sigmaW 强度图块列数, workers 并发工作Goroutine数量
+func applyEPF(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool, sigmaMap []float32, sigmaW int, workers int) {
+	if rf.EPFIters == 0 || w <= 0 || h <= 0 {
+		return
 	}
-	fourOneMinusInvSqrt2 := 4.0 * (1.0 - math.Sqrt(0.5))
-	stepSM := [3]float32{
-		float32(1.65 * float64(rf.EPFPass0Scale) * fourOneMinusInvSqrt2),
-		float32(1.65 * fourOneMinusInvSqrt2),
-		float32(1.65 * float64(rf.EPFPass2Scale) * fourOneMinusInvSqrt2),
+	rfOnly := rf
+	rfOnly.Gaborish = false
+	applyRestorationFilters(planes, w, h, rfOnly, isVarDCT, sigmaMap, sigmaW, workers)
+}
+
+// getFilterPipeState 从对象池获取复用的融合流水线状态结构体
+// 返回: *filterPipeState 流水线状态指针
+func getFilterPipeState() *filterPipeState {
+	if ps, ok := filterPipePool.Get().(*filterPipeState); ok {
+		return ps
 	}
-	s0, s1, s2 := rf.EPFChannelScale[0], rf.EPFChannelScale[1], rf.EPFChannelScale[2]
-	sSum := s0 + s1 + s2
-	borderMul := rf.EPFBorderSADMul
-	n := w * h
-	var outBufs [3]*float32Buf
-	var outPlanes [3][]float32
-	for c := range nCh {
-		outBufs[c] = getFilterPlaneBuf(n)
-		outPlanes[c] = outBufs[c].data[:n]
+	return &filterPipeState{}
+}
+
+// putFilterPipeState 释放内部缓冲后将融合流水线状态结构体归还对象池
+// 入参: ps 待归还的流水线状态指针
+func putFilterPipeState(ps *filterPipeState) {
+	if ps == nil {
+		return
 	}
-	defer func() {
-		for c := range nCh {
-			putFilterPlaneBuf(outBufs[c])
+	ps.release()
+	ps.plan = nil
+	ps.src = nil
+	filterPipePool.Put(ps)
+}
+
+// applyRestorationFilters 将Gaborish与EPF Step0/1/2融合为单趟环形行带流水线就地执行以最小化临时内存并提升缓存命中率
+// 入参: planes 通道浮点平面切片（长度1或3）, w 平面宽度, h 平面高度, rf 恢复滤波器配置, isVarDCT 是否为VarDCT编码帧, sigmaMap 按8x8块存储的滤波强度图, sigmaW 强度图块列数, workers 并发工作Goroutine数量
+func applyRestorationFilters(planes [][]float32, w, h int, rf RestorationFilter, isVarDCT bool, sigmaMap []float32, sigmaW int, workers int) {
+	fp, ok := buildFilterPlan(planes, w, h, rf, isVarDCT, sigmaMap, sigmaW)
+	if !ok {
+		return
+	}
+	if fp.doGab && !fp.doEPF {
+		runGaborishOnly(&fp, planes, workers)
+		return
+	}
+	if w <= filterWideThresh {
+		runFilterNarrow(&fp, planes, workers)
+		return
+	}
+	runFilterWideTiled(&fp, planes, workers)
+}
+
+// gaborishRowDirect 直接从源平面计算单行3x3对称Gaborish并写入目标缓冲，零源行拷贝
+// 入参: src 源通道平面, w 平面宽度, h 平面高度, y 当前行号, wc 中心权重, wa 邻域权重, wd 对角权重, dst 目标行缓冲
+func gaborishRowDirect(src []float32, w, h, y int, wc, wa, wd float32, dst []float32) {
+	ym := (y - 1) * w
+	if y == 0 {
+		ym = 0
+	}
+	y0 := y * w
+	yp := (y + 1) * w
+	if y+1 >= h {
+		yp = (h - 1) * w
+	}
+	rM := src[ym : ym+w]
+	r0 := src[y0 : y0+w]
+	rP := src[yp : yp+w]
+	if w == 1 {
+		adj := (rM[0] + rP[0]) + (r0[0] + r0[0])
+		diag := (rM[0] + rM[0]) + (rP[0] + rP[0])
+		dst[0] = (wc*r0[0] + wa*adj) + wd*diag
+		return
+	}
+	adj0 := (rM[0] + rP[0]) + (r0[0] + r0[1])
+	diag0 := (rM[0] + rM[1]) + (rP[0] + rP[1])
+	dst[0] = (wc*r0[0] + wa*adj0) + wd*diag0
+	if w > 2 {
+		args := gaborishRowArgs{
+			rM:  &rM[1],
+			r0:  &r0[1],
+			rP:  &rP[1],
+			dst: &dst[1],
+			n:   int64(w - 2),
+			wc:  wc,
+			wa:  wa,
+			wd:  wd,
 		}
-	}()
-	offsets0 := [12]int{-1, 1, -w, w, 1 - w, 1 + w, -1 + w, -1 - w, -2, 2, 2 * w, -2 * w}
-	offsets1 := [4]int{-1, 1, -w, w}
-	runStep := func(step int, coords [][2]int, margin int, offsets []int) {
-		sm := stepSM[step]
-		src := planes[:nCh]
-		dst := outPlanes[:nCh]
-		hasInner := w > 2*margin && h > 2*margin
-		xInnerStart := margin
-		xInnerEnd := w - margin
-		processBorderPixel := func(x, y int, yBorder bool) {
-			sigma := modSigma
-			if isVarDCT {
-				sigma = sigmaMap[(y>>3)*sigmaW+(x>>3)]
+		gaborishRowSIMD(&args)
+	}
+	last := w - 1
+	adjL := (rM[last] + rP[last]) + (r0[last-1] + r0[last])
+	diagL := (rM[last-1] + rM[last]) + (rP[last-1] + rP[last])
+	dst[last] = (wc*r0[last] + wa*adjL) + wd*diagL
+}
+
+// runGaborishOnly 使用仅2行每核延迟环形缓冲与单轮屏障直读直算执行纯Gaborish就地滤波
+// 入参: fp 执行计划, planes 通道浮点平面切片, workers 并发工作Goroutine数量
+func runGaborishOnly(fp *filterPlan, planes [][]float32, workers int) {
+	w, h, nCh := fp.w, fp.h, fp.nCh
+	maxStrips := h / 16
+	nw := 1
+	if workers != 1 && w*h >= 8192 && maxStrips >= 2 {
+		nw = resolveWorkers(workers, maxStrips)
+	}
+	if nw <= 1 {
+		rowBuf := getFilterBuf(2 * w)
+		defer putFilterBuf(rowBuf)
+		r0, r1 := rowBuf.data[:w], rowBuf.data[w:2*w]
+		for c := range nCh {
+			if !fp.gabActive[c] {
+				continue
 			}
-			idx := y*w + x
-			if !(sigma >= 0.3) {
-				for c := range nCh {
-					dst[c][idx] = src[c][idx]
+			src := planes[c]
+			wc, wa, wd := fp.wc[c], fp.wa[c], fp.wd[c]
+			gaborishRowDirect(src, w, h, 0, wc, wa, wd, r0)
+			for y := 1; y < h; y++ {
+				gaborishRowDirect(src, w, h, y, wc, wa, wd, r1)
+				copy(src[(y-1)*w:y*w], r0)
+				r0, r1 = r1, r0
+			}
+			copy(src[(h-1)*w:h*w], r0)
+		}
+		return
+	}
+	var startsBuf [65]int
+	starts := startsBuf[:nw+1]
+	if nw > 64 {
+		starts = make([]int, nw+1)
+	}
+	for t := range nw {
+		starts[t] = (h * t) / nw
+	}
+	starts[nw] = h
+	seamBuf := getFilterBuf((nw - 1) * w * nCh)
+	defer putFilterBuf(seamBuf)
+	var b1, wg sync.WaitGroup
+	b1.Add(nw)
+	wg.Add(nw)
+	for t := range nw {
+		go func(tid int) {
+			defer wg.Done()
+			y0, y1 := starts[tid], starts[tid+1]
+			func() {
+				defer b1.Done()
+				if tid > 0 {
+					base := (tid - 1) * w * nCh
+					for c := range nCh {
+						if !fp.gabActive[c] {
+							continue
+						}
+						off := base + c*w
+						gaborishRowDirect(planes[c], w, h, y0, fp.wc[c], fp.wa[c], fp.wd[c], seamBuf.data[off:off+w])
+					}
 				}
+			}()
+			b1.Wait()
+			rowBuf := getFilterBuf(2 * w)
+			defer putFilterBuf(rowBuf)
+			r0, r1 := rowBuf.data[:w], rowBuf.data[w:2*w]
+			ys := y0
+			if tid > 0 {
+				ys = y0 + 1
+			}
+			if ys >= y1 {
 				return
 			}
-			invSigma := sm / sigma
-			if yBorder || (x&7) == 0 || (x&7) == 7 {
-				invSigma *= borderMul
-			}
-			epfPixelBorder(src, dst, nCh, w, h, x, y, step, coords, invSigma, s0, s1, s2, sSum)
-		}
-		runFilterRowStrips(w, h, workers, 4096, func(y0, y1 int) {
-			for y := y0; y < y1; y++ {
-				yBorder := (y&7) == 0 || (y&7) == 7
-				if !hasInner || y < margin || y >= h-margin {
-					for x := range w {
-						processBorderPixel(x, y, yBorder)
-					}
+			for c := range nCh {
+				if !fp.gabActive[c] {
 					continue
 				}
-				for x := range xInnerStart {
-					processBorderPixel(x, y, yBorder)
+				src := planes[c]
+				wc, wa, wd := fp.wc[c], fp.wa[c], fp.wd[c]
+				gaborishRowDirect(src, w, h, ys, wc, wa, wd, r0)
+				for y := ys + 1; y < y1; y++ {
+					gaborishRowDirect(src, w, h, y, wc, wa, wd, r1)
+					copy(src[(y-1)*w:y*w], r0)
+					r0, r1 = r1, r0
 				}
-				rowOff := y * w
-				sigmaRow := (y >> 3) * sigmaW
-				if step < 2 {
-					if nCh == 3 {
-						epfInnerCrossRow3Ch(src[0], src[1], src[2], dst[0], dst[1], dst[2], w, rowOff, xInnerStart, xInnerEnd, yBorder, offsets, sm, borderMul, s0, s1, s2, isVarDCT, sigmaRow, sigmaMap, modSigma)
-					} else {
-						epfInnerCrossRow1Ch(src[0], dst[0], w, rowOff, xInnerStart, xInnerEnd, yBorder, offsets, sm, borderMul, sSum, isVarDCT, sigmaRow, sigmaMap, modSigma)
-					}
-				} else {
-					if nCh == 3 {
-						epfInnerStep2Row3Ch(src[0], src[1], src[2], dst[0], dst[1], dst[2], w, rowOff, xInnerStart, xInnerEnd, yBorder, sm, borderMul, s0, s1, s2, isVarDCT, sigmaRow, sigmaMap, modSigma)
-					} else {
-						epfInnerStep2Row1Ch(src[0], dst[0], w, rowOff, xInnerStart, xInnerEnd, yBorder, sm, borderMul, sSum, isVarDCT, sigmaRow, sigmaMap, modSigma)
-					}
-				}
-				for x := xInnerEnd; x < w; x++ {
-					processBorderPixel(x, y, yBorder)
-				}
+				copy(src[(y1-1)*w:y1*w], r0)
 			}
-		})
+		}(t)
+	}
+	wg.Wait()
+	for tid := 1; tid < nw; tid++ {
+		y0 := starts[tid]
+		base := (tid - 1) * w * nCh
 		for c := range nCh {
-			planes[c], outBufs[c].data = outBufs[c].data[:n], planes[c]
-			outPlanes[c] = outBufs[c].data[:n]
+			if !fp.gabActive[c] {
+				continue
+			}
+			off := base + c*w
+			copy(planes[c][y0*w:(y0+1)*w], seamBuf.data[off:off+w])
 		}
 	}
-	if rf.EPFIters == 3 {
-		runStep(0, epfStep0Coords[:], 3, offsets0[:])
+}
+
+// runFilterNarrow 对宽度不超过1024的图像按水平条带单轮双屏障并发执行就地融合流水线
+// 入参: fp 融合流水线执行计划, planes 通道浮点平面切片, workers 并发工作Goroutine数量
+func runFilterNarrow(fp *filterPlan, planes [][]float32, workers int) {
+	w, h, nCh, r := fp.w, fp.h, fp.nCh, fp.totalR
+	minStripH := max(16, 2*r+2)
+	maxStrips := h / minStripH
+	nw := 1
+	if workers != 1 && w*h >= 4096 && maxStrips >= 2 {
+		nw = resolveWorkers(workers, maxStrips)
 	}
-	runStep(1, epfCrossCoords[:], 2, offsets1[:])
-	if rf.EPFIters >= 2 {
-		runStep(2, epfCrossCoords[:], 1, nil)
+	src := filterRowSource{planes: planes, w: w, h: h}
+	if nw <= 1 {
+		ps := getFilterPipeState()
+		ps.init(fp, &src, 0, w)
+		defer putFilterPipeState(ps)
+		ps.runRangeInPlace(0, h, planes)
+		return
+	}
+	var startsBuf [65]int
+	starts := startsBuf[:nw+1]
+	if nw > 64 {
+		starts = make([]int, nw+1)
+	}
+	for t := range nw {
+		starts[t] = (h * t) / nw
+	}
+	starts[nw] = h
+	seamElem := (nw - 1) * r * w * nCh
+	seamBuf := getFilterBuf(seamElem)
+	defer putFilterBuf(seamBuf)
+	var b1, wg sync.WaitGroup
+	b1.Add(nw)
+	wg.Add(nw)
+	for t := range nw {
+		go func(tid int) {
+			defer wg.Done()
+			y0, y1 := starts[tid], starts[tid+1]
+			ps := getFilterPipeState()
+			defer putFilterPipeState(ps)
+			func() {
+				defer b1.Done()
+				ps.init(fp, &src, 0, w)
+				if tid > 0 {
+					base := (tid - 1) * r * w * nCh
+					ps.resetForStart(y0)
+					for dy := range r {
+						var dst [3][]float32
+						for c := range nCh {
+							off := base + (c*r+dy)*w
+							dst[c] = seamBuf.data[off : off+w]
+						}
+						ps.stepOutputRowInto(y0+dy, dst, 0)
+					}
+				}
+			}()
+			b1.Wait()
+			if tid == 0 {
+				ps.runRangeInPlace(y0, y1, planes)
+			} else {
+				ps.continueRangeInPlace(y0+r, y1, planes)
+			}
+		}(t)
+	}
+	wg.Wait()
+	for tid := 1; tid < nw; tid++ {
+		y0 := starts[tid]
+		base := (tid - 1) * r * w * nCh
+		for c := range nCh {
+			for dy := range r {
+				off := base + (c*r+dy)*w
+				copy(planes[c][(y0+dy)*w:(y0+dy+1)*w], seamBuf.data[off:off+w])
+			}
+		}
+	}
+}
+
+// runFilterWideTiled 对宽图采用水平大带配合列块双边接缝保护并发执行以将12MP临时内存严格控制在2MB以内
+// 入参: fp 融合流水线执行计划, planes 通道浮点平面切片, workers 并发工作Goroutine数量
+func runFilterWideTiled(fp *filterPlan, planes [][]float32, workers int) {
+	w, h, nCh, r := fp.w, fp.h, fp.nCh, fp.totalR
+	numCols := (w + filterTileW - 1) / filterTileW
+	if numCols > 1 && w-(numCols-1)*filterTileW < max(8, 2*r+2) {
+		numCols--
+	}
+	colStarts := make([]int, numCols+1)
+	for i := range numCols {
+		colStarts[i] = i * filterTileW
+	}
+	colStarts[numCols] = w
+	nw := 1
+	if workers != 1 && numCols > 1 {
+		nw = resolveWorkers(workers, numCols)
+	}
+	seamRowStride := r * w
+	var prevSeamBuf, nextSeamBuf *float32Buf
+	var prevSeam, nextSeam [][]float32
+	if h > filterChunkH {
+		prevSeamBuf = getFilterBuf(nCh * seamRowStride)
+		nextSeamBuf = getFilterBuf(nCh * seamRowStride)
+		defer putFilterBuf(prevSeamBuf)
+		defer putFilterBuf(nextSeamBuf)
+		prevSeam = make([][]float32, nCh)
+		nextSeam = make([][]float32, nCh)
+		for c := range nCh {
+			prevSeam[c] = prevSeamBuf.data[c*seamRowStride : (c+1)*seamRowStride]
+			nextSeam[c] = nextSeamBuf.data[c*seamRowStride : (c+1)*seamRowStride]
+		}
+	}
+	var colSeamBuf *float32Buf
+	if nw > 1 && numCols > 1 {
+		colSeamBuf = getFilterBuf(2 * (numCols - 1) * r * filterChunkH * nCh)
+		defer putFilterBuf(colSeamBuf)
+	}
+	for chunkY0 := 0; chunkY0 < h; chunkY0 += filterChunkH {
+		chunkY1 := min(chunkY0+filterChunkH, h)
+		chunkH := chunkY1 - chunkY0
+		if chunkY1 < h {
+			copyRows := min(r, chunkH)
+			srcY0 := chunkY1 - copyRows
+			for c := range nCh {
+				copy(nextSeam[c][:copyRows*w], planes[c][srcY0*w:chunkY1*w])
+			}
+		}
+		src := filterRowSource{
+			planes:   planes,
+			w:        w,
+			h:        h,
+			seam:     prevSeam,
+			seamY0:   chunkY0 - r,
+			seamRows: r,
+		}
+		if chunkY0 == 0 {
+			src.seam = nil
+			src.seamRows = 0
+		}
+		if nw <= 1 {
+			colHalo := getFilterBuf(nCh * r * chunkH)
+			ps := getFilterPipeState()
+			for ci := range numCols {
+				x0, x1 := colStarts[ci], colStarts[ci+1]
+				ps.init(fp, &src, x0, x1)
+				ps.runTileInPlace(chunkY0, chunkY1, planes, ci > 0, colHalo.data, chunkH)
+				ps.release()
+			}
+			putFilterPipeState(ps)
+			putFilterBuf(colHalo)
+		} else {
+			seamStride := r * chunkH * nCh
+			var wg sync.WaitGroup
+			wg.Add(numCols)
+			sem := make(chan struct{}, nw)
+			for ci := range numCols {
+				sem <- struct{}{}
+				go func(colIdx int) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					x0, x1 := colStarts[colIdx], colStarts[colIdx+1]
+					ps := getFilterPipeState()
+					ps.init(fp, &src, x0, x1)
+					defer putFilterPipeState(ps)
+					var leftSlice, rightSlice []float32
+					if colIdx > 0 {
+						off := (2*(colIdx-1) + 1) * seamStride
+						leftSlice = colSeamBuf.data[off : off+seamStride]
+					}
+					if colIdx < numCols-1 {
+						off := (2 * colIdx) * seamStride
+						rightSlice = colSeamBuf.data[off : off+seamStride]
+					}
+					ps.runTileDeferredEdges(chunkY0, chunkY1, planes, leftSlice, rightSlice, chunkH)
+				}(ci)
+			}
+			wg.Wait()
+			for ci := range numCols - 1 {
+				bx := colStarts[ci+1]
+				rOff := (2 * ci) * seamStride
+				lOff := (2*ci + 1) * seamStride
+				for c := range nCh {
+					for dy := range chunkH {
+						rowBase := (chunkY0 + dy) * w
+						srcR := rOff + (c*chunkH+dy)*r
+						srcL := lOff + (c*chunkH+dy)*r
+						copy(planes[c][rowBase+bx-r:rowBase+bx], colSeamBuf.data[srcR:srcR+r])
+						copy(planes[c][rowBase+bx:rowBase+bx+r], colSeamBuf.data[srcL:srcL+r])
+					}
+				}
+			}
+		}
+		prevSeam, nextSeam = nextSeam, prevSeam
+	}
+}
+
+// init 按指定列区间与执行计划分配并切分环形行缓冲工作区
+// 入参: fp 融合流水线执行计划, src 源行读取视图, x0 输出起始列, x1 输出结束列
+func (ps *filterPipeState) init(fp *filterPlan, src *filterRowSource, x0, x1 int) {
+	ps.plan = fp
+	ps.src = src
+	ps.x0 = x0
+	ps.x1 = x1
+	ps.baseX = x0 - fp.totalR
+	ps.bufSpan = (x1 - x0) + 2*fp.totalR
+	ps.stride = ((ps.bufSpan + 2*filterRowPad) + 7) &^ 7
+	nCh := fp.nCh
+	rowsNeeded := nCh * 8
+	if fp.doGab && fp.doEPF {
+		rowsNeeded += nCh * 8
+	}
+	if fp.doE0 {
+		rowsNeeded += nCh * 8
+	}
+	if fp.doE1 && fp.doE2 {
+		rowsNeeded += nCh * 4
+	}
+	if fp.doE1 {
+		rowsNeeded += 4 + 8 + 1
+	}
+	if fp.delay > 0 {
+		rowsNeeded += nCh * 4
+	} else {
+		rowsNeeded += nCh
+	}
+	rowsNeeded++
+	ps.inBuf = getFilterBuf(rowsNeeded * ps.stride)
+	data := ps.inBuf.data
+	pos := 0
+	nextRow := func() []float32 {
+		s := data[pos : pos+ps.stride]
+		pos += ps.stride
+		return s
+	}
+	for c := range nCh {
+		for i := range 8 {
+			ps.inRing[c][i] = nextRow()
+		}
+	}
+	if fp.doGab && fp.doEPF {
+		for c := range nCh {
+			for i := range 8 {
+				ps.gabRing[c][i] = nextRow()
+			}
+		}
+	}
+	if fp.doE0 {
+		for c := range nCh {
+			for i := range 8 {
+				ps.e0Ring[c][i] = nextRow()
+			}
+		}
+	}
+	if fp.doE1 && fp.doE2 {
+		for c := range nCh {
+			for i := range 4 {
+				ps.e1Ring[c][i] = nextRow()
+			}
+		}
+	}
+	if fp.doE1 {
+		for i := range 4 {
+			ps.hRing[i] = nextRow()
+		}
+		for i := range 8 {
+			ps.vRing[i] = nextRow()
+		}
+		ps.zeroRow = nextRow()
+		clear(ps.zeroRow)
+	}
+	if fp.delay > 0 {
+		for c := range nCh {
+			for i := range 4 {
+				ps.delayRing[c][i] = nextRow()
+			}
+		}
+	} else {
+		for c := range nCh {
+			ps.outRow[c] = nextRow()
+		}
+	}
+	ps.invBuf = nextRow()
+	ps.gX0 = max(0, x0-fp.rAfterGab)
+	ps.gX1 = min(fp.w, x1+fp.rAfterGab)
+	ps.e0X0 = max(0, x0-fp.rAfterE0)
+	ps.e0X1 = min(fp.w, x1+fp.rAfterE0)
+	ps.e1X0 = max(0, x0-fp.rAfterE1)
+	ps.e1X1 = min(fp.w, x1+fp.rAfterE1)
+	ps.hvX0 = ps.e1X0 - 1
+	ps.hvX1 = ps.e1X1 + 2
+	ps.resetForStart(0)
+}
+
+// release 将工作区底层环形行缓冲归还对象池
+func (ps *filterPipeState) release() {
+	putFilterBuf(ps.inBuf)
+	ps.inBuf = nil
+}
+
+// resetForStart 重置各阶段已计算行游标以从指定起始输出行yStart启动流水线
+// 入参: yStart 起始输出行号
+func (ps *filterPipeState) resetForStart(yStart int) {
+	fp := ps.plan
+	inStart := max(0, yStart-fp.totalR)
+	ps.inLoaded = inStart - 1
+	ps.gabDone = max(0, yStart-fp.rAfterGab) - 1
+	ps.e0Done = max(0, yStart-fp.rAfterE0) - 1
+	ps.hvDone = max(0, yStart-fp.rAfterE1-2) - 1
+	ps.e1Done = max(0, yStart-fp.rAfterE1) - 1
+}
+
+// readSourceRow 读取指定物理行号的源像素切片，优先命中接缝快照避免读取已覆写行
+// 入参: c 通道索引, y 物理行号（0至h-1）
+// 返回: []float32 对应通道整行切片
+func (src *filterRowSource) readSourceRow(c, y int) []float32 {
+	if src.seam != nil && y >= src.seamY0 && y < src.seamY0+src.seamRows {
+		off := (y - src.seamY0) * src.w
+		return src.seam[c][off : off+src.w]
+	}
+	off := y * src.w
+	return src.planes[c][off : off+src.w]
+}
+
+// fillRowMirrors 对缓冲区中位于图像左右边缘的有效行补充4像素镜像填充
+// 入参: row 行缓冲切片, cx0 有效起始列, cx1 有效结束列
+func (ps *filterPipeState) fillRowMirrors(row []float32, cx0, cx1 int) {
+	w := ps.plan.w
+	offBase := filterRowPad - ps.baseX
+	if cx0 == 0 {
+		for k := 1; k <= 4; k++ {
+			row[offBase-k] = row[offBase+mirrorCoord(-k, w)]
+		}
+	}
+	if cx1 == w {
+		for k := range 4 {
+			row[offBase+w+k] = row[offBase+mirrorCoord(w+k, w)]
+		}
+	}
+}
+
+// loadInputRow 加载单个物理源行至输入环形缓冲并补齐左右镜像边界
+// 入参: y 物理行号（0至h-1）
+func (ps *filterPipeState) loadInputRow(y int) {
+	fp := ps.plan
+	w := fp.w
+	slot := y & 7
+	offBase := filterRowPad - ps.baseX
+	cx0 := max(0, ps.baseX)
+	cx1 := min(w, ps.baseX+ps.bufSpan)
+	for c := range fp.nCh {
+		srcRow := ps.src.readSourceRow(c, y)
+		dst := ps.inRing[c][slot]
+		copy(dst[offBase+cx0:offBase+cx1], srcRow[cx0:cx1])
+		if ps.baseX < 0 {
+			for x := ps.baseX; x < 0; x++ {
+				dst[offBase+x] = srcRow[mirrorCoord(x, w)]
+			}
+		}
+		if ps.baseX+ps.bufSpan > w {
+			for x := w; x < ps.baseX+ps.bufSpan; x++ {
+				dst[offBase+x] = srcRow[mirrorCoord(x, w)]
+			}
+		}
+	}
+}
+
+// ensureInput 确保物理行[0..targetY]已加载入输入环形缓冲
+// 入参: targetY 需要就绪的最大物理行号
+func (ps *filterPipeState) ensureInput(targetY int) {
+	if targetY >= ps.plan.h {
+		targetY = ps.plan.h - 1
+	}
+	for ps.inLoaded < targetY {
+		ps.inLoaded++
+		ps.loadInputRow(ps.inLoaded)
+	}
+}
+
+// computeGaborishRow 计算指定行的Gaborish滤波结果写入目标缓冲并按需补齐边界镜像
+// 入参: y 物理行号, dst 目标通道行缓冲数组, dstOff 目标写入起始偏移, x0 计算起始列, x1 计算结束列, mirror 是否补齐左右镜像
+func (ps *filterPipeState) computeGaborishRow(y int, dst [3][]float32, dstOff, x0, x1 int, mirror bool) {
+	fp := ps.plan
+	ps.ensureInput(y + 1)
+	yM := mirrorCoord(y-1, fp.h) & 7
+	y0 := y & 7
+	yP := mirrorCoord(y+1, fp.h) & 7
+	idx0 := filterRowPad + (x0 - ps.baseX)
+	n := x1 - x0
+	for c := range fp.nCh {
+		if !fp.gabActive[c] {
+			copy(dst[c][dstOff:dstOff+n], ps.inRing[c][y0][idx0:idx0+n])
+		} else {
+			args := gaborishRowArgs{
+				rM:  &ps.inRing[c][yM][idx0],
+				r0:  &ps.inRing[c][y0][idx0],
+				rP:  &ps.inRing[c][yP][idx0],
+				dst: &dst[c][dstOff],
+				n:   int64(n),
+				wc:  fp.wc[c],
+				wa:  fp.wa[c],
+				wd:  fp.wd[c],
+			}
+			gaborishRowSIMD(&args)
+		}
+		if mirror {
+			ps.fillRowMirrors(dst[c], x0, x1)
+		}
+	}
+}
+
+// ensureGaborish 确保Gaborish阶段已产出至物理行targetY
+// 入参: targetY 需要就绪的最大物理行号
+func (ps *filterPipeState) ensureGaborish(targetY int) {
+	if targetY >= ps.plan.h {
+		targetY = ps.plan.h - 1
+	}
+	idx0 := filterRowPad + (ps.gX0 - ps.baseX)
+	for ps.gabDone < targetY {
+		ps.gabDone++
+		y := ps.gabDone
+		slot := y & 7
+		var dst [3][]float32
+		for c := range ps.plan.nCh {
+			dst[c] = ps.gabRing[c][slot]
+		}
+		ps.computeGaborishRow(y, dst, idx0, ps.gX0, ps.gX1, true)
+	}
+}
+
+// getPreE0Row 返回喂给EPF Step0或Step1的前级行缓冲引用
+// 入参: c 通道索引, y 逻辑行号
+// 返回: []float32 对应通道已镜像填充的前级行切片
+func (ps *filterPipeState) getPreE0Row(c, y int) []float32 {
+	slot := mirrorCoord(y, ps.plan.h) & 7
+	if ps.plan.doGab {
+		return ps.gabRing[c][slot]
+	}
+	return ps.inRing[c][slot]
+}
+
+// ensurePreE0 确保EPF Step0前级（输入或Gaborish）已就绪至物理行targetY
+// 入参: targetY 需要就绪的最大物理行号
+func (ps *filterPipeState) ensurePreE0(targetY int) {
+	if ps.plan.doGab {
+		ps.ensureGaborish(targetY)
+		return
+	}
+	ps.ensureInput(targetY)
+}
+
+// fillInvSigmaRow 填充单行[x0,x1)各像素的EPF逆滤波强度数组，sigma<0.3处写入+Inf
+// 入参: y 物理行号, step EPF步编号（0至2）, x0 起始列, x1 结束列, scale1Ch 单通道时乘以sSum否则1.0
+func (ps *filterPipeState) fillInvSigmaRow(y, step, x0, x1 int, scale1Ch float32) {
+	fp := ps.plan
+	sm := fp.stepSM[step] * scale1Ch
+	borderMul := fp.borderMul
+	yBorder := (y&7) == 0 || (y&7) == 7
+	inv := ps.invBuf[:x1-x0]
+	if !fp.isVarDCT {
+		baseInv := sm / fp.modSigma
+		borderInv := baseInv * borderMul
+		if yBorder {
+			for i := range inv {
+				inv[i] = borderInv
+			}
+			return
+		}
+		for i := range inv {
+			x := x0 + i
+			if (x&7) == 0 || (x&7) == 7 {
+				inv[i] = borderInv
+			} else {
+				inv[i] = baseInv
+			}
+		}
+		return
+	}
+	sigmaRow := (y >> 3) * fp.sigmaW
+	sigmaMap := fp.sigmaMap
+	for x := x0; x < x1; {
+		bx := x >> 3
+		segEnd := min((bx+1)<<3, x1)
+		sigma := sigmaMap[sigmaRow+bx]
+		if !(sigma >= 0.3) {
+			for ; x < segEnd; x++ {
+				inv[x-x0] = epfSkipInvF32
+			}
+			continue
+		}
+		baseInv := sm / sigma
+		borderInv := baseInv * borderMul
+		if yBorder {
+			for ; x < segEnd; x++ {
+				inv[x-x0] = borderInv
+			}
+		} else {
+			for ; x < segEnd; x++ {
+				if (x&7) == 0 || (x&7) == 7 {
+					inv[x-x0] = borderInv
+				} else {
+					inv[x-x0] = baseInv
+				}
+			}
+		}
+	}
+}
+
+// computeE0Row 计算指定行的EPF Step0滤波结果并按需补齐边界镜像
+// 入参: y 物理行号, dst 目标通道行缓冲数组, dstOff 目标写入起始偏移, x0 计算起始列, x1 计算结束列, mirror 是否补齐左右镜像
+func (ps *filterPipeState) computeE0Row(y int, dst [3][]float32, dstOff, x0, x1 int, mirror bool) {
+	fp := ps.plan
+	ps.ensurePreE0(y + 3)
+	idx0 := filterRowPad + (x0 - ps.baseX)
+	n := x1 - x0
+	if fp.nCh == 3 {
+		ps.fillInvSigmaRow(y, 0, x0, x1, 1.0)
+		var args epfStep0Row3ChArgs
+		for k := range 7 {
+			yy := y - 3 + k
+			args.p0[k] = &ps.getPreE0Row(0, yy)[idx0]
+			args.p1[k] = &ps.getPreE0Row(1, yy)[idx0]
+			args.p2[k] = &ps.getPreE0Row(2, yy)[idx0]
+		}
+		args.inv = &ps.invBuf[0]
+		args.o0 = &dst[0][dstOff]
+		args.o1 = &dst[1][dstOff]
+		args.o2 = &dst[2][dstOff]
+		args.offsets = &epfStep0NeighborOffsets
+		args.n = int64(n)
+		args.s0 = fp.s0
+		args.s1 = fp.s1
+		args.s2 = fp.s2
+		epfStep0Row3ChSIMD(&args)
+	} else {
+		ps.fillInvSigmaRow(y, 0, x0, x1, fp.sSum)
+		var rows [7][]float32
+		for k := range 7 {
+			rows[k] = ps.getPreE0Row(0, y-3+k)
+		}
+		epfStep0Row1Ch(rows, ps.invBuf[:n], dst[0], idx0, dstOff, n)
+	}
+	if mirror {
+		for c := range fp.nCh {
+			ps.fillRowMirrors(dst[c], x0, x1)
+		}
+	}
+}
+
+// ensureE0 确保EPF Step0已产出至物理行targetY
+// 入参: targetY 需要就绪的最大物理行号
+func (ps *filterPipeState) ensureE0(targetY int) {
+	if targetY >= ps.plan.h {
+		targetY = ps.plan.h - 1
+	}
+	idx0 := filterRowPad + (ps.e0X0 - ps.baseX)
+	for ps.e0Done < targetY {
+		ps.e0Done++
+		y := ps.e0Done
+		slot := y & 7
+		var dst [3][]float32
+		for c := range ps.plan.nCh {
+			dst[c] = ps.e0Ring[c][slot]
+		}
+		ps.computeE0Row(y, dst, idx0, ps.e0X0, ps.e0X1, true)
+	}
+}
+
+// getPreE1Row 返回喂给EPF Step1的前级行缓冲引用
+// 入参: c 通道索引, y 逻辑行号
+// 返回: []float32 对应通道已镜像填充的前级行切片
+func (ps *filterPipeState) getPreE1Row(c, y int) []float32 {
+	slot := mirrorCoord(y, ps.plan.h) & 7
+	if ps.plan.doE0 {
+		return ps.e0Ring[c][slot]
+	}
+	if ps.plan.doGab {
+		return ps.gabRing[c][slot]
+	}
+	return ps.inRing[c][slot]
+}
+
+// ensurePreE1 确保EPF Step1前级（输入、Gaborish或Step0）已就绪至物理行targetY
+// 入参: targetY 需要就绪的最大物理行号
+func (ps *filterPipeState) ensurePreE1(targetY int) {
+	if ps.plan.doE0 {
+		ps.ensureE0(targetY)
+		return
+	}
+	if ps.plan.doGab {
+		ps.ensureGaborish(targetY)
+		return
+	}
+	ps.ensureInput(targetY)
+}
+
+// ensureHV 确保EPF Step1使用的水平与垂直相邻加权SAD行已就绪至物理行targetY
+// 入参: targetY 需要就绪的最大物理行号
+func (ps *filterPipeState) ensureHV(targetY int) {
+	fp := ps.plan
+	if targetY >= fp.h {
+		targetY = fp.h - 1
+	}
+	if ps.hvDone >= targetY {
+		return
+	}
+	ps.ensurePreE1(targetY)
+	idx0 := filterRowPad + (ps.hvX0 - ps.baseX)
+	n := ps.hvX1 - ps.hvX0
+	for ps.hvDone < targetY {
+		ps.hvDone++
+		y := ps.hvDone
+		hDst := ps.hRing[y&3]
+		var vDst []float32
+		if y > 0 {
+			vDst = ps.vRing[y&7]
+		}
+		if fp.nCh == 3 {
+			args := epfSADHVArgs{
+				p0C: &ps.getPreE1Row(0, y)[idx0],
+				p1C: &ps.getPreE1Row(1, y)[idx0],
+				p2C: &ps.getPreE1Row(2, y)[idx0],
+				h:   &hDst[idx0],
+				n:   int64(n),
+				s0:  fp.s0,
+				s1:  fp.s1,
+				s2:  fp.s2,
+			}
+			if y > 0 {
+				args.p0M = &ps.getPreE1Row(0, y-1)[idx0]
+				args.p1M = &ps.getPreE1Row(1, y-1)[idx0]
+				args.p2M = &ps.getPreE1Row(2, y-1)[idx0]
+				args.v = &vDst[idx0]
+			}
+			epfSADHorizVert3ChSIMD(&args)
+		} else {
+			pC := ps.getPreE1Row(0, y)
+			if y > 0 {
+				pM := ps.getPreE1Row(0, y-1)
+				epfSADHorizVert1Ch(pM, pC, hDst, vDst, idx0, n, fp.sSum)
+			} else {
+				epfSADHorizVert1Ch(nil, pC, hDst, nil, idx0, n, fp.sSum)
+			}
+		}
+	}
+}
+
+// getVRow 根据逻辑行号与图像高度镜像映射返回对应的垂直相邻加权SAD行切片
+// 入参: y 逻辑行号
+// 返回: []float32 对应垂直加权SAD行切片
+func (ps *filterPipeState) getVRow(y int) []float32 {
+	a := mirrorCoord(y, ps.plan.h)
+	b := mirrorCoord(y-1, ps.plan.h)
+	if a == b {
+		return ps.zeroRow
+	}
+	if a > b {
+		return ps.vRing[a&7]
+	}
+	return ps.vRing[b&7]
+}
+
+// computeE1Row 计算指定行的EPF Step1滤波结果并按需补齐边界镜像
+// 入参: y 物理行号, dst 目标通道行缓冲数组, dstOff 目标写入起始偏移, x0 计算起始列, x1 计算结束列, mirror 是否补齐左右镜像
+func (ps *filterPipeState) computeE1Row(y int, dst [3][]float32, dstOff, x0, x1 int, mirror bool) {
+	fp := ps.plan
+	ps.ensureHV(y + 2)
+	idx0 := filterRowPad + (x0 - ps.baseX)
+	n := x1 - x0
+	hM := ps.hRing[mirrorCoord(y-1, fp.h)&3]
+	hC := ps.hRing[y&3]
+	hP := ps.hRing[mirrorCoord(y+1, fp.h)&3]
+	vM := ps.getVRow(y - 1)
+	vC := ps.getVRow(y)
+	vP1 := ps.getVRow(y + 1)
+	vP2 := ps.getVRow(y + 2)
+	ps.fillInvSigmaRow(y, 1, x0, x1, 1.0)
+	if fp.nCh == 3 {
+		args := epfStep1Row3ChArgs{
+			p0M: &ps.getPreE1Row(0, y-1)[idx0],
+			p0C: &ps.getPreE1Row(0, y)[idx0],
+			p0P: &ps.getPreE1Row(0, y+1)[idx0],
+			p1M: &ps.getPreE1Row(1, y-1)[idx0],
+			p1C: &ps.getPreE1Row(1, y)[idx0],
+			p1P: &ps.getPreE1Row(1, y+1)[idx0],
+			p2M: &ps.getPreE1Row(2, y-1)[idx0],
+			p2C: &ps.getPreE1Row(2, y)[idx0],
+			p2P: &ps.getPreE1Row(2, y+1)[idx0],
+			hM:  &hM[idx0],
+			hC:  &hC[idx0],
+			hP:  &hP[idx0],
+			vM:  &vM[idx0],
+			vC:  &vC[idx0],
+			vP1: &vP1[idx0],
+			vP2: &vP2[idx0],
+			inv: &ps.invBuf[0],
+			o0:  &dst[0][dstOff],
+			o1:  &dst[1][dstOff],
+			o2:  &dst[2][dstOff],
+			n:   int64(n),
+		}
+		epfStep1Row3ChSIMD(&args)
+	} else {
+		epfStep1Row1Ch(
+			ps.getPreE1Row(0, y-1), ps.getPreE1Row(0, y), ps.getPreE1Row(0, y+1),
+			hM, hC, hP, vM, vC, vP1, vP2,
+			ps.invBuf[:n], dst[0], idx0, dstOff, n,
+		)
+	}
+	if mirror {
+		for c := range fp.nCh {
+			ps.fillRowMirrors(dst[c], x0, x1)
+		}
+	}
+}
+
+// ensureE1 确保EPF Step1已产出至物理行targetY
+// 入参: targetY 需要就绪的最大物理行号
+func (ps *filterPipeState) ensureE1(targetY int) {
+	if targetY >= ps.plan.h {
+		targetY = ps.plan.h - 1
+	}
+	idx0 := filterRowPad + (ps.e1X0 - ps.baseX)
+	for ps.e1Done < targetY {
+		ps.e1Done++
+		y := ps.e1Done
+		slot := y & 3
+		var dst [3][]float32
+		for c := range ps.plan.nCh {
+			dst[c] = ps.e1Ring[c][slot]
+		}
+		ps.computeE1Row(y, dst, idx0, ps.e1X0, ps.e1X1, true)
+	}
+}
+
+// computeE2Row 计算指定行的EPF Step2滤波结果写入目标缓冲
+// 入参: y 物理行号, dst 目标通道行缓冲数组, dstOff 目标写入起始偏移, x0 计算起始列, x1 计算结束列
+func (ps *filterPipeState) computeE2Row(y int, dst [3][]float32, dstOff, x0, x1 int) {
+	fp := ps.plan
+	ps.ensureE1(y + 1)
+	idx0 := filterRowPad + (x0 - ps.baseX)
+	n := x1 - x0
+	yM := mirrorCoord(y-1, fp.h) & 3
+	y0 := y & 3
+	yP := mirrorCoord(y+1, fp.h) & 3
+	if fp.nCh == 3 {
+		ps.fillInvSigmaRow(y, 2, x0, x1, 1.0)
+		args := epfStep2Row3ChArgs{
+			p0M: &ps.e1Ring[0][yM][idx0],
+			p0C: &ps.e1Ring[0][y0][idx0],
+			p0P: &ps.e1Ring[0][yP][idx0],
+			p1M: &ps.e1Ring[1][yM][idx0],
+			p1C: &ps.e1Ring[1][y0][idx0],
+			p1P: &ps.e1Ring[1][yP][idx0],
+			p2M: &ps.e1Ring[2][yM][idx0],
+			p2C: &ps.e1Ring[2][y0][idx0],
+			p2P: &ps.e1Ring[2][yP][idx0],
+			inv: &ps.invBuf[0],
+			o0:  &dst[0][dstOff],
+			o1:  &dst[1][dstOff],
+			o2:  &dst[2][dstOff],
+			n:   int64(n),
+			s0:  fp.s0,
+			s1:  fp.s1,
+			s2:  fp.s2,
+		}
+		epfStep2Row3ChSIMD(&args)
+	} else {
+		ps.fillInvSigmaRow(y, 2, x0, x1, fp.sSum)
+		epfStep2Row1Ch(ps.e1Ring[0][yM], ps.e1Ring[0][y0], ps.e1Ring[0][yP], ps.invBuf[:n], dst[0], idx0, dstOff, n)
+	}
+}
+
+// stepOutputRowInto 推进融合流水线将指定物理行y的最终滤波结果直接写入目标行缓冲切片
+// 入参: y 目标输出物理行号, dst 目标行缓冲数组, dstOff 目标写入起始偏移
+func (ps *filterPipeState) stepOutputRowInto(y int, dst [3][]float32, dstOff int) {
+	fp := ps.plan
+	if fp.doE2 {
+		ps.computeE2Row(y, dst, dstOff, ps.x0, ps.x1)
+	} else if fp.doE1 {
+		ps.computeE1Row(y, dst, dstOff, ps.x0, ps.x1, false)
+	} else {
+		ps.computeGaborishRow(y, dst, dstOff, ps.x0, ps.x1, false)
+	}
+}
+
+// stepOutputRow 推进融合流水线产出指定物理行y的最终滤波输出行缓冲（结果位于索引[0..tw)）
+// 入参: y 目标输出物理行号
+// 返回: [3][]float32 包含最终输出像素的行缓冲切片
+func (ps *filterPipeState) stepOutputRow(y int) [3][]float32 {
+	fp := ps.plan
+	var dst [3][]float32
+	if fp.delay > 0 {
+		slot := y & 3
+		for c := range fp.nCh {
+			dst[c] = ps.delayRing[c][slot]
+		}
+	} else {
+		for c := range fp.nCh {
+			dst[c] = ps.outRow[c]
+		}
+	}
+	ps.stepOutputRowInto(y, dst, 0)
+	return dst
+}
+
+// runRangeInPlace 从头启动流水线处理行区间[y0,y1)并安全就地写回目标平面
+// 入参: y0 起始输出行号, y1 结束输出行号, planes 目标输出通道平面
+func (ps *filterPipeState) runRangeInPlace(y0, y1 int, planes [][]float32) {
+	ps.resetForStart(y0)
+	ps.continueRangeInPlace(y0, y1, planes)
+}
+
+// continueRangeInPlace 沿当前流水线游标继续处理[y0,y1)并按需延迟写回以零冲突覆写目标平面
+// 入参: y0 起始输出行号, y1 结束输出行号, planes 目标输出通道平面
+func (ps *filterPipeState) continueRangeInPlace(y0, y1 int, planes [][]float32) {
+	fp := ps.plan
+	nCh, w, delay := fp.nCh, fp.w, fp.delay
+	tw := ps.x1 - ps.x0
+	if delay == 0 {
+		for y := y0; y < y1; y++ {
+			var dst [3][]float32
+			rowOff := y*w + ps.x0
+			for c := range nCh {
+				dst[c] = planes[c][rowOff : rowOff+tw]
+			}
+			ps.stepOutputRowInto(y, dst, 0)
+		}
+		return
+	}
+	for y := y0; y < y1; y++ {
+		ps.stepOutputRow(y)
+		if wy := y - delay; wy >= y0 {
+			wSlot := wy & 3
+			rowOff := wy*w + ps.x0
+			for c := range nCh {
+				copy(planes[c][rowOff:rowOff+tw], ps.delayRing[c][wSlot][:tw])
+			}
+		}
+	}
+	for wy := max(y0, y1-delay); wy < y1; wy++ {
+		wSlot := wy & 3
+		rowOff := wy*w + ps.x0
+		for c := range nCh {
+			copy(planes[c][rowOff:rowOff+tw], ps.delayRing[c][wSlot][:tw])
+		}
+	}
+}
+
+// runTileInPlace 在单线程宽图列块扫描中就地写回右侧非冲突区域并交替保护列间右边缘Halo
+// 入参: y0 起始输出行号, y1 结束输出行号, planes 目标输出通道平面, hasPrev 是否需先回写上一列暂存边缘, haloBuf 列间暂存缓冲, chunkH 当前水平大带高度
+func (ps *filterPipeState) runTileInPlace(y0, y1 int, planes [][]float32, hasPrev bool, haloBuf []float32, chunkH int) {
+	fp := ps.plan
+	nCh, w, r, delay := fp.nCh, fp.w, fp.totalR, fp.delay
+	tw := ps.x1 - ps.x0
+	hasNext := ps.x1 < w
+	var nextHalo []float32
+	if hasNext {
+		nextHaloBuf := getFilterBuf(nCh * r * chunkH)
+		defer putFilterBuf(nextHaloBuf)
+		nextHalo = nextHaloBuf.data
+	}
+	ps.resetForStart(y0)
+	writeRow := func(wy int, rows [3][]float32) {
+		dy := wy - y0
+		rowOff := wy*w + ps.x0
+		writeEnd := tw
+		if hasNext {
+			writeEnd = tw - r
+			for c := range nCh {
+				hOff := (c*chunkH + dy) * r
+				copy(nextHalo[hOff:hOff+r], rows[c][writeEnd:tw])
+			}
+		}
+		for c := range nCh {
+			copy(planes[c][rowOff:rowOff+writeEnd], rows[c][:writeEnd])
+		}
+	}
+	if delay == 0 {
+		for y := y0; y < y1; y++ {
+			rows := ps.stepOutputRow(y)
+			writeRow(y, rows)
+		}
+	} else {
+		for y := y0; y < y1; y++ {
+			ps.stepOutputRow(y)
+			if wy := y - delay; wy >= y0 {
+				wSlot := wy & 3
+				var rows [3][]float32
+				for c := range nCh {
+					rows[c] = ps.delayRing[c][wSlot]
+				}
+				writeRow(wy, rows)
+			}
+		}
+		for wy := max(y0, y1-delay); wy < y1; wy++ {
+			wSlot := wy & 3
+			var rows [3][]float32
+			for c := range nCh {
+				rows[c] = ps.delayRing[c][wSlot]
+			}
+			writeRow(wy, rows)
+		}
+	}
+	if hasPrev {
+		px := ps.x0 - r
+		for c := range nCh {
+			for dy := range chunkH {
+				hOff := (c*chunkH + dy) * r
+				copy(planes[c][(y0+dy)*w+px:(y0+dy)*w+ps.x0], haloBuf[hOff:hOff+r])
+			}
+		}
+	}
+	if hasNext {
+		copy(haloBuf[:nCh*r*chunkH], nextHalo[:nCh*r*chunkH])
+	}
+}
+
+// runTileDeferredEdges 在并发宽图列块扫描中将左右接缝边缘各r列暂存至独立缓冲并直接就地写回中间安全列区间
+// 入参: y0 起始输出行号, y1 结束输出行号, planes 目标输出通道平面, leftOut 左接缝暂存切片（首列为nil）, rightOut 右接缝暂存切片（末列为nil）, chunkH 当前水平大带高度
+func (ps *filterPipeState) runTileDeferredEdges(y0, y1 int, planes [][]float32, leftOut, rightOut []float32, chunkH int) {
+	fp := ps.plan
+	nCh, w, r, delay := fp.nCh, fp.w, fp.totalR, fp.delay
+	tw := ps.x1 - ps.x0
+	midStart := 0
+	if leftOut != nil {
+		midStart = r
+	}
+	midEnd := tw
+	if rightOut != nil {
+		midEnd = tw - r
+	}
+	ps.resetForStart(y0)
+	writeRow := func(wy int, rows [3][]float32) {
+		dy := wy - y0
+		rowOff := wy*w + ps.x0
+		for c := range nCh {
+			if leftOut != nil {
+				lOff := (c*chunkH + dy) * r
+				copy(leftOut[lOff:lOff+r], rows[c][:r])
+			}
+			if midEnd > midStart {
+				copy(planes[c][rowOff+midStart:rowOff+midEnd], rows[c][midStart:midEnd])
+			}
+			if rightOut != nil {
+				rOff := (c*chunkH + dy) * r
+				copy(rightOut[rOff:rOff+r], rows[c][tw-r:tw])
+			}
+		}
+	}
+	if delay == 0 {
+		for y := y0; y < y1; y++ {
+			rows := ps.stepOutputRow(y)
+			writeRow(y, rows)
+		}
+		return
+	}
+	for y := y0; y < y1; y++ {
+		ps.stepOutputRow(y)
+		if wy := y - delay; wy >= y0 {
+			wSlot := wy & 3
+			var rows [3][]float32
+			for c := range nCh {
+				rows[c] = ps.delayRing[c][wSlot]
+			}
+			writeRow(wy, rows)
+		}
+	}
+	for wy := max(y0, y1-delay); wy < y1; wy++ {
+		wSlot := wy & 3
+		var rows [3][]float32
+		for c := range nCh {
+			rows[c] = ps.delayRing[c][wSlot]
+		}
+		writeRow(wy, rows)
+	}
+}
+
+// epfSADHorizVert1Ch 计算单通道单行水平与垂直相邻加权SAD
+// 入参: pM 上一行源切片（可为nil）, pC 当前行源切片, hDst 水平SAD输出行, vDst 垂直SAD输出行, idx0 起始偏移, n 像素数量, sSum 单通道总权重
+func epfSADHorizVert1Ch(pM, pC, hDst, vDst []float32, idx0, n int, sSum float32) {
+	if n <= 0 {
+		return
+	}
+	_ = pC[idx0+n-1]
+	_ = hDst[idx0+n-1]
+	if vDst == nil {
+		for i := idx0; i < idx0+n; i++ {
+			hDst[i] = absf32(pC[i]-pC[i-1]) * sSum
+		}
+		return
+	}
+	_ = pM[idx0+n-1]
+	_ = vDst[idx0+n-1]
+	for i := idx0; i < idx0+n; i++ {
+		c := pC[i]
+		hDst[i] = absf32(c-pC[i-1]) * sSum
+		vDst[i] = absf32(c-pM[i]) * sSum
+	}
+}
+
+// epfStep0Row1Ch 执行单通道EPF Step0单行12邻域5点十字SAD滤波
+// 入参: rows 7行源缓冲数组, inv 逆滤波强度数组, dst 输出行缓冲, idx0 源起始偏移, dstOff 目标起始偏移, n 像素数量
+func epfStep0Row1Ch(rows [7][]float32, inv, dst []float32, idx0, dstOff, n int) {
+	if n <= 0 {
+		return
+	}
+	rM, rC, rP := rows[2], rows[3], rows[4]
+	_ = inv[n-1]
+	_ = dst[dstOff+n-1]
+	for x := range n {
+		iv := inv[x]
+		i := idx0 + x
+		ac := rC[i]
+		if !(iv < float32(math.MaxFloat32)) {
+			dst[dstOff+x] = ac
+			continue
+		}
+		al, ar, au, ad := rC[i-1], rC[i+1], rM[i], rP[i]
+		sumW := float32(1.0)
+		sum0 := ac
+		for k := range 12 {
+			ry := int(epfStep0NeighborOffsets[k][0])
+			dx := int(epfStep0NeighborOffsets[k][1] >> 2)
+			j := i + dx
+			rr := rows[ry]
+			d0 := ((absf32(ac-rr[j]) + absf32(al-rr[j-1])) + (absf32(ar-rr[j+1]) + absf32(au-rows[ry-1][j]))) + absf32(ad-rows[ry+1][j])
+			if wt := 1.0 - d0*iv; wt > 0 {
+				sumW += wt
+				sum0 += rr[j] * wt
+			}
+		}
+		dst[dstOff+x] = sum0 / sumW
+	}
+}
+
+// epfStep1Row1Ch 基于预计算水平与垂直加权SAD执行单通道EPF Step1单行滤波
+// 入参: pM 上一行源切片, pC 当前行源切片, pP 下一行源切片, hM 上行水平SAD, hC 当前行水平SAD, hP 下行水平SAD, vM 上行垂直SAD, vC 当前垂直SAD, vP1 下1行垂直SAD, vP2 下2行垂直SAD, inv 逆滤波强度数组, dst 输出行缓冲, idx0 源起始偏移, dstOff 目标起始偏移, n 像素数量
+func epfStep1Row1Ch(pM, pC, pP, hM, hC, hP, vM, vC, vP1, vP2, inv, dst []float32, idx0, dstOff, n int) {
+	if n <= 0 {
+		return
+	}
+	_ = inv[n-1]
+	_ = dst[dstOff+n-1]
+	for x := range n {
+		iv := inv[x]
+		i := idx0 + x
+		a0 := pC[i]
+		if !(iv < float32(math.MaxFloat32)) {
+			dst[dstOff+x] = a0
+			continue
+		}
+		sumW := float32(1.0)
+		sum0 := a0
+		dL := ((hC[i] + hC[i-1]) + hC[i+1]) + (hM[i] + hP[i])
+		if wt := 1.0 - dL*iv; wt > 0 {
+			sumW += wt
+			sum0 += pC[i-1] * wt
+		}
+		dR := ((hC[i+1] + hC[i]) + hC[i+2]) + (hM[i+1] + hP[i+1])
+		if wt := 1.0 - dR*iv; wt > 0 {
+			sumW += wt
+			sum0 += pC[i+1] * wt
+		}
+		dU := ((vC[i] + vC[i-1]) + vC[i+1]) + (vM[i] + vP1[i])
+		if wt := 1.0 - dU*iv; wt > 0 {
+			sumW += wt
+			sum0 += pM[i] * wt
+		}
+		dD := ((vP1[i] + vP1[i-1]) + vP1[i+1]) + (vC[i] + vP2[i])
+		if wt := 1.0 - dD*iv; wt > 0 {
+			sumW += wt
+			sum0 += pP[i] * wt
+		}
+		dst[dstOff+x] = sum0 / sumW
+	}
+}
+
+// epfStep2Row1Ch 执行单通道EPF Step2单行4点单点SAD滤波
+// 入参: pM 上一行源切片, pC 当前行源切片, pP 下一行源切片, inv 逆滤波强度数组, dst 输出行缓冲, idx0 源起始偏移, dstOff 目标起始偏移, n 像素数量
+func epfStep2Row1Ch(pM, pC, pP, inv, dst []float32, idx0, dstOff, n int) {
+	if n <= 0 {
+		return
+	}
+	_ = inv[n-1]
+	_ = dst[dstOff+n-1]
+	for x := range n {
+		iv := inv[x]
+		i := idx0 + x
+		a0 := pC[i]
+		if !(iv < float32(math.MaxFloat32)) {
+			dst[dstOff+x] = a0
+			continue
+		}
+		sumW := float32(1.0)
+		sum0 := a0
+		if wt := 1.0 - absf32(a0-pC[i-1])*iv; wt > 0 {
+			sumW += wt
+			sum0 += pC[i-1] * wt
+		}
+		if wt := 1.0 - absf32(a0-pC[i+1])*iv; wt > 0 {
+			sumW += wt
+			sum0 += pC[i+1] * wt
+		}
+		if wt := 1.0 - absf32(a0-pM[i])*iv; wt > 0 {
+			sumW += wt
+			sum0 += pM[i] * wt
+		}
+		if wt := 1.0 - absf32(a0-pP[i])*iv; wt > 0 {
+			sumW += wt
+			sum0 += pP[i] * wt
+		}
+		dst[dstOff+x] = sum0 / sumW
 	}
 }
