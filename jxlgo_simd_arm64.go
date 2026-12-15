@@ -110,6 +110,81 @@ func srgbOETFNEON(args *srgbSliceArgs) int64
 //go:noescape
 func srgbEOTFNEON(args *srgbSliceArgs) int64
 
+// idctCol4F32NEON 使用ARM64 NEON指令集4列并行执行单精度4行逐列IDCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func idctCol4F32NEON(args *idctColF32Args)
+
+// idctCol8F32NEON 使用ARM64 NEON指令集4列并行执行单精度8行逐列IDCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func idctCol8F32NEON(args *idctColF32Args)
+
+// packFloat32ToNRGBA8NEON 使用ARM64 NEON指令集4像素并行双精度精确量化打包单精度RGB(A)为8位NRGBA或RGBA字节行
+// 入参: args 源通道指针、目标字节指针、像素数与预乘标志参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func packFloat32ToNRGBA8NEON(args *packFloat32RowArgs) int64
+
+// packFloat32ToGray8NEON 使用ARM64 NEON指令集4像素并行双精度精确量化打包单精度灰度行为8位Gray字节行
+// 入参: args 源通道指针、目标字节指针与像素数参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func packFloat32ToGray8NEON(args *packFloat32RowArgs) int64
+
+// packFloat32ToNRGBA64NEON 使用ARM64 NEON指令集4像素并行双精度精确量化打包单精度RGB(A)为大端16位NRGBA64或RGBA64字节行
+// 入参: args 源通道指针、目标字节指针、像素数与预乘标志参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func packFloat32ToNRGBA64NEON(args *packFloat32RowArgs) int64
+
+// scaleXYBPlanesNEON 使用ARM64 NEON指令集4像素并行双精度精确执行XYB到ScaledXYB就地缩放
+// 入参: args 三通道切片指针与长度参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func scaleXYBPlanesNEON(args *scaleXYBArgs) int64
+
+// unscaleXYBPlanesNEON 使用ARM64 NEON指令集4像素并行双精度精确执行ScaledXYB到XYB就地反缩放
+// 入参: args 三通道切片指针与长度参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func unscaleXYBPlanesNEON(args *scaleXYBArgs) int64
+
+// upsampleH2xRowNEON 使用ARM64 NEON指令集4源像素并行计算单行中段水平2倍上采样并交织写出8目标像素
+// 入参: args 源中段指针、目标指针与源像素数参数结构体
+// 返回: int64 向量主循环已完成处理的源像素数
+//
+//go:noescape
+func upsampleH2xRowNEON(args *upsampleH2xRowArgs) int64
+
+// upsampleV2xRowNEON 使用ARM64 NEON指令集4像素并行计算垂直2倍双行上采样
+// 入参: args 上中下三源行指针、目标双行指针与宽度参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func upsampleV2xRowNEON(args *upsampleV2xRowArgs) int64
+
+// inverseRCTNEON 使用ARM64 NEON指令集4像素并行执行无溢出Modular可逆颜色逆变换
+// 入参: args 输入三通道、输出三通道、像素数与变换类型参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func inverseRCTNEON(args *inverseRCTArgs) int64
+
+// vertISqueezeRowNEON 使用ARM64 NEON指令集4像素并行执行垂直逆Squeeze单行重建，遇超出27位安全范围样本提前返回
+// 入参: args 均值行、残差行、下均值行、上重建行、双目标行指针与宽度参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func vertISqueezeRowNEON(args *vertISqueezeRowArgs) int64
+
 // gaborishRowSIMD 调用ARM64 NEON实现执行Gaborish单行卷积
 // 入参: args 行指针、长度与卷积权重参数结构体
 func gaborishRowSIMD(args *gaborishRowArgs) {
@@ -238,4 +313,283 @@ func srgbEOTFSliceSIMD(args *srgbSliceArgs) {
 		return
 	}
 	srgbEOTFSliceGo(args)
+}
+
+// idctCol4F32SIMD 按列对齐调用ARM64 NEON或纯Go实现执行单精度4行逐列IDCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func idctCol4F32SIMD(args *idctColF32Args) {
+	if args.cols > 0 && (args.cols&3) == 0 {
+		idctCol4F32NEON(args)
+		return
+	}
+	idctCol4F32Go(args)
+}
+
+// idctCol8F32SIMD 按列对齐调用ARM64 NEON或纯Go实现执行单精度8行逐列IDCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func idctCol8F32SIMD(args *idctColF32Args) {
+	if args.cols > 0 && (args.cols&3) == 0 {
+		idctCol8F32NEON(args)
+		return
+	}
+	idctCol8F32Go(args)
+}
+
+// packFloat32ToNRGBA8SIMD 调用ARM64 NEON实现执行单精度RGB(A)到NRGBA8行打包
+// 入参: args 源通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToNRGBA8SIMD(args *packFloat32RowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		a := *args
+		a.premul = 0
+		done := packFloat32ToNRGBA8NEON(&a)
+		if done >= args.n {
+			return
+		}
+		tail := packFloat32RowArgs{
+			r:   (*float32)(unsafe.Add(unsafe.Pointer(args.r), uintptr(done)*4)),
+			g:   (*float32)(unsafe.Add(unsafe.Pointer(args.g), uintptr(done)*4)),
+			b:   (*float32)(unsafe.Add(unsafe.Pointer(args.b), uintptr(done)*4)),
+			dst: (*byte)(unsafe.Add(unsafe.Pointer(args.dst), uintptr(done)*4)),
+			n:   args.n - done,
+		}
+		if args.a != nil {
+			tail.a = (*float32)(unsafe.Add(unsafe.Pointer(args.a), uintptr(done)*4))
+		}
+		packFloat32ToNRGBA8Go(&tail)
+		return
+	}
+	packFloat32ToNRGBA8Go(args)
+}
+
+// packFloat32ToRGBA8SIMD 调用ARM64 NEON实现执行单精度预乘RGBA到RGBA8行打包
+// 入参: args 源通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToRGBA8SIMD(args *packFloat32RowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 && args.a != nil {
+		a := *args
+		a.premul = 1
+		done := packFloat32ToNRGBA8NEON(&a)
+		if done >= args.n {
+			return
+		}
+		tail := packFloat32RowArgs{
+			r:      (*float32)(unsafe.Add(unsafe.Pointer(args.r), uintptr(done)*4)),
+			g:      (*float32)(unsafe.Add(unsafe.Pointer(args.g), uintptr(done)*4)),
+			b:      (*float32)(unsafe.Add(unsafe.Pointer(args.b), uintptr(done)*4)),
+			a:      (*float32)(unsafe.Add(unsafe.Pointer(args.a), uintptr(done)*4)),
+			dst:    (*byte)(unsafe.Add(unsafe.Pointer(args.dst), uintptr(done)*4)),
+			n:      args.n - done,
+			premul: 1,
+		}
+		packFloat32ToRGBA8Go(&tail)
+		return
+	}
+	packFloat32ToRGBA8Go(args)
+}
+
+// packFloat32ToGray8SIMD 调用ARM64 NEON实现执行单精度灰度到Gray8行打包
+// 入参: args 源通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToGray8SIMD(args *packFloat32RowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := packFloat32ToGray8NEON(args)
+		if done >= args.n {
+			return
+		}
+		tail := packFloat32RowArgs{
+			r:   (*float32)(unsafe.Add(unsafe.Pointer(args.r), uintptr(done)*4)),
+			dst: (*byte)(unsafe.Add(unsafe.Pointer(args.dst), uintptr(done))),
+			n:   args.n - done,
+		}
+		packFloat32ToGray8Go(&tail)
+		return
+	}
+	packFloat32ToGray8Go(args)
+}
+
+// packFloat32ToNRGBA64SIMD 调用ARM64 NEON实现执行单精度RGB(A)到大端NRGBA64或RGBA64行打包
+// 入参: args 源通道指针、目标字节指针、像素数与预乘标志参数结构体
+func packFloat32ToNRGBA64SIMD(args *packFloat32RowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := packFloat32ToNRGBA64NEON(args)
+		if done >= args.n {
+			return
+		}
+		tail := packFloat32RowArgs{
+			r:      (*float32)(unsafe.Add(unsafe.Pointer(args.r), uintptr(done)*4)),
+			g:      (*float32)(unsafe.Add(unsafe.Pointer(args.g), uintptr(done)*4)),
+			b:      (*float32)(unsafe.Add(unsafe.Pointer(args.b), uintptr(done)*4)),
+			dst:    (*byte)(unsafe.Add(unsafe.Pointer(args.dst), uintptr(done)*8)),
+			n:      args.n - done,
+			premul: args.premul,
+		}
+		if args.a != nil {
+			tail.a = (*float32)(unsafe.Add(unsafe.Pointer(args.a), uintptr(done)*4))
+		}
+		packFloat32ToNRGBA64Go(&tail)
+		return
+	}
+	packFloat32ToNRGBA64Go(args)
+}
+
+// scaleXYBPlanesSIMD 调用ARM64 NEON实现执行XYB到ScaledXYB缩放
+// 入参: args 三通道切片指针与长度参数结构体
+func scaleXYBPlanesSIMD(args *scaleXYBArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := scaleXYBPlanesNEON(args)
+		if done >= args.n {
+			return
+		}
+		tail := scaleXYBArgs{
+			x: (*float32)(unsafe.Add(unsafe.Pointer(args.x), uintptr(done)*4)),
+			y: (*float32)(unsafe.Add(unsafe.Pointer(args.y), uintptr(done)*4)),
+			b: (*float32)(unsafe.Add(unsafe.Pointer(args.b), uintptr(done)*4)),
+			n: args.n - done,
+		}
+		scaleXYBPlanesGo(&tail)
+		return
+	}
+	scaleXYBPlanesGo(args)
+}
+
+// unscaleXYBPlanesSIMD 调用ARM64 NEON实现执行ScaledXYB到XYB反缩放
+// 入参: args 三通道切片指针与长度参数结构体
+func unscaleXYBPlanesSIMD(args *scaleXYBArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := unscaleXYBPlanesNEON(args)
+		if done >= args.n {
+			return
+		}
+		tail := scaleXYBArgs{
+			x: (*float32)(unsafe.Add(unsafe.Pointer(args.x), uintptr(done)*4)),
+			y: (*float32)(unsafe.Add(unsafe.Pointer(args.y), uintptr(done)*4)),
+			b: (*float32)(unsafe.Add(unsafe.Pointer(args.b), uintptr(done)*4)),
+			n: args.n - done,
+		}
+		unscaleXYBPlanesGo(&tail)
+		return
+	}
+	unscaleXYBPlanesGo(args)
+}
+
+// upsampleH2xRowSIMD 调用ARM64 NEON实现执行单行中段水平2倍上采样
+// 入参: args 源中段指针、目标指针与源像素数参数结构体
+func upsampleH2xRowSIMD(args *upsampleH2xRowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := upsampleH2xRowNEON(args)
+		if done >= args.n {
+			return
+		}
+		tail := upsampleH2xRowArgs{
+			src: (*float32)(unsafe.Add(unsafe.Pointer(args.src), uintptr(done)*4)),
+			dst: (*float32)(unsafe.Add(unsafe.Pointer(args.dst), uintptr(done)*8)),
+			n:   args.n - done,
+		}
+		upsampleH2xRowGo(&tail)
+		return
+	}
+	upsampleH2xRowGo(args)
+}
+
+// upsampleV2xRowSIMD 调用ARM64 NEON实现执行垂直2倍双行上采样
+// 入参: args 上中下三源行指针、目标双行指针与宽度参数结构体
+func upsampleV2xRowSIMD(args *upsampleV2xRowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := upsampleV2xRowNEON(args)
+		if done >= args.n {
+			return
+		}
+		tail := upsampleV2xRowArgs{
+			rA: (*float32)(unsafe.Add(unsafe.Pointer(args.rA), uintptr(done)*4)),
+			rB: (*float32)(unsafe.Add(unsafe.Pointer(args.rB), uintptr(done)*4)),
+			rC: (*float32)(unsafe.Add(unsafe.Pointer(args.rC), uintptr(done)*4)),
+			n:  args.n - done,
+		}
+		if args.d0 != nil {
+			tail.d0 = (*float32)(unsafe.Add(unsafe.Pointer(args.d0), uintptr(done)*4))
+		}
+		if args.d1 != nil {
+			tail.d1 = (*float32)(unsafe.Add(unsafe.Pointer(args.d1), uintptr(done)*4))
+		}
+		upsampleV2xRowGo(&tail)
+		return
+	}
+	upsampleV2xRowGo(args)
+}
+
+// inverseRCTSIMD 调用ARM64 NEON实现执行Modular可逆颜色逆变换
+// 入参: args 输入三通道、输出三通道、像素数与变换类型参数结构体
+func inverseRCTSIMD(args *inverseRCTArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := inverseRCTNEON(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := inverseRCTArgs{
+			c0:  (*int32)(unsafe.Add(unsafe.Pointer(args.c0), off)),
+			c1:  (*int32)(unsafe.Add(unsafe.Pointer(args.c1), off)),
+			c2:  (*int32)(unsafe.Add(unsafe.Pointer(args.c2), off)),
+			o0:  (*int32)(unsafe.Add(unsafe.Pointer(args.o0), off)),
+			o1:  (*int32)(unsafe.Add(unsafe.Pointer(args.o1), off)),
+			o2:  (*int32)(unsafe.Add(unsafe.Pointer(args.o2), off)),
+			n:   args.n - done,
+			typ: args.typ,
+		}
+		inverseRCTGo(&tail)
+		return
+	}
+	inverseRCTGo(args)
+}
+
+// vertISqueezeRowSIMD 调用ARM64 NEON实现执行垂直逆Squeeze单行重建
+// 入参: args 均值行、残差行、下均值行、上重建行、双目标行指针与宽度参数结构体
+func vertISqueezeRowSIMD(args *vertISqueezeRowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := vertISqueezeRowNEON(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := vertISqueezeRowArgs{
+			r1:     (*int32)(unsafe.Add(unsafe.Pointer(args.r1), off)),
+			r2:     (*int32)(unsafe.Add(unsafe.Pointer(args.r2), off)),
+			r1Next: (*int32)(unsafe.Add(unsafe.Pointer(args.r1Next), off)),
+			roTop:  (*int32)(unsafe.Add(unsafe.Pointer(args.roTop), off)),
+			ro0:    (*int32)(unsafe.Add(unsafe.Pointer(args.ro0), off)),
+			ro1:    (*int32)(unsafe.Add(unsafe.Pointer(args.ro1), off)),
+			n:      args.n - done,
+		}
+		vertISqueezeRowGo(&tail)
+		return
+	}
+	vertISqueezeRowGo(args)
 }

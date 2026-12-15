@@ -1135,7 +1135,45 @@ func idct2DInto(coeffs, out []float64, rows, cols int, scratch []float64) {
 	columnIDCT(dct1, out, rows, cols)
 }
 
-// idct2DIntoF32 使用SIMD单精度内核将8x8、16x16或32x32频率系数块逆变换为单精度空间样本
+// transposeRectF32 按4x4分块将rows*cols单精度矩阵转置写入cols*rows目标矩阵
+// 入参: src 源单精度矩阵, dst 目标单精度矩阵, rows 源行数, cols 源列数
+func transposeRectF32(src, dst []float32, rows, cols int) {
+	for r := 0; r < rows; r += 4 {
+		r1, r2, r3 := r+1, r+2, r+3
+		s0 := src[r*cols:]
+		s1 := src[r1*cols:]
+		s2 := src[r2*cols:]
+		s3 := src[r3*cols:]
+		for c := 0; c < cols; c += 4 {
+			c1, c2, c3 := c+1, c+2, c+3
+			d0 := dst[c*rows+r:]
+			d1 := dst[c1*rows+r:]
+			d2 := dst[c2*rows+r:]
+			d3 := dst[c3*rows+r:]
+			d0[0], d0[1], d0[2], d0[3] = s0[c], s1[c], s2[c], s3[c]
+			d1[0], d1[1], d1[2], d1[3] = s0[c1], s1[c1], s2[c1], s3[c1]
+			d2[0], d2[1], d2[2], d2[3] = s0[c2], s1[c2], s2[c2], s3[c2]
+			d3[0], d3[1], d3[2], d3[3] = s0[c3], s1[c3], s2[c3], s3[c3]
+		}
+	}
+}
+
+// idctColDispatchF32 按1D变换长度分发至对应4、8、16或32点单精度SIMD列IDCT内核
+// 入参: n 1D列变换点数, args 列变换参数结构体指针
+func idctColDispatchF32(n int, args *idctColF32Args) {
+	switch n {
+	case 4:
+		idctCol4F32SIMD(args)
+	case 8:
+		idctCol8F32SIMD(args)
+	case 16:
+		idctCol16F32SIMD(args)
+	case 32:
+		idctCol32F32SIMD(args)
+	}
+}
+
+// idct2DIntoF32 使用SIMD单精度内核将8x8、16x16、32x32及混合维度矩形频率系数块逆变换为单精度空间样本
 // 入参: coeffs 输入单精度二维频率系数, out 输出单精度空间样本切片, rows 目标样本行数, cols 目标样本列数, scratch 可选复用的单精度临时缓冲
 func idct2DIntoF32(coeffs, out []float32, rows, cols int, scratch []float32) {
 	if rows == 8 && cols == 8 {
@@ -1167,6 +1205,161 @@ func idct2DIntoF32(coeffs, out []float32, rows, cols int, scratch []float32) {
 		a2 := idctColF32Args{src: &tmp2[0], dst: &out[0], c: &idctSIMDConstF32, strideBytes: 32 * 4, cols: 32}
 		idctCol32F32SIMD(&a2)
 		return
+	}
+	n := rows * cols
+	var stk [512]float32
+	var tmp1, tmp2 []float32
+	if n <= 256 {
+		tmp1 = stk[:n]
+		tmp2 = stk[n : 2*n]
+	} else if len(scratch) >= 2*n {
+		tmp1 = scratch[:n]
+		tmp2 = scratch[n : 2*n]
+	} else {
+		buf := make([]float32, 2*n)
+		tmp1 = buf[:n]
+		tmp2 = buf[n : 2*n]
+	}
+	if rows >= cols {
+		a1 := idctColF32Args{src: &coeffs[0], dst: &tmp1[0], c: &idctSIMDConstF32, strideBytes: int64(rows) * 4, cols: int64(rows)}
+		idctColDispatchF32(cols, &a1)
+		transposeRectF32(tmp1, tmp2, cols, rows)
+		a2 := idctColF32Args{src: &tmp2[0], dst: &out[0], c: &idctSIMDConstF32, strideBytes: int64(cols) * 4, cols: int64(cols)}
+		idctColDispatchF32(rows, &a2)
+		return
+	}
+	transposeRectF32(coeffs, tmp1, rows, cols)
+	a1 := idctColF32Args{src: &tmp1[0], dst: &tmp2[0], c: &idctSIMDConstF32, strideBytes: int64(rows) * 4, cols: int64(rows)}
+	idctColDispatchF32(cols, &a1)
+	transposeRectF32(tmp2, tmp1, cols, rows)
+	a2 := idctColF32Args{src: &tmp1[0], dst: &out[0], c: &idctSIMDConstF32, strideBytes: int64(cols) * 4, cols: int64(cols)}
+	idctColDispatchF32(rows, &a2)
+}
+
+// auxIDCT2x2F32 对单精度8x8块左上角s*s子区域原地执行一轮2x2子块逆变换
+// 入参: block 原地更新的单精度8x8块切片, s 当前参与逆变换的子区域边长（2、4或8）
+func auxIDCT2x2F32(block []float32, s int) {
+	num := s >> 1
+	var res [64]float32
+	for y := range num {
+		r0 := y * 8
+		r1 := (y + num) * 8
+		d0 := (y * 2) * s
+		d1 := (y*2 + 1) * s
+		for x := range num {
+			c00 := block[r0+x]
+			c01 := block[r0+num+x]
+			c10 := block[r1+x]
+			c11 := block[r1+num+x]
+			res[d0+x*2] = c00 + c01 + c10 + c11
+			res[d0+x*2+1] = c00 + c01 - c10 - c11
+			res[d1+x*2] = c00 - c01 + c10 - c11
+			res[d1+x*2+1] = c00 - c01 - c10 + c11
+		}
+	}
+	for y := range s {
+		copy(block[y*8:y*8+s], res[y*s:(y+1)*s])
+	}
+}
+
+// transformSmallBlockF32 使用单精度SIMD列内核对DCT2x2、DCT4x4、DCT8x4与DCT4x8小块执行零堆分配逆变换
+// 入参: coeffs 64元素单精度频率系数切片, out 64元素单精度输出空间样本切片, dctType 变长DCT类型编号
+func transformSmallBlockF32(coeffs, out []float32, dctType int) {
+	switch dctType {
+	case dct2x2:
+		copy(out[:64], coeffs[:64])
+		auxIDCT2x2F32(out[:64], 2)
+		auxIDCT2x2F32(out[:64], 4)
+		auxIDCT2x2F32(out[:64], 8)
+	case dct4x4:
+		var bufA, bufB [64]float32
+		c00, c01, c10, c11 := coeffs[0], coeffs[1], coeffs[8], coeffs[9]
+		for y := range 2 {
+			for x := range 2 {
+				for iy := range 4 {
+					sRow := (y + iy*2) * 8
+					dRow := (y*4 + iy) * 8
+					for ix := range 4 {
+						bufA[dRow+x*4+ix] = coeffs[sRow+x+ix*2]
+					}
+				}
+			}
+		}
+		bufA[0] = c00 + c01 + c10 + c11
+		bufA[4] = c00 + c01 - c10 - c11
+		bufA[32] = c00 - c01 + c10 - c11
+		bufA[36] = c00 - c01 - c10 + c11
+		a0 := idctColF32Args{src: &bufA[0], dst: &bufB[0], c: &idctSIMDConstF32, strideBytes: 8 * 4, cols: 8}
+		idctCol4F32SIMD(&a0)
+		a1 := idctColF32Args{src: &bufA[32], dst: &bufB[32], c: &idctSIMDConstF32, strideBytes: 8 * 4, cols: 8}
+		idctCol4F32SIMD(&a1)
+		for qy := range 2 {
+			for qx := range 2 {
+				rBase := qy * 4
+				cBase := qx * 4
+				for r := range 4 {
+					for c := range 4 {
+						bufA[(rBase+c)*8+cBase+r] = bufB[(rBase+r)*8+cBase+c]
+					}
+				}
+			}
+		}
+		b0 := idctColF32Args{src: &bufA[0], dst: &out[0], c: &idctSIMDConstF32, strideBytes: 8 * 4, cols: 8}
+		idctCol4F32SIMD(&b0)
+		b1 := idctColF32Args{src: &bufA[32], dst: &out[32], c: &idctSIMDConstF32, strideBytes: 8 * 4, cols: 8}
+		idctCol4F32SIMD(&b1)
+	case dct8x4:
+		var bufA, bufB [64]float32
+		c0, c1 := coeffs[0], coeffs[8]
+		for x := range 2 {
+			dBase := x * 32
+			for iy := range 4 {
+				copy(bufA[dBase+iy*8:dBase+(iy+1)*8], coeffs[(x+iy*2)*8:(x+iy*2+1)*8])
+			}
+		}
+		bufA[0] = c0 + c1
+		bufA[32] = c0 - c1
+		a0 := idctColF32Args{src: &bufA[0], dst: &bufB[0], c: &idctSIMDConstF32, strideBytes: 8 * 4, cols: 8}
+		idctCol4F32SIMD(&a0)
+		a1 := idctColF32Args{src: &bufA[32], dst: &bufB[32], c: &idctSIMDConstF32, strideBytes: 8 * 4, cols: 8}
+		idctCol4F32SIMD(&a1)
+		for r := range 4 {
+			s0 := bufB[r*8 : (r+1)*8]
+			s1 := bufB[32+r*8 : 32+(r+1)*8]
+			for c := range 8 {
+				bufA[c*8+r] = s0[c]
+				bufA[c*8+4+r] = s1[c]
+			}
+		}
+		b0 := idctColF32Args{src: &bufA[0], dst: &out[0], c: &idctSIMDConstF32, strideBytes: 8 * 4, cols: 8}
+		idctCol8F32SIMD(&b0)
+	case dct4x8:
+		var bufA, bufB [64]float32
+		c0, c1 := coeffs[0], coeffs[8]
+		for y := range 2 {
+			cOff := y * 4
+			for iy := range 4 {
+				sRow := coeffs[(y+iy*2)*8 : (y+iy*2+1)*8]
+				for ix := range 8 {
+					bufA[ix*8+cOff+iy] = sRow[ix]
+				}
+			}
+		}
+		bufA[0] = c0 + c1
+		bufA[4] = c0 - c1
+		a0 := idctColF32Args{src: &bufA[0], dst: &bufB[0], c: &idctSIMDConstF32, strideBytes: 8 * 4, cols: 8}
+		idctCol8F32SIMD(&a0)
+		for ix := range 8 {
+			sRow := bufB[ix*8 : (ix+1)*8]
+			for iy := range 4 {
+				bufA[iy*8+ix] = sRow[iy]
+				bufA[32+iy*8+ix] = sRow[4+iy]
+			}
+		}
+		b0 := idctColF32Args{src: &bufA[0], dst: &out[0], c: &idctSIMDConstF32, strideBytes: 8 * 4, cols: 8}
+		idctCol4F32SIMD(&b0)
+		b1 := idctColF32Args{src: &bufA[32], dst: &out[32], c: &idctSIMDConstF32, strideBytes: 8 * 4, cols: 8}
+		idctCol4F32SIMD(&b1)
 	}
 }
 

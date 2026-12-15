@@ -1730,6 +1730,8 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 			}
 			info := dctTypes[meta.dctType]
 			numBlocks := info.coveredX * info.coveredY
+			blkShift := uint(bits.TrailingZeros(uint(numBlocks)))
+			blkMask := numBlocks - 1
 			size := numBlocks * 64
 			colShift := uint(bits.TrailingZeros(uint(info.coeffCols)))
 			colMask := info.coeffCols - 1
@@ -1791,7 +1793,7 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 				if numBlocks == 1 {
 					nzGrid[c][cby*nw+cbx] = nz
 				} else {
-					avgNZ := (nz + numBlocks - 1) / numBlocks
+					avgNZ := (nz + blkMask) >> blkShift
 					for dy := range info.coveredY {
 						for dx := range info.coveredX {
 							nzGrid[c][(cby+dy)*nw+(cbx+dx)] = avgNZ
@@ -1930,19 +1932,83 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 							prev = 0
 						}
 					}
+				} else if numBlocks > 1 && mode == 0 {
+					_ = order[size-1]
+					_ = qArr[size-1]
+					state := fr.state
+					buf := fr.buf
+					nbits := fr.bits
+					clusters := fr.clusters
+					configs := fr.configs
+					ansTable := fr.ansTable
+					for k := numBlocks; k < size && remNZ > 0; k++ {
+						if remNZ > size-k {
+							fr.state, fr.buf, fr.bits = state, buf, nbits
+							return formatErr("vardct", "remaining non_zeros exceeds remaining coefficients")
+						}
+						nzIdx := (remNZ + blkMask) >> blkShift
+						kIdx := k >> blkShift
+						cCtx := (coeffNumNonzeroContext[nzIdx]+coeffFreqContext[kIdx])*2 + prev + baseCtx
+						cl := clusters[cCtx]
+						e := ansTable[(uint32(cl)<<ansLogTabSize)|(state&ansTabMask)]
+						tok := e & 0xff
+						state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+						if state < (1 << 16) {
+							if nbits < 16 {
+								fr.buf, fr.bits = buf, nbits
+								fr.refill()
+								buf, nbits = fr.buf, fr.bits
+								if nbits < 16 {
+									fr.state = state
+									return fr.failEOF(16)
+								}
+							}
+							state = (state << 16) | uint32(buf&0xffff)
+							buf >>= 16
+							nbits -= 16
+						}
+						cfg := configs[cl]
+						var u uint32
+						if tok < cfg.split {
+							u = tok
+						} else {
+							fr.state, fr.buf, fr.bits = state, buf, nbits
+							var uerr error
+							u, uerr = fr.readHybridFast(cfg, tok)
+							if uerr != nil {
+								return uerr
+							}
+							buf, nbits = fr.buf, fr.bits
+						}
+						if u != 0 {
+							val64 := int64(unpackSigned(u)) << shift
+							pos := int(order[k])
+							sum64 := int64(qArr[pos]) + val64
+							if sum64 < math.MinInt32 || sum64 > math.MaxInt32 {
+								fr.state, fr.buf, fr.bits = state, buf, nbits
+								return formatErr("vardct", "AC coefficient overflow")
+							}
+							qArr[pos] = int32(sum64)
+							if px := pos & colMask; px > maxX {
+								maxX = px
+							}
+							if py := pos >> colShift; py > maxY {
+								maxY = py
+							}
+							remNZ--
+							prev = 1
+						} else {
+							prev = 0
+						}
+					}
+					fr.state, fr.buf, fr.bits = state, buf, nbits
 				} else {
 					for k := numBlocks; k < size && remNZ > 0; k++ {
 						if remNZ > size-k {
 							return formatErr("vardct", "remaining non_zeros exceeds remaining coefficients")
 						}
-						var nzIdx, kIdx int
-						if numBlocks == 1 {
-							nzIdx = remNZ
-							kIdx = k
-						} else {
-							nzIdx = (remNZ + numBlocks - 1) / numBlocks
-							kIdx = k / numBlocks
-						}
+						nzIdx := (remNZ + blkMask) >> blkShift
+						kIdx := k >> blkShift
 						cCtx := (coeffNumNonzeroContext[nzIdx]+coeffFreqContext[kIdx])*2 + prev + baseCtx
 						var u uint32
 						var uerr error
@@ -2002,6 +2068,14 @@ func reconstructVarDCTPlanes(ctx context.Context, vd *vardctFrameData, fh *frame
 // 入参: ctx 控制取消的Context, vd VarDCT帧数据结构, fh 当前帧头, hdr 码流头, workers 并发工作Goroutine数量, roi 可选编码坐标系局部重建矩形（含色度子采样时左上角须对齐8<<maxShift）
 // 返回: [][]float32 重建后的三通道浮点图像平面, []int 各通道平面宽度, []int 各通道平面高度, error 并行处理或取消错误
 func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *frameHeader, hdr *codestreamHeader, workers int, roi *image.Rectangle) ([][]float32, []int, []int, error) {
+	planes, ws, hs, _, err := reconstructVarDCTPlanesROIPooled(ctx, vd, fh, hdr, workers, roi, [3]bool{})
+	return planes, ws, hs, err
+}
+
+// reconstructVarDCTPlanesROIPooled 并行执行VarDCT反量化与逆变换，并按pooled标记从分桶对象池分配临时输出平面
+// 入参: ctx 控制取消的Context, vd VarDCT帧数据结构, fh 当前帧头, hdr 码流头, workers 并发工作Goroutine数量, roi 可选编码坐标系局部重建矩形, pooled 各通道是否使用分桶池化缓冲
+// 返回: [][]float32 重建后的三通道浮点图像平面, []int 各通道平面宽度, []int 各通道平面高度, [3]*float32Buf 对应的池化缓冲句柄, error 并行处理或取消错误
+func reconstructVarDCTPlanesROIPooled(ctx context.Context, vd *vardctFrameData, fh *frameHeader, hdr *codestreamHeader, workers int, roi *image.Rectangle, pooled [3]bool) ([][]float32, []int, []int, [3]*float32Buf, error) {
 	codedW, codedH := fh.codedSize()
 	gd := fh.groupDim()
 	gxCount := (codedW + gd - 1) / gd
@@ -2011,6 +2085,7 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 	ox, oy := 0, 0
 	var oxCh, oyCh [3]int
 	var planes [3][]float32
+	var poolBufs [3]*float32Buf
 	ws := make([]int, 3)
 	hs := make([]int, 3)
 	if useLocal {
@@ -2023,7 +2098,15 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 			oyCh[c] = oy >> chVS
 			ws[c] = (rw + (1 << chHS) - 1) >> chHS
 			hs[c] = (rh + (1 << chVS) - 1) >> chVS
-			planes[c] = make([]float32, ws[c]*hs[c])
+			n := ws[c] * hs[c]
+			if pooled[c] {
+				b := getFilterBuf(n)
+				clear(b.data)
+				planes[c] = b.data
+				poolBufs[c] = b
+			} else {
+				planes[c] = make([]float32, n)
+			}
 		}
 	} else {
 		for c := range 3 {
@@ -2031,7 +2114,15 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 			ch := (codedH + (1 << vd.chanVShift[c]) - 1) >> vd.chanVShift[c]
 			ws[c] = cw
 			hs[c] = ch
-			planes[c] = make([]float32, cw*ch)
+			n := cw * ch
+			if pooled[c] {
+				b := getFilterBuf(n)
+				clear(b.data)
+				planes[c] = b.data
+				poolBufs[c] = b
+			} else {
+				planes[c] = make([]float32, n)
+			}
 		}
 	}
 	roiW, roiH := codedW, codedH
@@ -2110,7 +2201,7 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 					}
 				}
 				mulBase := invGS / float64(meta.hfMul)
-				if dt == dct8x8 {
+				if dt == dct8x8 || dt == dct2x2 || dt == dct4x4 || dt == dct4x8 || dt == dct8x4 {
 					var active [3]bool
 					var hasAC [3]bool
 					var yLastPos int
@@ -2136,7 +2227,16 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 						if c == 1 {
 							yLastPos = lastPos
 						}
-						dqMat := dq8x8[c]
+						var dqMat []float32
+						if dt == dct8x8 {
+							dqMat = dq8x8[c]
+						} else {
+							dqMat = dqCache32[info.quantIdx][c]
+							if dqMat == nil {
+								dqMat = vd.dequant.matrixF32(info.quantIdx, c)
+								dqCache32[info.quantIdx][c] = dqMat
+							}
+						}
 						mulC := float32(mulBase * qmScale[c])
 						lut := &biasLUT32[c]
 						_ = qArr[lastPos]
@@ -2201,8 +2301,12 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 							continue
 						}
 						dc8[c][0] = dcVal
-						args := idctColF32Args{src: &dc8[c][0], dst: &samp8[0], c: &idctSIMDConstF32}
-						idct2D8x8F32SIMD(&args)
+						if dt == dct8x8 {
+							args := idctColF32Args{src: &dc8[c][0], dst: &samp8[0], c: &idctSIMDConstF32}
+							idct2D8x8F32SIMD(&args)
+						} else {
+							transformSmallBlockF32(dc8[c][:], samp8[:], dt)
+						}
 						copyBlockF32(planes[c], pw, ph, px0, py0, 8, 8, samp8[:])
 					}
 					continue
@@ -2210,7 +2314,7 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 				size := info.rows * info.cols
 				cx := info.coeffCols / 8
 				cy := info.coeffRows / 8
-				if dt == dct16x16 || dt == dct32x32 {
+				if dt == dct16x16 || dt == dct32x32 || dt == dct16x8 || dt == dct8x16 || dt == dct32x16 || dt == dct16x32 || dt == dct32x8 || dt == dct8x32 {
 					var active [3]bool
 					var hasAC [3]bool
 					var dCoeffs32 [3][]float32
@@ -2506,9 +2610,12 @@ func reconstructVarDCTPlanesROI(ctx context.Context, vd *vardctFrameData, fh *fr
 		return nil
 	})
 	if err != nil {
-		return nil, nil, nil, err
+		for c := range 3 {
+			putFilterBuf(poolBufs[c])
+		}
+		return nil, nil, nil, [3]*float32Buf{}, err
 	}
-	return planes[:], ws, hs, nil
+	return planes[:], ws, hs, poolBufs, nil
 }
 
 // reconstructVarDCTPlanesReduced 按2、4或8倍缩减倍率直接重建低分辨率VarDCT浮点平面以大幅降低峰值内存与逆变换开销

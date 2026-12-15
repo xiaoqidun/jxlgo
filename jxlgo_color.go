@@ -1571,42 +1571,74 @@ func CreateICCProfile(ce ColorEncoding) ([]byte, error) {
 	return out, nil
 }
 
-// scaleXYBPlanes 将内部原始XYB平面就地缩放为符合libjxl与XYB ICC约定的Scaled XYB范围
+// scaleXYBPlanes 使用SIMD与多核分片将内部原始XYB平面就地缩放为符合libjxl与XYB ICC约定的Scaled XYB范围
 // 入参: x X通道平面, y Y通道平面, b B通道平面
 func scaleXYBPlanes(x, y, b []float32) {
 	n := len(x)
 	if n == 0 || len(y) < n || len(b) < n {
 		return
 	}
-	y = y[:n]
-	b = b[:n]
-	for i := range x {
-		xv := float64(x[i])
-		yv := float64(y[i])
-		bv := float64(b[i])
-		x[i] = float32((xv + scaledXYBOffX) * scaledXYBMulX)
-		y[i] = float32((yv + scaledXYBOffY) * scaledXYBMulY)
-		b[i] = float32((bv - yv + scaledXYBOffB) * scaledXYBMulB)
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 {
+		args := scaleXYBArgs{x: &x[0], y: &y[0], b: &b[0], n: int64(n)}
+		scaleXYBPlanesSIMD(&args)
+		return
 	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := (w * n / nw) &^ 7
+		e := ((w + 1) * n / nw) &^ 7
+		if w == nw-1 {
+			e = n
+		}
+		args := scaleXYBArgs{x: &x[s], y: &y[s], b: &b[s], n: int64(e - s)}
+		go func(a scaleXYBArgs) {
+			scaleXYBPlanesSIMD(&a)
+			wg.Done()
+		}(args)
+	}
+	args := scaleXYBArgs{x: &x[0], y: &y[0], b: &b[0], n: int64((n / nw) &^ 7)}
+	scaleXYBPlanesSIMD(&args)
+	wg.Wait()
 }
 
-// unscaleXYBPlanes 将外部Scaled XYB平面就地还原为内部原始XYB数值
+// unscaleXYBPlanes 使用SIMD与多核分片将外部Scaled XYB平面就地还原为内部原始XYB数值
 // 入参: x Scaled X通道平面, y Scaled Y通道平面, b Scaled B通道平面
 func unscaleXYBPlanes(x, y, b []float32) {
 	n := len(x)
 	if n == 0 || len(y) < n || len(b) < n {
 		return
 	}
-	y = y[:n]
-	b = b[:n]
-	for i := range x {
-		xv := float64(x[i])*invScaledXYBMulX - scaledXYBOffX
-		yv := float64(y[i])*invScaledXYBMulY - scaledXYBOffY
-		bv := float64(b[i])*invScaledXYBMulB - scaledXYBOffB + yv
-		x[i] = float32(xv)
-		y[i] = float32(yv)
-		b[i] = float32(bv)
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 {
+		args := scaleXYBArgs{x: &x[0], y: &y[0], b: &b[0], n: int64(n)}
+		unscaleXYBPlanesSIMD(&args)
+		return
 	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := (w * n / nw) &^ 7
+		e := ((w + 1) * n / nw) &^ 7
+		if w == nw-1 {
+			e = n
+		}
+		args := scaleXYBArgs{x: &x[s], y: &y[s], b: &b[s], n: int64(e - s)}
+		go func(a scaleXYBArgs) {
+			unscaleXYBPlanesSIMD(&a)
+			wg.Done()
+		}(args)
+	}
+	args := scaleXYBArgs{x: &x[0], y: &y[0], b: &b[0], n: int64((n / nw) &^ 7)}
+	unscaleXYBPlanesSIMD(&args)
+	wg.Wait()
 }
 
 // finalizeICCHeader 填充符合ICC.1:2022规范的创建日期并按标准计算写入Profile ID MD5校验值
@@ -2982,12 +3014,12 @@ func applyTransferOETF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 	applyTransferOETFPlane(bPlane, ce, it)
 }
 
-// xybToLinearSRGB 使用SIMD与多核分片将XYB三通道平面经Opsin逆矩阵就地转换为线性sRGB平面
-// 入参: xPlane 输入X及输出R平面, yPlane 输入Y及输出G平面, bPlane 输入B及输出B平面, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）
-func xybToLinearSRGB(xPlane, yPlane, bPlane []float32, oim OpsinInverseMatrix, intensityTarget float32) {
-	n := len(xPlane)
-	if n == 0 {
-		return
+// prepareXYBRowArgs 预计算XYB转线性sRGB SIMD内核所需的立方根偏置与缩放逆矩阵参数
+// 入参: oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）
+// 返回: xybRowArgs 预计算完成的SIMD行参数
+func prepareXYBRowArgs(oim OpsinInverseMatrix, intensityTarget float32) xybRowArgs {
+	if oim == (OpsinInverseMatrix{}) {
+		oim = defaultOpsinInverseMatrix
 	}
 	it := float64(intensityTarget)
 	if it <= 0 {
@@ -3005,6 +3037,17 @@ func xybToLinearSRGB(xPlane, yPlane, bPlane []float32, oim OpsinInverseMatrix, i
 	for i := range 9 {
 		base.mat[i] = float32(float64(oim.Matrix[i]) * itScale)
 	}
+	return base
+}
+
+// xybToLinearSRGB 使用SIMD与多核分片将XYB三通道平面经Opsin逆矩阵就地转换为线性sRGB平面
+// 入参: xPlane 输入X及输出R平面, yPlane 输入Y及输出G平面, bPlane 输入B及输出B平面, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）
+func xybToLinearSRGB(xPlane, yPlane, bPlane []float32, oim OpsinInverseMatrix, intensityTarget float32) {
+	n := len(xPlane)
+	if n == 0 {
+		return
+	}
+	base := prepareXYBRowArgs(oim, intensityTarget)
 	nw := runtime.GOMAXPROCS(0)
 	if nw <= 1 || n < 65536 {
 		base.x = &xPlane[0]
@@ -3020,8 +3063,11 @@ func xybToLinearSRGB(xPlane, yPlane, bPlane []float32, oim OpsinInverseMatrix, i
 	var wg sync.WaitGroup
 	wg.Add(nw - 1)
 	for w := 1; w < nw; w++ {
-		s := w * n / nw
-		e := (w + 1) * n / nw
+		s := (w * n / nw) &^ 7
+		e := ((w + 1) * n / nw) &^ 7
+		if w == nw-1 {
+			e = n
+		}
 		args := base
 		args.x = &xPlane[s]
 		args.y = &yPlane[s]
@@ -3035,8 +3081,74 @@ func xybToLinearSRGB(xPlane, yPlane, bPlane []float32, oim OpsinInverseMatrix, i
 	base.x = &xPlane[0]
 	base.y = &yPlane[0]
 	base.b = &bPlane[0]
-	base.n = int64(n / nw)
+	base.n = int64((n / nw) &^ 7)
 	xybToLinearSRGBSIMD(&base)
+	wg.Wait()
+}
+
+// xybToSRGBRangeFused 在L1缓存窗口内对切片区间单趟融合执行XYB转线性sRGB、可选灰度合并与sRGB光电传递函数
+// 入参: xPlane 输入X及输出R或灰度切片, yPlane 输入Y及输出G切片, bPlane 输入B及输出B切片, toGray 是否合并为灰度, base 预计算的XYB行参数
+func xybToSRGBRangeFused(xPlane, yPlane, bPlane []float32, toGray bool, base xybRowArgs) {
+	const chunk = 2048
+	n := len(xPlane)
+	for off := 0; off < n; off += chunk {
+		cnt := min(chunk, n-off)
+		a := base
+		a.x = &xPlane[off]
+		a.y = &yPlane[off]
+		a.b = &bPlane[off]
+		a.n = int64(cnt)
+		xybToLinearSRGBSIMD(&a)
+		if toGray {
+			xs := xPlane[off : off+cnt]
+			ys := yPlane[off : off+cnt]
+			bs := bPlane[off : off+cnt]
+			for i := range cnt {
+				xs[i] = float32(0.21263900587151036*float64(xs[i]) + 0.71516867876775593*float64(ys[i]) + 0.07219231536073371*float64(bs[i]))
+			}
+			sa := srgbSliceArgs{plane: &xPlane[off], n: int64(cnt)}
+			srgbOETFSliceSIMD(&sa)
+			continue
+		}
+		sa0 := srgbSliceArgs{plane: &xPlane[off], n: int64(cnt)}
+		srgbOETFSliceSIMD(&sa0)
+		sa1 := srgbSliceArgs{plane: &yPlane[off], n: int64(cnt)}
+		srgbOETFSliceSIMD(&sa1)
+		sa2 := srgbSliceArgs{plane: &bPlane[off], n: int64(cnt)}
+		srgbOETFSliceSIMD(&sa2)
+	}
+}
+
+// xybToSRGBPlanesFused 使用多核L1分块单趟融合将XYB平面就地转换为sRGB（或灰度sRGB）平面
+// 入参: xPlane 输入X及输出R或灰度平面, yPlane 输入Y及输出G平面, bPlane 输入B及输出B平面, toGray 是否合并为灰度输出, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）
+func xybToSRGBPlanesFused(xPlane, yPlane, bPlane []float32, toGray bool, oim OpsinInverseMatrix, intensityTarget float32) {
+	n := len(xPlane)
+	if n == 0 || len(yPlane) < n || len(bPlane) < n {
+		return
+	}
+	base := prepareXYBRowArgs(oim, intensityTarget)
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 {
+		xybToSRGBRangeFused(xPlane, yPlane, bPlane, toGray, base)
+		return
+	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := (w * n / nw) &^ 7
+		e := ((w + 1) * n / nw) &^ 7
+		if w == nw-1 {
+			e = n
+		}
+		go func(xs, ys, bs []float32) {
+			xybToSRGBRangeFused(xs, ys, bs, toGray, base)
+			wg.Done()
+		}(xPlane[s:e], yPlane[s:e], bPlane[s:e])
+	}
+	xybToSRGBRangeFused(xPlane[:(n/nw)&^7], yPlane[:(n/nw)&^7], bPlane[:(n/nw)&^7], toGray, base)
 	wg.Wait()
 }
 
@@ -4350,4 +4462,41 @@ func applyOrientationPlane[T any](src []T, w, h int, ori Orientation) ([]T, int,
 	applyOrientationStrip(src, dst, w, h, dstW, 0, h/nw, ori)
 	wg.Wait()
 	return dst, dstW, dstH
+}
+
+// applyOrientationPlanePooled 按EXIF方向将浮点平面分块多核变换至分桶对象池缓冲以消除临时旋转堆分配
+// 入参: src 源浮点通道平面, w 源平面宽度, h 源平面高度, ori 目标方向枚举
+// 返回: []float32 变换后的浮点平面, int 变换后宽度, int 变换后高度, *float32Buf 对应的池化缓冲句柄（未旋转时为nil）
+func applyOrientationPlanePooled(src []float32, w, h int, ori Orientation) ([]float32, int, int, *float32Buf) {
+	if ori <= OrientationIdentity || ori > OrientationRotate90CCW || w <= 0 || h <= 0 || len(src) < w*h {
+		return src, w, h, nil
+	}
+	dstW, dstH := w, h
+	if ori >= OrientationTranspose {
+		dstW, dstH = h, w
+	}
+	buf := getFilterBuf(dstW * dstH)
+	dst := buf.data
+	n := w * h
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 || h < 64 {
+		applyOrientationStrip(src, dst, w, h, dstW, 0, h, ori)
+		return dst, dstW, dstH, buf
+	}
+	if maxW := h / 32; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for i := 1; i < nw; i++ {
+		y0 := i * h / nw
+		y1 := (i + 1) * h / nw
+		go func(sy, ey int) {
+			applyOrientationStrip(src, dst, w, h, dstW, sy, ey, ori)
+			wg.Done()
+		}(y0, y1)
+	}
+	applyOrientationStrip(src, dst, w, h, dstW, 0, h/nw, ori)
+	wg.Wait()
+	return dst, dstW, dstH, buf
 }

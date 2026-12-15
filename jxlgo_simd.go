@@ -68,6 +68,30 @@ var (
 		math.Float32bits(float32(1.0 / 1.055)),
 		math.Float32bits(2.4),
 	}
+	packFloatF64Consts = [5]float64{
+		0.0,
+		1.0,
+		255.0,
+		65535.0,
+		0.5,
+	}
+	packU8AlphaConsts  = [4]uint32{255, 255, 255, 255}
+	packU16AlphaConsts = [4]uint32{65535, 65535, 65535, 65535}
+	packBSwap16Mask    = [32]byte{
+		1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14,
+		1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14,
+	}
+	scaledXYBSIMDConsts = [8]float64{
+		scaledXYBOffX,
+		scaledXYBMulX,
+		scaledXYBMulY,
+		scaledXYBOffB,
+		scaledXYBMulB,
+		invScaledXYBMulX,
+		invScaledXYBMulY,
+		invScaledXYBMulB,
+	}
+	upsample2xConsts = [2]float32{0.25, 0.75}
 )
 
 // gaborishRowArgs 封装Gaborish单行SIMD计算所需的行指针、长度与卷积权重
@@ -221,6 +245,65 @@ type ycbcrRowArgs struct {
 type srgbSliceArgs struct {
 	plane *float32
 	n     int64
+}
+
+// packFloat32RowArgs 封装浮点平面按行打包量化为8位或16位交错像素缓冲的参数
+type packFloat32RowArgs struct {
+	r      *float32
+	g      *float32
+	b      *float32
+	a      *float32
+	dst    *byte
+	n      int64
+	premul int64
+}
+
+// scaleXYBArgs 封装ScaledXYB正向与反向SIMD缩放参数
+type scaleXYBArgs struct {
+	x *float32
+	y *float32
+	b *float32
+	n int64
+}
+
+// upsampleH2xRowArgs 封装水平2倍双抽头上采样中段行SIMD参数
+type upsampleH2xRowArgs struct {
+	src *float32
+	dst *float32
+	n   int64
+}
+
+// upsampleV2xRowArgs 封装垂直2倍双抽头上采样双行输出SIMD参数
+type upsampleV2xRowArgs struct {
+	rA *float32
+	rB *float32
+	rC *float32
+	d0 *float32
+	d1 *float32
+	n  int64
+}
+
+// inverseRCTArgs 封装Modular可逆颜色逆变换SIMD参数
+type inverseRCTArgs struct {
+	c0  *int32
+	c1  *int32
+	c2  *int32
+	o0  *int32
+	o1  *int32
+	o2  *int32
+	n   int64
+	typ int64
+}
+
+// vertISqueezeRowArgs 封装Modular垂直逆Squeeze单行SIMD参数
+type vertISqueezeRowArgs struct {
+	r1     *int32
+	r2     *int32
+	r1Next *int32
+	roTop  *int32
+	ro0    *int32
+	ro1    *int32
+	n      int64
 }
 
 // buildIDCTConstF64 静态构建双精度SIMD IDCT旋转与Lee余弦倒数常量表
@@ -923,4 +1006,414 @@ func srgbEOTFSliceGo(args *srgbSliceArgs) {
 		return
 	}
 	srgbToLinearRange(unsafe.Slice(args.plane, n), getSRGBEOTFTable())
+}
+
+// idct1D4F32 执行单精度4点归一化一维DCT-III逆变换
+// 入参: in 长度为4的输入频率系数切片, out 长度为4的输出空间样本切片
+func idct1D4F32(in, out []float32) {
+	c := &idctSIMDConstF32.base
+	x0, x1, x2, x3 := in[0], in[1], in[2], in[3]
+	e0 := x0 + x2
+	e1 := x0 - x2
+	o0 := c[3]*x1 + c[4]*x3
+	o1 := c[4]*x1 - c[3]*x3
+	out[0] = e0 + o0
+	out[3] = e0 - o0
+	out[1] = e1 + o1
+	out[2] = e1 - o1
+}
+
+// idctCol4F32Go 纯Go参考实现，对单精度矩阵执行4行逐列IDCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func idctCol4F32Go(args *idctColF32Args) {
+	stride := int(args.strideBytes >> 2)
+	cols := int(args.cols)
+	if cols <= 0 {
+		return
+	}
+	src := unsafe.Slice(args.src, 4*stride)
+	dst := unsafe.Slice(args.dst, 4*stride)
+	var col, out [4]float32
+	for c := range cols {
+		col[0] = src[c]
+		col[1] = src[stride+c]
+		col[2] = src[2*stride+c]
+		col[3] = src[3*stride+c]
+		idct1D4F32(col[:], out[:])
+		dst[c] = out[0]
+		dst[stride+c] = out[1]
+		dst[2*stride+c] = out[2]
+		dst[3*stride+c] = out[3]
+	}
+}
+
+// idctCol8F32Go 纯Go参考实现，对单精度矩阵执行8行逐列IDCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func idctCol8F32Go(args *idctColF32Args) {
+	stride := int(args.strideBytes >> 2)
+	cols := int(args.cols)
+	if cols <= 0 {
+		return
+	}
+	src := unsafe.Slice(args.src, 8*stride)
+	dst := unsafe.Slice(args.dst, 8*stride)
+	var col, out [8]float32
+	for c := range cols {
+		for r := range 8 {
+			col[r] = src[r*stride+c]
+		}
+		idct1D8F32(col[:], out[:])
+		for r := range 8 {
+			dst[r*stride+c] = out[r]
+		}
+	}
+}
+
+// packFloat32ToNRGBA8Go 纯Go参考实现，将单精度RGB(A)行精确量化打包为8位NRGBA字节行
+// 入参: args 源通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToNRGBA8Go(args *packFloat32RowArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	rp := unsafe.Slice(args.r, n)
+	gp := unsafe.Slice(args.g, n)
+	bp := unsafe.Slice(args.b, n)
+	dst := unsafe.Slice(args.dst, n*4)
+	_ = rp[n-1]
+	_ = gp[n-1]
+	_ = bp[n-1]
+	_ = dst[n*4-1]
+	if args.a != nil {
+		ap := unsafe.Slice(args.a, n)
+		_ = ap[n-1]
+		for x := range n {
+			o := x * 4
+			dst[o] = floatToUint8(rp[x])
+			dst[o+1] = floatToUint8(gp[x])
+			dst[o+2] = floatToUint8(bp[x])
+			dst[o+3] = floatToUint8(ap[x])
+		}
+		return
+	}
+	for x := range n {
+		o := x * 4
+		dst[o] = floatToUint8(rp[x])
+		dst[o+1] = floatToUint8(gp[x])
+		dst[o+2] = floatToUint8(bp[x])
+		dst[o+3] = 255
+	}
+}
+
+// packFloat32ToRGBA8Go 纯Go参考实现，将单精度预乘RGBA行精确量化并钳制打包为8位RGBA字节行
+// 入参: args 源通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToRGBA8Go(args *packFloat32RowArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	rp := unsafe.Slice(args.r, n)
+	gp := unsafe.Slice(args.g, n)
+	bp := unsafe.Slice(args.b, n)
+	ap := unsafe.Slice(args.a, n)
+	dst := unsafe.Slice(args.dst, n*4)
+	_ = rp[n-1]
+	_ = gp[n-1]
+	_ = bp[n-1]
+	_ = ap[n-1]
+	_ = dst[n*4-1]
+	for x := range n {
+		o := x * 4
+		av := floatToUint8(ap[x])
+		dst[o] = min(floatToUint8(rp[x]), av)
+		dst[o+1] = min(floatToUint8(gp[x]), av)
+		dst[o+2] = min(floatToUint8(bp[x]), av)
+		dst[o+3] = av
+	}
+}
+
+// packFloat32ToGray8Go 纯Go参考实现，将单精度灰度行精确量化打包为8位Gray字节行
+// 入参: args 源通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToGray8Go(args *packFloat32RowArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	yp := unsafe.Slice(args.r, n)
+	dst := unsafe.Slice(args.dst, n)
+	_ = yp[n-1]
+	_ = dst[n-1]
+	for x := range n {
+		dst[x] = floatToUint8(yp[x])
+	}
+}
+
+// packFloat32ToNRGBA64Go 纯Go参考实现，将单精度RGB(A)行精确量化打包为大端16位NRGBA64或RGBA64字节行
+// 入参: args 源通道指针、目标字节指针、像素数与预乘标志参数结构体
+func packFloat32ToNRGBA64Go(args *packFloat32RowArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	rp := unsafe.Slice(args.r, n)
+	gp := unsafe.Slice(args.g, n)
+	bp := unsafe.Slice(args.b, n)
+	dst := unsafe.Slice(args.dst, n*8)
+	_ = rp[n-1]
+	_ = gp[n-1]
+	_ = bp[n-1]
+	_ = dst[n*8-1]
+	if args.premul != 0 && args.a != nil {
+		ap := unsafe.Slice(args.a, n)
+		_ = ap[n-1]
+		for x := range n {
+			av := floatToUint16(ap[x])
+			rv := min(floatToUint16(rp[x]), av)
+			gv := min(floatToUint16(gp[x]), av)
+			bv := min(floatToUint16(bp[x]), av)
+			o := x * 8
+			dst[o] = byte(rv >> 8)
+			dst[o+1] = byte(rv)
+			dst[o+2] = byte(gv >> 8)
+			dst[o+3] = byte(gv)
+			dst[o+4] = byte(bv >> 8)
+			dst[o+5] = byte(bv)
+			dst[o+6] = byte(av >> 8)
+			dst[o+7] = byte(av)
+		}
+		return
+	}
+	if args.a != nil {
+		ap := unsafe.Slice(args.a, n)
+		_ = ap[n-1]
+		for x := range n {
+			rv := floatToUint16(rp[x])
+			gv := floatToUint16(gp[x])
+			bv := floatToUint16(bp[x])
+			av := floatToUint16(ap[x])
+			o := x * 8
+			dst[o] = byte(rv >> 8)
+			dst[o+1] = byte(rv)
+			dst[o+2] = byte(gv >> 8)
+			dst[o+3] = byte(gv)
+			dst[o+4] = byte(bv >> 8)
+			dst[o+5] = byte(bv)
+			dst[o+6] = byte(av >> 8)
+			dst[o+7] = byte(av)
+		}
+		return
+	}
+	for x := range n {
+		rv := floatToUint16(rp[x])
+		gv := floatToUint16(gp[x])
+		bv := floatToUint16(bp[x])
+		o := x * 8
+		dst[o] = byte(rv >> 8)
+		dst[o+1] = byte(rv)
+		dst[o+2] = byte(gv >> 8)
+		dst[o+3] = byte(gv)
+		dst[o+4] = byte(bv >> 8)
+		dst[o+5] = byte(bv)
+		dst[o+6] = 0xff
+		dst[o+7] = 0xff
+	}
+}
+
+// scaleXYBPlanesGo 纯Go参考实现，按双精度精确公式就地执行XYB到ScaledXYB缩放
+// 入参: args 三通道切片指针与长度参数结构体
+func scaleXYBPlanesGo(args *scaleXYBArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	xp := unsafe.Slice(args.x, n)
+	yp := unsafe.Slice(args.y, n)
+	bp := unsafe.Slice(args.b, n)
+	_ = xp[n-1]
+	_ = yp[n-1]
+	_ = bp[n-1]
+	for i := range n {
+		xv := float64(xp[i])
+		yv := float64(yp[i])
+		bv := float64(bp[i])
+		xp[i] = float32((xv + scaledXYBOffX) * scaledXYBMulX)
+		yp[i] = float32((yv + scaledXYBOffY) * scaledXYBMulY)
+		bp[i] = float32((bv - yv + scaledXYBOffB) * scaledXYBMulB)
+	}
+}
+
+// unscaleXYBPlanesGo 纯Go参考实现，按双精度精确公式就地执行ScaledXYB到XYB反缩放
+// 入参: args 三通道切片指针与长度参数结构体
+func unscaleXYBPlanesGo(args *scaleXYBArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	xp := unsafe.Slice(args.x, n)
+	yp := unsafe.Slice(args.y, n)
+	bp := unsafe.Slice(args.b, n)
+	_ = xp[n-1]
+	_ = yp[n-1]
+	_ = bp[n-1]
+	for i := range n {
+		xv := float64(xp[i])*invScaledXYBMulX - scaledXYBOffX
+		yv := float64(yp[i])*invScaledXYBMulY - scaledXYBOffY
+		bv := float64(bp[i])*invScaledXYBMulB - scaledXYBOffB + yv
+		xp[i] = float32(xv)
+		yp[i] = float32(yv)
+		bp[i] = float32(bv)
+	}
+}
+
+// upsampleH2xRowGo 纯Go参考实现，对单行中段像素执行0.25/0.75双抽头水平2倍上采样
+// 入参: args 源中段指针、目标指针与中段源像素数参数结构体
+func upsampleH2xRowGo(args *upsampleH2xRowArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	src := unsafe.Slice((*float32)(unsafe.Add(unsafe.Pointer(args.src), -4)), n+2)
+	dst := unsafe.Slice(args.dst, n*2)
+	_ = src[n+1]
+	_ = dst[n*2-1]
+	for i := range n {
+		a := src[i]
+		b := src[i+1]
+		c := src[i+2]
+		dst[i*2] = 0.25*a + 0.75*b
+		dst[i*2+1] = 0.75*b + 0.25*c
+	}
+}
+
+// upsampleV2xRowGo 纯Go参考实现，对三行输入执行0.25/0.75双抽头垂直2倍上采样并写出双行
+// 入参: args 上中下三源行指针、目标双行指针与宽度参数结构体
+func upsampleV2xRowGo(args *upsampleV2xRowArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	rA := unsafe.Slice(args.rA, n)
+	rB := unsafe.Slice(args.rB, n)
+	rC := unsafe.Slice(args.rC, n)
+	_ = rA[n-1]
+	_ = rB[n-1]
+	_ = rC[n-1]
+	if args.d0 != nil && args.d1 != nil {
+		d0 := unsafe.Slice(args.d0, n)
+		d1 := unsafe.Slice(args.d1, n)
+		_ = d0[n-1]
+		_ = d1[n-1]
+		for x := range n {
+			b := rB[x]
+			d0[x] = 0.25*rA[x] + 0.75*b
+			d1[x] = 0.75*b + 0.25*rC[x]
+		}
+		return
+	}
+	if args.d0 != nil {
+		d0 := unsafe.Slice(args.d0, n)
+		_ = d0[n-1]
+		for x := range n {
+			d0[x] = 0.25*rA[x] + 0.75*rB[x]
+		}
+		return
+	}
+	if args.d1 != nil {
+		d1 := unsafe.Slice(args.d1, n)
+		_ = d1[n-1]
+		for x := range n {
+			d1[x] = 0.75*rB[x] + 0.25*rC[x]
+		}
+	}
+}
+
+// inverseRCTGo 纯Go参考实现，执行无溢出精确Modular可逆颜色逆变换与通道置换
+// 入参: args 输入三通道、输出三通道、像素数与变换类型参数结构体
+func inverseRCTGo(args *inverseRCTArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	c0 := unsafe.Slice(args.c0, n)
+	c1 := unsafe.Slice(args.c1, n)
+	c2 := unsafe.Slice(args.c2, n)
+	o0 := unsafe.Slice(args.o0, n)
+	o1 := unsafe.Slice(args.o1, n)
+	o2 := unsafe.Slice(args.o2, n)
+	_ = c0[n-1]
+	_ = c1[n-1]
+	_ = c2[n-1]
+	_ = o0[n-1]
+	_ = o1[n-1]
+	_ = o2[n-1]
+	switch args.typ {
+	case 0:
+		for i := range n {
+			a, b, c := c0[i], c1[i], c2[i]
+			o0[i], o1[i], o2[i] = a, b, c
+		}
+	case 1:
+		for i := range n {
+			a, b, c := c0[i], c1[i], c2[i]
+			o0[i], o1[i], o2[i] = a, b, c+a
+		}
+	case 2:
+		for i := range n {
+			a, b, c := c0[i], c1[i], c2[i]
+			o0[i], o1[i], o2[i] = a, b+a, c
+		}
+	case 3:
+		for i := range n {
+			a, b, c := c0[i], c1[i], c2[i]
+			o0[i], o1[i], o2[i] = a, b+a, c+a
+		}
+	case 4:
+		for i := range n {
+			a, b, c := c0[i], c1[i], c2[i]
+			avg := (a & c) + ((a ^ c) >> 1)
+			o0[i], o1[i], o2[i] = a, b+avg, c
+		}
+	case 5:
+		for i := range n {
+			a, b, c := c0[i], c1[i], c2[i]
+			o0[i], o1[i], o2[i] = a, b+a+(c>>1), c+a
+		}
+	case 6:
+		for i := range n {
+			a, b, c := c0[i], c1[i], c2[i]
+			tmp := a - (c >> 1)
+			e := c + tmp
+			f := tmp - (b >> 1)
+			d := f + b
+			o0[i], o1[i], o2[i] = d, e, f
+		}
+	}
+}
+
+// vertISqueezeRowGo 纯Go参考实现，对单行执行垂直逆Squeeze趋势预测与双行重建
+// 入参: args 均值行、残差行、下均值行、上重建行、双目标行指针与宽度参数结构体
+func vertISqueezeRowGo(args *vertISqueezeRowArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	r1 := unsafe.Slice(args.r1, n)
+	r2 := unsafe.Slice(args.r2, n)
+	r1Next := unsafe.Slice(args.r1Next, n)
+	roTop := unsafe.Slice(args.roTop, n)
+	ro0 := unsafe.Slice(args.ro0, n)
+	ro1 := unsafe.Slice(args.ro1, n)
+	_ = r1[n-1]
+	_ = r2[n-1]
+	_ = r1Next[n-1]
+	_ = roTop[n-1]
+	_ = ro0[n-1]
+	_ = ro1[n-1]
+	for x := range n {
+		avg := int64(r1[x])
+		diff := int64(r2[x]) + squeezeTendency(int64(roTop[x]), avg, int64(r1Next[x]))
+		first := avg + diff/2
+		ro0[x] = int32(first)
+		ro1[x] = int32(first - diff)
+	}
 }

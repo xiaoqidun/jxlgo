@@ -105,3 +105,75 @@ func srgbOETFSliceSIMD(args *srgbSliceArgs) {
 func srgbEOTFSliceSIMD(args *srgbSliceArgs) {
 	srgbEOTFSliceGo(args)
 }
+
+// idctCol4F32SIMD 回退至纯Go标量单精度4行逐列IDCT实现
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func idctCol4F32SIMD(args *idctColF32Args) {
+	idctCol4F32Go(args)
+}
+
+// idctCol8F32SIMD 回退至纯Go标量单精度8行逐列IDCT实现
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func idctCol8F32SIMD(args *idctColF32Args) {
+	idctCol8F32Go(args)
+}
+
+// packFloat32ToNRGBA8SIMD 回退至纯Go标量单精度RGB(A)到NRGBA8行打包实现
+// 入参: args 源通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToNRGBA8SIMD(args *packFloat32RowArgs) {
+	packFloat32ToNRGBA8Go(args)
+}
+
+// packFloat32ToRGBA8SIMD 回退至纯Go标量单精度预乘RGBA到RGBA8行打包实现
+// 入参: args 源通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToRGBA8SIMD(args *packFloat32RowArgs) {
+	packFloat32ToRGBA8Go(args)
+}
+
+// packFloat32ToGray8SIMD 回退至纯Go标量单精度灰度到Gray8行打包实现
+// 入参: args 源通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToGray8SIMD(args *packFloat32RowArgs) {
+	packFloat32ToGray8Go(args)
+}
+
+// packFloat32ToNRGBA64SIMD 回退至纯Go标量单精度RGB(A)到大端NRGBA64或RGBA64行打包实现
+// 入参: args 源通道指针、目标字节指针、像素数与预乘标志参数结构体
+func packFloat32ToNRGBA64SIMD(args *packFloat32RowArgs) {
+	packFloat32ToNRGBA64Go(args)
+}
+
+// scaleXYBPlanesSIMD 回退至纯Go标量XYB到ScaledXYB缩放实现
+// 入参: args 三通道切片指针与长度参数结构体
+func scaleXYBPlanesSIMD(args *scaleXYBArgs) {
+	scaleXYBPlanesGo(args)
+}
+
+// unscaleXYBPlanesSIMD 回退至纯Go标量ScaledXYB到XYB反缩放实现
+// 入参: args 三通道切片指针与长度参数结构体
+func unscaleXYBPlanesSIMD(args *scaleXYBArgs) {
+	unscaleXYBPlanesGo(args)
+}
+
+// upsampleH2xRowSIMD 回退至纯Go标量单行中段水平2倍上采样实现
+// 入参: args 源中段指针、目标指针与源像素数参数结构体
+func upsampleH2xRowSIMD(args *upsampleH2xRowArgs) {
+	upsampleH2xRowGo(args)
+}
+
+// upsampleV2xRowSIMD 回退至纯Go标量垂直2倍双行上采样实现
+// 入参: args 上中下三源行指针、目标双行指针与宽度参数结构体
+func upsampleV2xRowSIMD(args *upsampleV2xRowArgs) {
+	upsampleV2xRowGo(args)
+}
+
+// inverseRCTSIMD 回退至纯Go标量Modular可逆颜色逆变换实现
+// 入参: args 输入三通道、输出三通道、像素数与变换类型参数结构体
+func inverseRCTSIMD(args *inverseRCTArgs) {
+	inverseRCTGo(args)
+}
+
+// vertISqueezeRowSIMD 回退至纯Go标量垂直逆Squeeze单行重建实现
+// 入参: args 均值行、残差行、下均值行、上重建行、双目标行指针与宽度参数结构体
+func vertISqueezeRowSIMD(args *vertISqueezeRowArgs) {
+	vertISqueezeRowGo(args)
+}

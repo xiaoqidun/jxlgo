@@ -637,6 +637,7 @@ func (d *Decoder) DecodeInto(ctx context.Context, dst *PixelBuffer) error {
 // 入参: ctx 用于取消控制的Context
 // 返回: image.Image 标准库图像对象, error 解码错误
 func (d *Decoder) DecodeImage(ctx context.Context) (image.Image, error) {
+	ctx = normalizeContext(ctx)
 	if d == nil {
 		return nil, ErrClosed
 	}
@@ -645,14 +646,23 @@ func (d *Decoder) DecodeImage(ctx context.Context) (image.Image, error) {
 		d.mu.Unlock()
 		return nil, ErrClosed
 	}
+	pc := d.container
 	hdr := d.header
 	opts := d.opts
+	start := d.framesStart
 	d.mu.Unlock()
-	r, err := d.Decode(ctx)
+	if !opts.Crop.Empty() {
+		r, err := d.Decode(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return rasterToImage(r, hdr, opts, true), nil
+	}
+	cs, err := ensureCodestream(ctx, pc, opts.Limits)
 	if err != nil {
 		return nil, err
 	}
-	return rasterToImage(r, hdr, opts, true), nil
+	return decodeFirstFrameImage(ctx, cs[start:], hdr, pc.level, opts)
 }
 
 // DecodeFrame 按可见帧序号解码指定单帧，若容器含jxli帧索引盒则从最近关键帧偏移快速跳转
@@ -2622,6 +2632,123 @@ func decodeSingleFrame(
 	return decodeSingleFrameWithSource(ctx, payload, nil, 0, fh, toc, numGroups, numLFGroups, numSections, hdr, st, opts, roi, outROI)
 }
 
+// decodeFirstFrameImage 解码首个可见帧并优先通过单趟融合流水线直接输出标准库image.Image，避免多余整帧内存分配
+// 入参: ctx 用于取消控制的Context, data 帧起始处码流字节切片, hdr 码流头配置, level 码流档次, opts 解码选项
+// 返回: image.Image 首个可见帧图像, error 解码错误
+func decodeFirstFrameImage(ctx context.Context, data []byte, hdr *codestreamHeader, level uint8, opts DecodeOptions) (image.Image, error) {
+	if level == 0 {
+		level = 5
+	}
+	br := newBitReader(data)
+	var initInvis uint64
+	if hdr.havePreview {
+		truncated, err := skipPreviewFrame(br, hdr, level, opts)
+		if err != nil {
+			return nil, err
+		}
+		if truncated {
+			return nil, formatErr("decoder", "codestream produced no visible frames")
+		}
+		initInvis = 1
+	}
+	st := decodeSessionState{
+		invisFrameIdx: initInvis,
+		strictLevel:   level,
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		fh, err := readFrameHeader(br, hdr, false)
+		if err != nil {
+			return nil, err
+		}
+		if opts.StrictLevel {
+			if err := validateStrictFrameLevel(hdr, fh, st.strictLevel, &st.invisPixels); err != nil {
+				return nil, err
+			}
+		}
+		numGroups, numLFGroups, numSections, err := checkFrameLimits(opts.Limits, hdr, fh)
+		if err != nil {
+			return nil, err
+		}
+		toc, err := readFrameTOCEx(br, numSections, opts.AllowPartialFiles)
+		if err != nil {
+			return nil, err
+		}
+		var payload []byte
+		avail := len(br.data) - br.byteOffset()
+		if opts.AllowPartialFiles && uint64(avail) < toc.totalLen {
+			if opts.Warning != nil {
+				opts.Warning(Diagnostic{Offset: int64(br.byteOffset()), Message: "truncated frame payload, decoding available partial sections"})
+			}
+			payload, err = br.readBytesAligned(max(0, avail))
+		} else {
+			payload, err = br.readBytesAligned(int(toc.totalLen))
+		}
+		if err != nil {
+			return nil, err
+		}
+		partialAtEnd := opts.AllowPartialFiles && br.remainingBits() <= 0
+		decodeFH := fh
+		if partialAtEnd && fh.normalFrame && !fh.isLast && fh.duration == 0 {
+			cp := *fh
+			cp.isLast = true
+			decodeFH = &cp
+		}
+		isNormVisible := decodeFH.normalFrame && (decodeFH.duration > 0 || decodeFH.isLast)
+		if isNormVisible {
+			st.visFrameIdx++
+			st.invisFrameIdx = 0
+		} else {
+			st.invisFrameIdx++
+		}
+		shouldEmit := decodeFH.normalFrame && (opts.Uncoalesced || decodeFH.duration > 0 || decodeFH.isLast)
+		var directImg image.Image
+		var directPtr *image.Image
+		if shouldEmit {
+			directPtr = &directImg
+		}
+		raster, err := decodeSingleFrameCore(ctx, payload, nil, 0, decodeFH, toc, numGroups, numLFGroups, numSections, hdr, &st, opts, nil, nil, directPtr)
+		if err != nil {
+			return nil, err
+		}
+		if shouldEmit {
+			if directImg != nil {
+				return directImg, nil
+			}
+			if raster != nil {
+				return rasterToImage(raster, hdr, opts, true), nil
+			}
+		}
+		if fh.isLast || partialAtEnd {
+			break
+		}
+	}
+	return nil, formatErr("decoder", "codestream produced no visible frames")
+}
+
+// releaseUnescapedPoolBufs 仅将未被保留平面引用的池化临时浮点缓冲安全归还分桶对象池
+// 入参: poolBufs 本帧借出的临时浮点缓冲列表, keep 需要逃逸返回给外部调用方的平面切片列表
+func releaseUnescapedPoolBufs(poolBufs []*float32Buf, keep [][]float32) {
+	for _, b := range poolBufs {
+		if b == nil || len(b.data) == 0 {
+			continue
+		}
+		ptr := &b.data[0]
+		escaped := false
+		for _, p := range keep {
+			if len(p) > 0 && &p[0] == ptr {
+				escaped = true
+				break
+			}
+		}
+		if !escaped {
+			putFilterBuf(b)
+		}
+	}
+}
+
 // decodeSingleFrameWithSource 解码单个JXL帧的VarDCT或Modular载荷，支持内存切片或基于codestreamSource的稀疏分段按需读取
 // 入参: ctx 用于取消控制的Context, payload 连续帧载荷切片（稀疏模式为nil）, src 可选稀疏码流源, payloadOff 帧载荷在src中的起始偏移, fh 帧头配置, toc 帧TOC目录, numGroups 分组总数, numLFGroups LF分组总数, numSections TOC分段总数, hdr 码流头配置, st 多帧解码会话状态, opts 解码选项, roi 可选原始编码坐标系裁剪区域, outROI 可选输出坐标系裁剪区域
 // 返回: *Raster 可见帧解码生成的光栅图像（不可见帧或参考帧返回nil）, error 解码或格式错误
@@ -2639,6 +2766,36 @@ func decodeSingleFrameWithSource(
 	roi *image.Rectangle,
 	outROI *image.Rectangle,
 ) (*Raster, error) {
+	return decodeSingleFrameCore(ctx, payload, src, payloadOff, fh, toc, numGroups, numLFGroups, numSections, hdr, st, opts, roi, outROI, nil)
+}
+
+// decodeSingleFrameCore 解码单个JXL帧并管理临时VarDCT浮点平面池化回收，支持在满足条件时单趟融合直出image.Image
+// 入参: ctx 用于取消控制的Context, payload 连续帧载荷切片（稀疏模式为nil）, src 可选稀疏码流源, payloadOff 帧载荷在src中的起始偏移, fh 帧头配置, toc 帧TOC目录, numGroups 分组总数, numLFGroups LF分组总数, numSections TOC分段总数, hdr 码流头配置, st 多帧解码会话状态, opts 解码选项, roi 可选原始编码坐标系裁剪区域, outROI 可选输出坐标系裁剪区域, directImg 可选单趟直出图像接收指针
+// 返回: res 可见帧解码生成的光栅图像, err 解码或格式错误
+func decodeSingleFrameCore(
+	ctx context.Context,
+	payload []byte,
+	src *codestreamSource,
+	payloadOff int64,
+	fh *frameHeader,
+	toc *frameTOC,
+	numGroups, numLFGroups, numSections int,
+	hdr *codestreamHeader,
+	st *decodeSessionState,
+	opts DecodeOptions,
+	roi *image.Rectangle,
+	outROI *image.Rectangle,
+	directImg *image.Image,
+) (outRes *Raster, outErr error) {
+	var poolBufs [10]*float32Buf
+	poolCnt := 0
+	defer func() {
+		var keep [][]float32
+		if outRes != nil {
+			keep = outRes.Planes
+		}
+		releaseUnescapedPoolBufs(poolBufs[:poolCnt], keep)
+	}()
 	codedW, codedH := fh.codedSize()
 	payloadLen := uint64(len(payload))
 	if payload == nil && src != nil {
@@ -3184,19 +3341,65 @@ func decodeSingleFrameWithSource(
 		}
 		return res, nil
 	}
+	allTempColor := false
+	var vdPoolMask [3]bool
+	if fh.lfLevel == 0 {
+		isFrameVisible := fh.normalFrame && (opts.Uncoalesced || fh.duration > 0 || fh.isLast)
+		willRotate := !opts.KeepOrientation && !opts.Uncoalesced && hdr.orientation > OrientationIdentity
+		willBlendNew := !opts.Uncoalesced && (!fh.fullFrame || fh.blendingInfo.Mode != BlendReplace)
+		willColorConv := opts.OutputColorEncoding != nil || len(opts.OutputICCProfile) > 0 || opts.DisplayNits > 0 || (opts.CMS != nil && hdr.xybEncoded && hdr.colorEncoding.WantICC)
+		allTempColor = directImg != nil || willRotate || fh.upsampling > 1 || useLocalROI || willBlendNew || willColorConv || fh.frameType == FrameReferenceOnly || !isFrameVisible
+		if allTempColor {
+			vdPoolMask = [3]bool{true, true, true}
+		} else {
+			if fh.doYCbCr {
+				var fhS, fvS [3]int
+				maxH, maxV := 0, 0
+				for c := range 3 {
+					switch fh.jpegUpsampling[c] {
+					case 1:
+						fhS[c], fvS[c] = 1, 1
+					case 2:
+						fhS[c] = 1
+					case 3:
+						fvS[c] = 1
+					}
+					if fhS[c] > maxH {
+						maxH = fhS[c]
+					}
+					if fvS[c] > maxV {
+						maxV = fvS[c]
+					}
+				}
+				for c := range 3 {
+					if maxH-fhS[c] > 0 || maxV-fvS[c] > 0 {
+						vdPoolMask[c] = true
+					}
+				}
+			}
+			if hdr.colorEncoding.ColorSpace == ColorSpaceGray {
+				vdPoolMask[1] = true
+				vdPoolMask[2] = true
+			}
+		}
+	}
 	if vd != nil {
 		var recROI *image.Rectangle
 		if useLocalROI {
 			recROI = &localRect
 		}
-		vp, vws, vhs, err := reconstructVarDCTPlanesROI(ctx, vd, fh, hdr, opts.Workers, recROI)
-		if err != nil {
-			return nil, err
+		vp, vws, vhs, vbufs, rerr := reconstructVarDCTPlanesROIPooled(ctx, vd, fh, hdr, opts.Workers, recROI, vdPoolMask)
+		if rerr != nil {
+			return nil, rerr
 		}
 		for c := range 3 {
 			planes[c] = vp[c]
 			ws[c] = vws[c]
 			hs[c] = vhs[c]
+			if vbufs[c] != nil {
+				poolBufs[poolCnt] = vbufs[c]
+				poolCnt++
+			}
 		}
 	} else {
 		if len(gmod.channels) < numColor+numExtra {
@@ -3336,7 +3539,13 @@ func decodeSingleFrameWithSource(
 		}
 	}
 	if fh.doYCbCr {
-		applyJPEGUpsampling(planes, ws, hs, fh.jpegUpsampling, workW, workH)
+		upBufs := applyJPEGUpsamplingPooled(planes, ws, hs, fh.jpegUpsampling, workW, workH, allTempColor)
+		for c := range 3 {
+			if upBufs[c] != nil && poolCnt < len(poolBufs) {
+				poolBufs[poolCnt] = upBufs[c]
+				poolCnt++
+			}
+		}
 	}
 	if fh.restoration.Gaborish || fh.restoration.EPFIters > 0 {
 		gabNonUniformGray := numColor == 1 && fh.restoration.Gaborish && fh.restoration.GabCustom && fh.restoration.EPFIters > 0 &&
@@ -3370,6 +3579,7 @@ func decodeSingleFrameWithSource(
 		}
 	}
 	if fh.lfLevel > 0 {
+		poolCnt = 0
 		st.lfFrames[fh.lfLevel-1] = &refFrameBuffer{
 			width:         codedW,
 			height:        codedH,
@@ -3457,28 +3667,126 @@ func decodeSingleFrameWithSource(
 			return nil, nil
 		}
 	}
-	convertedXYBToICC := false
-	spotRenderedEarly := false
-	if hdr.xybEncoded {
-		applyXYBToLinearTarget(planes, hdr)
-		if hdr.colorEncoding.ColorSpace == ColorSpaceGray {
-			nextPlanes := make([][]float32, 1+numExtra)
-			nextPlanes[0] = planes[0]
-			copy(nextPlanes[1:], planes[3:])
-			planes = nextPlanes
-			numColor = 1
-		}
-		if opts.RenderSpotColor && !hdr.colorEncoding.WantICC && fh.normalFrame && (opts.Uncoalesced || (fh.resetsCanvas && (fh.duration > 0 || fh.isLast) && !fh.canReference)) {
-			for _, ec := range hdr.extraChannels {
-				if ec.Type == ExtraChannelSpotColor {
-					renderSpotColors(planes, hdr, true)
-					spotRenderedEarly = true
-					rawIntPlanes = nil
+	if directImg != nil && hdr.xybEncoded && fh.normalFrame && fh.frameType == FrameRegular && fh.isLast && !fh.canReference && !useLocalROI && (outROI == nil || outROI.Empty()) &&
+		opts.OutputColorEncoding == nil && len(opts.OutputICCProfile) == 0 && opts.DisplayNits == 0 && opts.CMS == nil && !opts.RenderSpotColor && !st.usedPreBlendICC {
+		ecBlendOK := opts.Uncoalesced
+		if !ecBlendOK && fh.fullFrame && fh.blendingInfo.Mode == BlendReplace && frameW == int(hdr.width) && frameH == int(hdr.height) {
+			ecBlendOK = true
+			for _, ebi := range fh.ecBlendingInfo {
+				if ebi.Mode != BlendReplace {
+					ecBlendOK = false
 					break
 				}
 			}
 		}
-		applyTargetTransferOETF(planes, hdr)
+		hasBlack := false
+		alphaIdx := -1
+		for e, ec := range hdr.extraChannels {
+			if ec.Type == ExtraChannelBlack {
+				hasBlack = true
+				break
+			}
+			if ec.Type == ExtraChannelAlpha && alphaIdx < 0 {
+				alphaIdx = e
+			}
+		}
+		srcPremul := alphaIdx >= 0 && hdr.extraChannels[alphaIdx].AlphaAssociated
+		isStdXYBSRGB := isStdSRGBEncoding(hdr.colorEncoding, TransferSRGB)
+		isAutoSRGB := hdr.colorEncoding.WantICC && !srcPremul
+		if ecBlendOK && !hasBlack && (isStdXYBSRGB || isAutoSRGB) {
+			outW, outH := frameW, frameH
+			rP, gP, bP := planes[0], planes[1], planes[2]
+			var aP []float32
+			if alphaIdx >= 0 && numColor+alphaIdx < len(planes) && len(planes[numColor+alphaIdx]) >= frameW*frameH {
+				aP = planes[numColor+alphaIdx]
+			} else {
+				srcPremul = false
+			}
+			if !opts.KeepOrientation && !opts.Uncoalesced && hdr.orientation > OrientationIdentity {
+				var rb, gb, bb, ab *float32Buf
+				rP, outW, outH, rb = applyOrientationPlanePooled(rP, frameW, frameH, hdr.orientation)
+				gP, _, _, gb = applyOrientationPlanePooled(gP, frameW, frameH, hdr.orientation)
+				bP, _, _, bb = applyOrientationPlanePooled(bP, frameW, frameH, hdr.orientation)
+				if rb != nil && poolCnt < len(poolBufs) {
+					poolBufs[poolCnt] = rb
+					poolCnt++
+				}
+				if gb != nil && poolCnt < len(poolBufs) {
+					poolBufs[poolCnt] = gb
+					poolCnt++
+				}
+				if bb != nil && poolCnt < len(poolBufs) {
+					poolBufs[poolCnt] = bb
+					poolCnt++
+				}
+				if aP != nil {
+					aP, _, _, ab = applyOrientationPlanePooled(aP, frameW, frameH, hdr.orientation)
+					if ab != nil && poolCnt < len(poolBufs) {
+						poolBufs[poolCnt] = ab
+						poolCnt++
+					}
+				}
+			}
+			highDepth := hdr.bitDepth.FloatSample || hdr.bitDepth.BitsPerSample > 8
+			if alphaIdx >= 0 && (hdr.extraChannels[alphaIdx].BitDepth.FloatSample || hdr.extraChannels[alphaIdx].BitDepth.BitsPerSample > 8) {
+				highDepth = true
+			}
+			*directImg = packFusedSRGBImage(fusedSRGBConfig{
+				w:               outW,
+				h:               outH,
+				rPlane:          rP,
+				gPlane:          gP,
+				bPlane:          bP,
+				aPlane:          aP,
+				srcMode:         fusedSrcXYBRaw,
+				dstGray:         hdr.colorChannels() == 1,
+				highDepth:       highDepth,
+				unpremulAfter:   srcPremul && opts.UnpremultiplyAlpha,
+				outPremul:       srcPremul && !opts.UnpremultiplyAlpha,
+				inPlace:         true,
+				oim:             hdr.opsinMatrix,
+				intensityTarget: hdr.toneMapping.IntensityTarget,
+			})
+			return nil, nil
+		}
+	}
+	convertedXYBToICC := false
+	spotRenderedEarly := false
+	if hdr.xybEncoded {
+		willEarlySpot := false
+		if opts.RenderSpotColor && !hdr.colorEncoding.WantICC && fh.normalFrame && (opts.Uncoalesced || (fh.resetsCanvas && (fh.duration > 0 || fh.isLast) && !fh.canReference)) {
+			for _, ec := range hdr.extraChannels {
+				if ec.Type == ExtraChannelSpotColor {
+					willEarlySpot = true
+					break
+				}
+			}
+		}
+		if !willEarlySpot && isStdSRGBEncoding(hdr.colorEncoding, TransferSRGB) {
+			xybToSRGBPlanesFused(planes[0], planes[1], planes[2], hdr.colorEncoding.ColorSpace == ColorSpaceGray, hdr.opsinMatrix, hdr.toneMapping.IntensityTarget)
+			if hdr.colorEncoding.ColorSpace == ColorSpaceGray {
+				nextPlanes := make([][]float32, 1+numExtra)
+				nextPlanes[0] = planes[0]
+				copy(nextPlanes[1:], planes[3:])
+				planes = nextPlanes
+				numColor = 1
+			}
+		} else {
+			applyXYBToLinearTarget(planes, hdr)
+			if hdr.colorEncoding.ColorSpace == ColorSpaceGray {
+				nextPlanes := make([][]float32, 1+numExtra)
+				nextPlanes[0] = planes[0]
+				copy(nextPlanes[1:], planes[3:])
+				planes = nextPlanes
+				numColor = 1
+			}
+			if willEarlySpot {
+				renderSpotColors(planes, hdr, true)
+				spotRenderedEarly = true
+				rawIntPlanes = nil
+			}
+			applyTargetTransferOETF(planes, hdr)
+		}
 		needPreBlendICC := hdr.colorEncoding.WantICC && len(hdr.iccProfile) > 0 &&
 			(st.usedPreBlendICC ||
 				(fh.frameType == FrameReferenceOnly && !fh.saveBeforeCT) ||
@@ -3655,7 +3963,7 @@ func decodeSingleFrameWithSource(
 	return res, nil
 }
 
-// rasterToImage 将已解码Raster转换为标准库image.Image，并在默认XYB+ICC线性输出模式下应用sRGB OETF
+// rasterToImage 将已解码Raster转换为标准库image.Image，并在默认XYB+ICC线性输出模式下通过单趟L1融合应用sRGB OETF
 // 入参: r 已解码的高精度光栅图像, hdr 码流头配置, opts 解码选项, inPlace 为真时允许就地修改r的色彩平面以避免大拷贝
 // 返回: image.Image 标准库图像对象
 func rasterToImage(r *Raster, hdr *codestreamHeader, opts DecodeOptions, inPlace bool) image.Image {
@@ -3665,6 +3973,52 @@ func rasterToImage(r *Raster, hdr *codestreamHeader, opts DecodeOptions, inPlace
 	autoSRGB := hdr != nil && hdr.xybEncoded && hdr.colorEncoding.WantICC &&
 		opts.OutputColorEncoding == nil && len(opts.OutputICCProfile) == 0 && opts.CMS == nil
 	if autoSRGB && r.ColorEncoding.TransferFunction == TransferLinear && len(r.Planes) >= r.ColorChannels {
+		if r.Width > 0 && r.Height > 0 && r.BlackIndex() < 0 && (r.ColorChannels == 1 || r.ColorChannels == 3) {
+			hi, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
+			if hi == 0 && nPixU <= uint(int(^uint(0)>>1)) {
+				nPix := int(nPixU)
+				planesOK := true
+				for c := range r.ColorChannels {
+					if len(r.Planes[c]) < nPix {
+						planesOK = false
+						break
+					}
+				}
+				if planesOK {
+					alphaIdx := r.AlphaIndex()
+					var aPlane []float32
+					srcPremul := false
+					if alphaIdx >= 0 && r.ColorChannels+alphaIdx < len(r.Planes) && len(r.Planes[r.ColorChannels+alphaIdx]) >= nPix {
+						aPlane = r.Planes[r.ColorChannels+alphaIdx]
+						srcPremul = r.ExtraChannels[alphaIdx].AlphaAssociated
+					}
+					highDepth := r.BitDepth.FloatSample || r.BitDepth.BitsPerSample > 8
+					if alphaIdx >= 0 && (r.ExtraChannels[alphaIdx].BitDepth.FloatSample || r.ExtraChannels[alphaIdx].BitDepth.BitsPerSample > 8) {
+						highDepth = true
+					}
+					cfg := fusedSRGBConfig{
+						w:               r.Width,
+						h:               r.Height,
+						rPlane:          r.Planes[0],
+						aPlane:          aPlane,
+						srcMode:         fusedSrcLinearSRGB,
+						srcGray:         r.ColorChannels == 1,
+						dstGray:         r.ColorChannels == 1,
+						highDepth:       highDepth,
+						unpremulBefore:  srcPremul,
+						repremulAfter:   srcPremul,
+						outPremul:       srcPremul,
+						inPlace:         inPlace,
+						intensityTarget: r.ToneMapping.IntensityTarget,
+					}
+					if r.ColorChannels >= 3 {
+						cfg.gPlane = r.Planes[1]
+						cfg.bPlane = r.Planes[2]
+					}
+					return packFusedSRGBImage(cfg)
+				}
+			}
+		}
 		cp := *r
 		if !inPlace {
 			cp.Planes = make([][]float32, len(r.Planes))

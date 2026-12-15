@@ -193,61 +193,110 @@ func mirrorCoord(x, size int) int {
 	return x
 }
 
-// simpleUpsampleH 使用0.25与0.75双抽头权重对浮点平面执行水平2倍上采样
-// 入参: src 源通道平面, w 源平面宽度, h 平面高度, dstW 目标宽度
-// 返回: []float32 水平上采样后的平面
-func simpleUpsampleH(src []float32, w, h, dstW int) []float32 {
-	dst := make([]float32, dstW*h)
-	for y := range h {
-		sRow := src[y*w : (y+1)*w]
-		dRow := dst[y*dstW : (y+1)*dstW]
-		for x := range w {
-			a := sRow[mirrorCoord(x-1, w)]
-			b := sRow[x]
-			c := sRow[mirrorCoord(x+1, w)]
-			dx := x * 2
-			if dx < dstW {
-				dRow[dx] = 0.25*a + 0.75*b
-			}
-			if dx+1 < dstW {
-				dRow[dx+1] = 0.75*b + 0.25*c
+// simpleUpsampleHInto 使用0.25与0.75双抽头权重将浮点平面水平2倍上采样写入目标缓冲，剥离头尾镜像边界并对中段执行SIMD与多核加速
+// 入参: dst 目标平面切片（长度至少dstW*h）, src 源通道平面, w 源平面宽度, h 平面高度, dstW 目标宽度
+func simpleUpsampleHInto(dst, src []float32, w, h, dstW int) {
+	if w <= 0 || h <= 0 || dstW <= 0 {
+		return
+	}
+	if w <= 2 || dstW < 4 {
+		for y := range h {
+			sRow := src[y*w : (y+1)*w]
+			dRow := dst[y*dstW : (y+1)*dstW]
+			for x := range w {
+				a := sRow[mirrorCoord(x-1, w)]
+				b := sRow[x]
+				c := sRow[mirrorCoord(x+1, w)]
+				dx := x * 2
+				if dx < dstW {
+					dRow[dx] = 0.25*a + 0.75*b
+				}
+				if dx+1 < dstW {
+					dRow[dx+1] = 0.75*b + 0.25*c
+				}
 			}
 		}
+		return
 	}
-	return dst
+	xMax := min(w-2, (dstW-2)/2)
+	midN := xMax
+	parallelRows(dstW, h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			sRow := src[y*w : (y+1)*w]
+			dRow := dst[y*dstW : (y+1)*dstW]
+			s0 := sRow[0]
+			dRow[0] = 0.25*s0 + 0.75*s0
+			dRow[1] = 0.75*s0 + 0.25*sRow[1]
+			if midN > 0 {
+				ua := upsampleH2xRowArgs{src: &sRow[1], dst: &dRow[2], n: int64(midN)}
+				upsampleH2xRowSIMD(&ua)
+			}
+			for x := xMax + 1; x < w; x++ {
+				dx := x * 2
+				if dx >= dstW {
+					break
+				}
+				a := sRow[mirrorCoord(x-1, w)]
+				b := sRow[x]
+				c := sRow[mirrorCoord(x+1, w)]
+				dRow[dx] = 0.25*a + 0.75*b
+				if dx+1 < dstW {
+					dRow[dx+1] = 0.75*b + 0.25*c
+				}
+			}
+		}
+	})
 }
 
-// simpleUpsampleV 使用0.25与0.75双抽头权重对浮点平面执行垂直2倍上采样
-// 入参: src 源通道平面, w 源平面宽度, h 源平面高度, dstH 目标高度
-// 返回: []float32 垂直上采样后的平面
-func simpleUpsampleV(src []float32, w, h, dstH int) []float32 {
-	dst := make([]float32, w*dstH)
-	for y := range h {
-		yA := mirrorCoord(y-1, h)
-		yC := mirrorCoord(y+1, h)
-		rA := src[yA*w : (yA+1)*w]
-		rB := src[y*w : (y+1)*w]
-		rC := src[yC*w : (yC+1)*w]
-		dy := y * 2
-		if dy < dstH {
-			d0 := dst[dy*w : (dy+1)*w]
-			for x := range w {
-				d0[x] = 0.25*rA[x] + 0.75*rB[x]
-			}
-		}
-		if dy+1 < dstH {
-			d1 := dst[(dy+1)*w : (dy+2)*w]
-			for x := range w {
-				d1[x] = 0.75*rB[x] + 0.25*rC[x]
-			}
-		}
+// simpleUpsampleVInto 使用0.25与0.75双抽头权重将浮点平面垂直2倍上采样写入目标缓冲，剥离首尾镜像行并对主体执行SIMD与多核加速
+// 入参: dst 目标平面切片（长度至少w*dstH）, src 源通道平面, w 源平面宽度, h 源平面高度, dstH 目标高度
+func simpleUpsampleVInto(dst, src []float32, w, h, dstH int) {
+	if w <= 0 || h <= 0 || dstH <= 0 {
+		return
 	}
-	return dst
+	yLimit := min(h, (dstH+1)/2)
+	parallelRows(w, yLimit, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			yA := y - 1
+			if y == 0 {
+				yA = 0
+			}
+			yC := y + 1
+			if y == h-1 {
+				yC = h - 1
+			}
+			rA := src[yA*w : (yA+1)*w]
+			rB := src[y*w : (y+1)*w]
+			rC := src[yC*w : (yC+1)*w]
+			dy := y * 2
+			if dy+1 < dstH {
+				d0 := dst[dy*w : (dy+1)*w]
+				d1 := dst[(dy+1)*w : (dy+2)*w]
+				ua := upsampleV2xRowArgs{rA: &rA[0], rB: &rB[0], rC: &rC[0], d0: &d0[0], d1: &d1[0], n: int64(w)}
+				upsampleV2xRowSIMD(&ua)
+				continue
+			}
+			if dy < dstH {
+				d0 := dst[dy*w : (dy+1)*w]
+				for x := range w {
+					d0[x] = 0.25*rA[x] + 0.75*rB[x]
+				}
+			}
+		}
+	})
 }
 
 // applyJPEGUpsampling 按JPEG色度子采样配置对前三通道就地执行上采样对齐至目标尺寸
 // 入参: planes 通道平面切片, ws 各通道宽度切片, hs 各通道高度切片, jpegUp 三通道JPEG上采样模式, targetW 目标宽度, targetH 目标高度
 func applyJPEGUpsampling(planes [][]float32, ws, hs []int, jpegUp [3]uint8, targetW, targetH int) {
+	applyJPEGUpsamplingPooled(planes, ws, hs, jpegUp, targetW, targetH, false)
+}
+
+// applyJPEGUpsamplingPooled 按JPEG色度子采样配置对前三通道执行池化上采样对齐至目标尺寸，并按需池化最终输出平面
+// 入参: planes 通道平面切片, ws 各通道宽度切片, hs 各通道高度切片, jpegUp 三通道JPEG上采样模式, targetW 目标宽度, targetH 目标高度, poolOut 是否将最终上采样输出平面也从对象池分配
+// 返回: [3]*float32Buf 当poolOut为真时返回各通道池化输出缓冲句柄
+func applyJPEGUpsamplingPooled(planes [][]float32, ws, hs []int, jpegUp [3]uint8, targetW, targetH int, poolOut bool) [3]*float32Buf {
+	var outBufs [3]*float32Buf
 	var fhS, fvS [3]int
 	maxH, maxV := 0, 0
 	for c := range 3 {
@@ -274,18 +323,55 @@ func applyJPEGUpsampling(planes [][]float32, ws, hs []int, jpegUp [3]uint8, targ
 		}
 		cur := planes[c]
 		cw, ch := ws[c], hs[c]
+		if needH > 0 && needV > 0 {
+			tmp := getFilterBuf(targetW * ch)
+			simpleUpsampleHInto(tmp.data, cur, cw, ch, targetW)
+			var dst []float32
+			if poolOut {
+				ob := getFilterBuf(targetW * targetH)
+				dst = ob.data
+				outBufs[c] = ob
+			} else {
+				dst = make([]float32, targetW*targetH)
+			}
+			simpleUpsampleVInto(dst, tmp.data, targetW, ch, targetH)
+			putFilterBuf(tmp)
+			planes[c] = dst
+			ws[c] = targetW
+			hs[c] = targetH
+			continue
+		}
 		if needH > 0 {
-			cur = simpleUpsampleH(cur, cw, ch, targetW)
+			var dst []float32
+			if poolOut {
+				ob := getFilterBuf(targetW * ch)
+				dst = ob.data
+				outBufs[c] = ob
+			} else {
+				dst = make([]float32, targetW*ch)
+			}
+			simpleUpsampleHInto(dst, cur, cw, ch, targetW)
+			cur = dst
 			cw = targetW
 		}
 		if needV > 0 {
-			cur = simpleUpsampleV(cur, cw, ch, targetH)
+			var dst []float32
+			if poolOut {
+				ob := getFilterBuf(cw * targetH)
+				dst = ob.data
+				outBufs[c] = ob
+			} else {
+				dst = make([]float32, cw*targetH)
+			}
+			simpleUpsampleVInto(dst, cur, cw, ch, targetH)
+			cur = dst
 			ch = targetH
 		}
 		planes[c] = cur
 		ws[c] = cw
 		hs[c] = ch
 	}
+	return outBufs
 }
 
 // buildFilterPlan 根据滤波器配置与平面维度构建融合流水线执行计划

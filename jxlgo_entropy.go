@@ -36,11 +36,6 @@ const (
 	ansPoolMaxCl  = 256
 )
 
-// ansTableBuf 封装可池化复用的扁平ANS查找表切片缓冲
-type ansTableBuf struct {
-	data []uint32
-}
-
 // ansTablePools 按2的幂聚类数分桶复用扁平ANS查找表，避免高频大块内存分配
 var ansTablePools [9]sync.Pool
 
@@ -93,6 +88,11 @@ var (
 		return lut
 	}()
 )
+
+// ansTableBuf 封装可池化复用的扁平ANS查找表切片缓冲
+type ansTableBuf struct {
+	data []uint32
+}
 
 // hybridUintConfig 表示JXL混合无符号整数编解码配置参数
 type hybridUintConfig struct {

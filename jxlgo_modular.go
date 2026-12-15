@@ -17,6 +17,7 @@ package jxlgo
 import (
 	"math"
 	"math/bits"
+	"runtime"
 	"sort"
 	"sync"
 )
@@ -1239,13 +1240,49 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 		n := w * h
 		switch mode {
 		case 0:
+			cl := fr.clusters[ctx]
+			cfg := fr.configs[cl]
+			tabBase := uint32(cl) << ansLogTabSize
+			ansTable := fr.ansTable
+			state := fr.state
+			buf := fr.buf
+			nbits := fr.bits
+			if n > 0 {
+				_ = data[n-1]
+			}
 			for i := range n {
-				u, err := fr.readUintANSNoLZ(ctx)
-				if err != nil {
-					return err
+				e := ansTable[tabBase|(state&ansTabMask)]
+				tok := e & 0xff
+				state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+				if state < (1 << 16) {
+					if nbits < 16 {
+						fr.buf, fr.bits = buf, nbits
+						fr.refill()
+						buf, nbits = fr.buf, fr.bits
+						if nbits < 16 {
+							fr.state = state
+							return fr.failEOF(16)
+						}
+					}
+					state = (state << 16) | uint32(buf&0xffff)
+					buf >>= 16
+					nbits -= 16
+				}
+				var u uint32
+				if tok < cfg.split {
+					u = tok
+				} else {
+					fr.state, fr.buf, fr.bits = state, buf, nbits
+					var uerr error
+					u, uerr = fr.readHybridFast(cfg, tok)
+					if uerr != nil {
+						return uerr
+					}
+					buf, nbits = fr.buf, fr.bits
 				}
 				data[i] = int32(int64(unpackSigned(u))*mul + off)
 			}
+			fr.state, fr.buf, fr.bits = state, buf, nbits
 		case 1:
 			for i := range n {
 				u, err := fr.readUintANSLZ(ctx)
@@ -1255,13 +1292,57 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 				data[i] = int32(int64(unpackSigned(u))*mul + off)
 			}
 		case 2:
+			cl := fr.clusters[ctx]
+			cfg := fr.configs[cl]
+			ht := &fr.huff[cl]
+			root := &ht.root
+			buf := fr.buf
+			nbits := fr.bits
+			if n > 0 {
+				_ = data[n-1]
+			}
 			for i := range n {
-				u, err := fr.readUintPrefixNoLZ(ctx)
-				if err != nil {
-					return err
+				if nbits < 15 {
+					fr.buf, fr.bits = buf, nbits
+					fr.refill()
+					buf, nbits = fr.buf, fr.bits
+				}
+				v := uint32(buf) & huffRootMask
+				e := root[v]
+				var tok uint32
+				if e.bits != 0xff {
+					b := int(e.bits)
+					if nbits < b {
+						fr.buf, fr.bits = buf, nbits
+						return fr.failEOF(b)
+					}
+					buf >>= uint(b)
+					nbits -= b
+					tok = uint32(e.sym)
+				} else {
+					fr.buf, fr.bits = buf, nbits
+					var perr error
+					tok, perr = fr.readPrefixSlow(ht, v)
+					if perr != nil {
+						return perr
+					}
+					buf, nbits = fr.buf, fr.bits
+				}
+				var u uint32
+				if tok < cfg.split {
+					u = tok
+				} else {
+					fr.buf, fr.bits = buf, nbits
+					var uerr error
+					u, uerr = fr.readHybridFast(cfg, tok)
+					if uerr != nil {
+						return uerr
+					}
+					buf, nbits = fr.buf, fr.bits
 				}
 				data[i] = int32(int64(unpackSigned(u))*mul + off)
 			}
+			fr.buf, fr.bits = buf, nbits
 		default:
 			for i := range n {
 				u, err := fr.readUintPrefixLZ(ctx)
@@ -1572,24 +1653,10 @@ func decodeModularPixelSlow(data []int32, w, x, y, rowOff int, wv, nv, nwv, nev,
 	return nil
 }
 
-// decodeModularInnerWPRow 无闭包零边界分支解码启用WP且无前序参考通道的内区扫描行
+// decodeModularInnerWPRow 无闭包零边界分支解码启用WP且无前序参考通道的内区扫描行，按需计算MA属性并对rANS模式寄存器化
 // 入参: curRow 当前行切片, prevRow 上一行切片, prev2Row 上两行切片, xStart 内区起始横坐标, xEnd 内区结束横坐标, nodes 局部MA子树, props 属性数组, wst 加权预测器状态, fr 寄存器化熵读取器, propMask 属性掩码, mode 熵解码特化模式, needNEE 是否需读取右上两列, needWW 是否需读取左两列, prevProp9 上一像素属性9初值
 // 返回: int64 行尾更新后的属性9值, error 熵解码错误
 func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int, nodes []maNode, props []int32, wst *wpState, fr *entropyFastReader, propMask uint32, mode int, needNEE, needWW bool, prevProp9 int64) (int64, error) {
-	needProp3 := (propMask & (1 << 3)) != 0
-	needProp4 := (propMask & (1 << 4)) != 0
-	needProp5 := (propMask & (1 << 5)) != 0
-	needProp6 := (propMask & (1 << 6)) != 0
-	needProp7 := (propMask & (1 << 7)) != 0
-	needProp8 := (propMask & (1 << 8)) != 0
-	needProp9 := (propMask & (1 << 9)) != 0
-	needProp89 := needProp8 || needProp9
-	needProp10 := (propMask & (1 << 10)) != 0
-	needProp11 := (propMask & (1 << 11)) != 0
-	needProp12 := (propMask & (1 << 12)) != 0
-	needProp13 := (propMask & (1 << 13)) != 0
-	needProp14 := (propMask & (1 << 14)) != 0
-	needProp15 := (propMask & (1 << 15)) != 0
 	_ = curRow[xEnd-1]
 	_ = prevRow[xEnd]
 	_ = prev2Row[xEnd-1]
@@ -1597,6 +1664,540 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 	wpPrev := wst.rows[wst.prevOff:]
 	_ = wpCur[xEnd+1]
 	_ = wpPrev[xEnd+2]
+	prop2 := props[2]
+	needProp8 := (propMask & (1 << 8)) != 0
+	needProp9 := (propMask & (1 << 9)) != 0
+	if mode == 0 {
+		state := fr.state
+		buf := fr.buf
+		nbits := fr.bits
+		clusters := fr.clusters
+		configs := fr.configs
+		ansTable := fr.ansTable
+		if len(nodes) == 1 && nodes[0].property < 0 {
+			ln := nodes[0]
+			cl := clusters[ln.ctx]
+			cfg := configs[cl]
+			tabBase := uint32(cl) << ansLogTabSize
+			mul := int64(ln.multiplier)
+			off := int64(ln.offset)
+			pred := ln.predictor
+			for x := xStart; x < xEnd; x++ {
+				wv := int64(curRow[x-1])
+				nv := int64(prevRow[x])
+				nwv := int64(prevRow[x-1])
+				nev := int64(prevRow[x+1])
+				nnv := int64(prev2Row[x])
+				var neev, wwv int64
+				if needNEE {
+					neev = int64(prevRow[x+2])
+				}
+				if needWW {
+					wwv = int64(curRow[x-2])
+				}
+				xi := x + 2
+				cW := &wpCur[xi-1]
+				cWW := &wpCur[xi-2]
+				pN := &wpPrev[xi]
+				pNW := &wpPrev[xi-1]
+				pNE := &wpPrev[xi+1]
+				es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
+				es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
+				es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
+				es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
+				wpPred, _ := wst.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+				e := ansTable[tabBase|(state&ansTabMask)]
+				tok := e & 0xff
+				state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+				if state < (1 << 16) {
+					if nbits < 16 {
+						fr.buf, fr.bits = buf, nbits
+						fr.refill()
+						buf, nbits = fr.buf, fr.bits
+						if nbits < 16 {
+							fr.state = state
+							return prevProp9, fr.failEOF(16)
+						}
+					}
+					state = (state << 16) | uint32(buf&0xffff)
+					buf >>= 16
+					nbits -= 16
+				}
+				var u uint32
+				if tok < cfg.split {
+					u = tok
+				} else {
+					fr.state, fr.buf, fr.bits = state, buf, nbits
+					var uerr error
+					u, uerr = fr.readHybridFast(cfg, tok)
+					if uerr != nil {
+						return prevProp9, uerr
+					}
+					buf, nbits = fr.buf, fr.bits
+				}
+				diff := int64(unpackSigned(u))*mul + off
+				var predVal int64
+				if pred == 6 {
+					predVal = (wpPred + 3) >> 3
+				} else if pred == 5 {
+					predVal = clamp64(wv+nv-nwv, min(wv, nv), max(wv, nv))
+				} else {
+					predVal = modPredict(pred, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
+				}
+				val := int32(diff + predVal)
+				curRow[x] = val
+				v3 := int64(val) << 3
+				dst := &wpCur[xi]
+				dst.err = int32(wpPred - v3)
+				d0 := wst.lastSub[0] - v3
+				if d0 < 0 {
+					d0 = -d0
+				}
+				dst.sub[0] = uint32((d0 + 3) >> 3)
+				d1 := wst.lastSub[1] - v3
+				if d1 < 0 {
+					d1 = -d1
+				}
+				dst.sub[1] = uint32((d1 + 3) >> 3)
+				d2 := wst.lastSub[2] - v3
+				if d2 < 0 {
+					d2 = -d2
+				}
+				dst.sub[2] = uint32((d2 + 3) >> 3)
+				d3 := wst.lastSub[3] - v3
+				if d3 < 0 {
+					d3 = -d3
+				}
+				dst.sub[3] = uint32((d3 + 3) >> 3)
+			}
+			fr.state, fr.buf, fr.bits = state, buf, nbits
+			return prevProp9, nil
+		}
+		for x := xStart; x < xEnd; x++ {
+			wv := int64(curRow[x-1])
+			nv := int64(prevRow[x])
+			nwv := int64(prevRow[x-1])
+			nev := int64(prevRow[x+1])
+			nnv := int64(prev2Row[x])
+			var neev, wwv int64
+			if needNEE {
+				neev = int64(prevRow[x+2])
+			}
+			if needWW {
+				wwv = int64(curRow[x-2])
+			}
+			xi := x + 2
+			cW := &wpCur[xi-1]
+			cWW := &wpCur[xi-2]
+			pN := &wpPrev[xi]
+			pNW := &wpPrev[xi-1]
+			pNE := &wpPrev[xi+1]
+			es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
+			es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
+			es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
+			es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
+			wpPred, maxErr := wst.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+			var p8 int32
+			if needProp8 {
+				curP9 := wv + nv - nwv
+				p8 = int32(wv - prevProp9)
+				prevProp9 = curP9
+			}
+			idx := uint32(0)
+			for {
+				nd := &nodes[idx]
+				p := nd.property
+				if p < 0 {
+					break
+				}
+				var pv int32
+				switch p {
+				case 2:
+					pv = prop2
+				case 3:
+					pv = int32(x)
+				case 4:
+					pv = absInt32Safe(nv)
+				case 5:
+					pv = absInt32Safe(wv)
+				case 6:
+					pv = int32(nv)
+				case 7:
+					pv = int32(wv)
+				case 8:
+					pv = p8
+				case 9:
+					pv = int32(wv + nv - nwv)
+				case 10:
+					pv = int32(wv - nwv)
+				case 11:
+					pv = int32(nwv - nv)
+				case 12:
+					pv = int32(nv - nev)
+				case 13:
+					pv = int32(nv - nnv)
+				case 14:
+					pv = int32(wv - wwv)
+				case 15:
+					pv = maxErr
+				default:
+					pv = props[p]
+				}
+				if pv > nd.value {
+					idx = nd.left
+				} else {
+					idx = nd.right
+				}
+			}
+			ln := &nodes[idx]
+			cl := clusters[ln.ctx]
+			e := ansTable[(uint32(cl)<<ansLogTabSize)|(state&ansTabMask)]
+			tok := e & 0xff
+			state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+			if state < (1 << 16) {
+				if nbits < 16 {
+					fr.buf, fr.bits = buf, nbits
+					fr.refill()
+					buf, nbits = fr.buf, fr.bits
+					if nbits < 16 {
+						fr.state = state
+						return prevProp9, fr.failEOF(16)
+					}
+				}
+				state = (state << 16) | uint32(buf&0xffff)
+				buf >>= 16
+				nbits -= 16
+			}
+			cfg := configs[cl]
+			var u uint32
+			if tok < cfg.split {
+				u = tok
+			} else {
+				fr.state, fr.buf, fr.bits = state, buf, nbits
+				var uerr error
+				u, uerr = fr.readHybridFast(cfg, tok)
+				if uerr != nil {
+					return prevProp9, uerr
+				}
+				buf, nbits = fr.buf, fr.bits
+			}
+			diff := int64(unpackSigned(u))*int64(ln.multiplier) + int64(ln.offset)
+			var predVal int64
+			if ln.predictor == 6 {
+				predVal = (wpPred + 3) >> 3
+			} else if ln.predictor == 5 {
+				predVal = clamp64(wv+nv-nwv, min(wv, nv), max(wv, nv))
+			} else {
+				predVal = modPredict(ln.predictor, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
+			}
+			val := int32(diff + predVal)
+			curRow[x] = val
+			v3 := int64(val) << 3
+			dst := &wpCur[xi]
+			dst.err = int32(wpPred - v3)
+			d0 := wst.lastSub[0] - v3
+			if d0 < 0 {
+				d0 = -d0
+			}
+			dst.sub[0] = uint32((d0 + 3) >> 3)
+			d1 := wst.lastSub[1] - v3
+			if d1 < 0 {
+				d1 = -d1
+			}
+			dst.sub[1] = uint32((d1 + 3) >> 3)
+			d2 := wst.lastSub[2] - v3
+			if d2 < 0 {
+				d2 = -d2
+			}
+			dst.sub[2] = uint32((d2 + 3) >> 3)
+			d3 := wst.lastSub[3] - v3
+			if d3 < 0 {
+				d3 = -d3
+			}
+			dst.sub[3] = uint32((d3 + 3) >> 3)
+		}
+		fr.state, fr.buf, fr.bits = state, buf, nbits
+		if needProp9 && !needProp8 && xEnd > xStart {
+			lx := xEnd - 1
+			prevProp9 = int64(curRow[lx-1]) + int64(prevRow[lx]) - int64(prevRow[lx-1])
+		}
+		return prevProp9, nil
+	}
+	if mode == 2 {
+		buf := fr.buf
+		nbits := fr.bits
+		clusters := fr.clusters
+		configs := fr.configs
+		huff := fr.huff
+		if len(nodes) == 1 && nodes[0].property < 0 {
+			ln := nodes[0]
+			cl := clusters[ln.ctx]
+			cfg := configs[cl]
+			ht := &huff[cl]
+			root := &ht.root
+			mul := int64(ln.multiplier)
+			off := int64(ln.offset)
+			pred := ln.predictor
+			for x := xStart; x < xEnd; x++ {
+				wv := int64(curRow[x-1])
+				nv := int64(prevRow[x])
+				nwv := int64(prevRow[x-1])
+				nev := int64(prevRow[x+1])
+				nnv := int64(prev2Row[x])
+				var neev, wwv int64
+				if needNEE {
+					neev = int64(prevRow[x+2])
+				}
+				if needWW {
+					wwv = int64(curRow[x-2])
+				}
+				xi := x + 2
+				cW := &wpCur[xi-1]
+				cWW := &wpCur[xi-2]
+				pN := &wpPrev[xi]
+				pNW := &wpPrev[xi-1]
+				pNE := &wpPrev[xi+1]
+				es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
+				es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
+				es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
+				es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
+				wpPred, _ := wst.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+				if nbits < 15 {
+					fr.buf, fr.bits = buf, nbits
+					fr.refill()
+					buf, nbits = fr.buf, fr.bits
+				}
+				v := uint32(buf) & huffRootMask
+				e := root[v]
+				var tok uint32
+				if e.bits != 0xff {
+					b := int(e.bits)
+					if nbits < b {
+						fr.buf, fr.bits = buf, nbits
+						return prevProp9, fr.failEOF(b)
+					}
+					buf >>= uint(b)
+					nbits -= b
+					tok = uint32(e.sym)
+				} else {
+					fr.buf, fr.bits = buf, nbits
+					var perr error
+					tok, perr = fr.readPrefixSlow(ht, v)
+					if perr != nil {
+						return prevProp9, perr
+					}
+					buf, nbits = fr.buf, fr.bits
+				}
+				var u uint32
+				if tok < cfg.split {
+					u = tok
+				} else {
+					fr.buf, fr.bits = buf, nbits
+					var uerr error
+					u, uerr = fr.readHybridFast(cfg, tok)
+					if uerr != nil {
+						return prevProp9, uerr
+					}
+					buf, nbits = fr.buf, fr.bits
+				}
+				diff := int64(unpackSigned(u))*mul + off
+				var predVal int64
+				if pred == 6 {
+					predVal = (wpPred + 3) >> 3
+				} else if pred == 5 {
+					predVal = clamp64(wv+nv-nwv, min(wv, nv), max(wv, nv))
+				} else {
+					predVal = modPredict(pred, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
+				}
+				val := int32(diff + predVal)
+				curRow[x] = val
+				v3 := int64(val) << 3
+				dst := &wpCur[xi]
+				dst.err = int32(wpPred - v3)
+				d0 := wst.lastSub[0] - v3
+				if d0 < 0 {
+					d0 = -d0
+				}
+				dst.sub[0] = uint32((d0 + 3) >> 3)
+				d1 := wst.lastSub[1] - v3
+				if d1 < 0 {
+					d1 = -d1
+				}
+				dst.sub[1] = uint32((d1 + 3) >> 3)
+				d2 := wst.lastSub[2] - v3
+				if d2 < 0 {
+					d2 = -d2
+				}
+				dst.sub[2] = uint32((d2 + 3) >> 3)
+				d3 := wst.lastSub[3] - v3
+				if d3 < 0 {
+					d3 = -d3
+				}
+				dst.sub[3] = uint32((d3 + 3) >> 3)
+			}
+			fr.buf, fr.bits = buf, nbits
+			return prevProp9, nil
+		}
+		for x := xStart; x < xEnd; x++ {
+			wv := int64(curRow[x-1])
+			nv := int64(prevRow[x])
+			nwv := int64(prevRow[x-1])
+			nev := int64(prevRow[x+1])
+			nnv := int64(prev2Row[x])
+			var neev, wwv int64
+			if needNEE {
+				neev = int64(prevRow[x+2])
+			}
+			if needWW {
+				wwv = int64(curRow[x-2])
+			}
+			xi := x + 2
+			cW := &wpCur[xi-1]
+			cWW := &wpCur[xi-2]
+			pN := &wpPrev[xi]
+			pNW := &wpPrev[xi-1]
+			pNE := &wpPrev[xi+1]
+			es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
+			es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
+			es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
+			es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
+			wpPred, maxErr := wst.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+			var p8 int32
+			if needProp8 {
+				curP9 := wv + nv - nwv
+				p8 = int32(wv - prevProp9)
+				prevProp9 = curP9
+			}
+			idx := uint32(0)
+			for {
+				nd := &nodes[idx]
+				p := nd.property
+				if p < 0 {
+					break
+				}
+				var pv int32
+				switch p {
+				case 2:
+					pv = prop2
+				case 3:
+					pv = int32(x)
+				case 4:
+					pv = absInt32Safe(nv)
+				case 5:
+					pv = absInt32Safe(wv)
+				case 6:
+					pv = int32(nv)
+				case 7:
+					pv = int32(wv)
+				case 8:
+					pv = p8
+				case 9:
+					pv = int32(wv + nv - nwv)
+				case 10:
+					pv = int32(wv - nwv)
+				case 11:
+					pv = int32(nwv - nv)
+				case 12:
+					pv = int32(nv - nev)
+				case 13:
+					pv = int32(nv - nnv)
+				case 14:
+					pv = int32(wv - wwv)
+				case 15:
+					pv = maxErr
+				default:
+					pv = props[p]
+				}
+				if pv > nd.value {
+					idx = nd.left
+				} else {
+					idx = nd.right
+				}
+			}
+			ln := &nodes[idx]
+			cl := clusters[ln.ctx]
+			ht := &huff[cl]
+			if nbits < 15 {
+				fr.buf, fr.bits = buf, nbits
+				fr.refill()
+				buf, nbits = fr.buf, fr.bits
+			}
+			v := uint32(buf) & huffRootMask
+			e := ht.root[v]
+			var tok uint32
+			if e.bits != 0xff {
+				b := int(e.bits)
+				if nbits < b {
+					fr.buf, fr.bits = buf, nbits
+					return prevProp9, fr.failEOF(b)
+				}
+				buf >>= uint(b)
+				nbits -= b
+				tok = uint32(e.sym)
+			} else {
+				fr.buf, fr.bits = buf, nbits
+				var perr error
+				tok, perr = fr.readPrefixSlow(ht, v)
+				if perr != nil {
+					return prevProp9, perr
+				}
+				buf, nbits = fr.buf, fr.bits
+			}
+			cfg := configs[cl]
+			var u uint32
+			if tok < cfg.split {
+				u = tok
+			} else {
+				fr.buf, fr.bits = buf, nbits
+				var uerr error
+				u, uerr = fr.readHybridFast(cfg, tok)
+				if uerr != nil {
+					return prevProp9, uerr
+				}
+				buf, nbits = fr.buf, fr.bits
+			}
+			diff := int64(unpackSigned(u))*int64(ln.multiplier) + int64(ln.offset)
+			var predVal int64
+			if ln.predictor == 6 {
+				predVal = (wpPred + 3) >> 3
+			} else if ln.predictor == 5 {
+				predVal = clamp64(wv+nv-nwv, min(wv, nv), max(wv, nv))
+			} else {
+				predVal = modPredict(ln.predictor, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
+			}
+			val := int32(diff + predVal)
+			curRow[x] = val
+			v3 := int64(val) << 3
+			dst := &wpCur[xi]
+			dst.err = int32(wpPred - v3)
+			d0 := wst.lastSub[0] - v3
+			if d0 < 0 {
+				d0 = -d0
+			}
+			dst.sub[0] = uint32((d0 + 3) >> 3)
+			d1 := wst.lastSub[1] - v3
+			if d1 < 0 {
+				d1 = -d1
+			}
+			dst.sub[1] = uint32((d1 + 3) >> 3)
+			d2 := wst.lastSub[2] - v3
+			if d2 < 0 {
+				d2 = -d2
+			}
+			dst.sub[2] = uint32((d2 + 3) >> 3)
+			d3 := wst.lastSub[3] - v3
+			if d3 < 0 {
+				d3 = -d3
+			}
+			dst.sub[3] = uint32((d3 + 3) >> 3)
+		}
+		fr.buf, fr.bits = buf, nbits
+		if needProp9 && !needProp8 && xEnd > xStart {
+			lx := xEnd - 1
+			prevProp9 = int64(curRow[lx-1]) + int64(prevRow[lx]) - int64(prevRow[lx-1])
+		}
+		return prevProp9, nil
+	}
 	for x := xStart; x < xEnd; x++ {
 		wv := int64(curRow[x-1])
 		nv := int64(prevRow[x])
@@ -1621,53 +2222,53 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 		es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
 		es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
 		wpPred, maxErr := wst.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
-		if needProp3 {
-			props[3] = int32(x)
-		}
-		if needProp15 {
-			props[15] = maxErr
-		}
-		if needProp4 {
-			props[4] = absInt32Safe(nv)
-		}
-		if needProp5 {
-			props[5] = absInt32Safe(wv)
-		}
-		if needProp6 {
-			props[6] = int32(nv)
-		}
-		if needProp7 {
-			props[7] = int32(wv)
-		}
-		if needProp89 {
-			curProp9 := wv + nv - nwv
-			if needProp8 {
-				props[8] = int32(wv - prevProp9)
-			}
-			if needProp9 {
-				props[9] = int32(curProp9)
-			}
-			prevProp9 = curProp9
-		}
-		if needProp10 {
-			props[10] = int32(wv - nwv)
-		}
-		if needProp11 {
-			props[11] = int32(nwv - nv)
-		}
-		if needProp12 {
-			props[12] = int32(nv - nev)
-		}
-		if needProp13 {
-			props[13] = int32(nv - nnv)
-		}
-		if needProp14 {
-			props[14] = int32(wv - wwv)
+		var p8 int32
+		if needProp8 {
+			curP9 := wv + nv - nwv
+			p8 = int32(wv - prevProp9)
+			prevProp9 = curP9
 		}
 		idx := uint32(0)
-		for nodes[idx].property >= 0 {
+		for {
 			nd := &nodes[idx]
-			if props[nd.property] > nd.value {
+			p := nd.property
+			if p < 0 {
+				break
+			}
+			var pv int32
+			switch p {
+			case 2:
+				pv = prop2
+			case 3:
+				pv = int32(x)
+			case 4:
+				pv = absInt32Safe(nv)
+			case 5:
+				pv = absInt32Safe(wv)
+			case 6:
+				pv = int32(nv)
+			case 7:
+				pv = int32(wv)
+			case 8:
+				pv = p8
+			case 9:
+				pv = int32(wv + nv - nwv)
+			case 10:
+				pv = int32(wv - nwv)
+			case 11:
+				pv = int32(nwv - nv)
+			case 12:
+				pv = int32(nv - nev)
+			case 13:
+				pv = int32(nv - nnv)
+			case 14:
+				pv = int32(wv - wwv)
+			case 15:
+				pv = maxErr
+			default:
+				pv = props[p]
+			}
+			if pv > nd.value {
 				idx = nd.left
 			} else {
 				idx = nd.right
@@ -1676,11 +2277,7 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 		ln := &nodes[idx]
 		var u uint32
 		var err error
-		if mode == 2 {
-			u, err = fr.readUintPrefixNoLZ(int(ln.ctx))
-		} else if mode == 0 {
-			u, err = fr.readUintANSNoLZ(int(ln.ctx))
-		} else if mode == 1 {
+		if mode == 1 {
 			u, err = fr.readUintANSLZ(int(ln.ctx))
 		} else {
 			u, err = fr.readUintPrefixLZ(int(ln.ctx))
@@ -1723,28 +2320,279 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 		}
 		dst.sub[3] = uint32((d3 + 3) >> 3)
 	}
+	if needProp9 && !needProp8 && xEnd > xStart {
+		lx := xEnd - 1
+		prevProp9 = int64(curRow[lx-1]) + int64(prevRow[lx]) - int64(prevRow[lx-1])
+	}
 	return prevProp9, nil
 }
 
-// decodeModularInnerNoWPRow 无闭包零边界分支解码未启用WP且无前序参考通道的内区扫描行
+// decodeModularInnerNoWPRow 无闭包零边界分支解码未启用WP且无前序参考通道的内区扫描行，按需计算MA属性并对rANS模式寄存器化
 // 入参: curRow 当前行切片, prevRow 上一行切片, prev2Row 上两行切片, xStart 内区起始横坐标, xEnd 内区结束横坐标, nodes 局部MA子树, props 属性数组, fr 寄存器化熵读取器, propMask 属性掩码, mode 熵解码特化模式, needNE 是否需读取右上邻, needNN 是否需读取上两行, needNEE 是否需读取右上两列, needWW 是否需读取左两列, prevProp9 上一像素属性9初值
 // 返回: int64 行尾更新后的属性9值, error 熵解码错误
 func decodeModularInnerNoWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int, nodes []maNode, props []int32, fr *entropyFastReader, propMask uint32, mode int, needNE, needNN, needNEE, needWW bool, prevProp9 int64) (int64, error) {
-	needProp3 := (propMask & (1 << 3)) != 0
-	needProp4 := (propMask & (1 << 4)) != 0
-	needProp5 := (propMask & (1 << 5)) != 0
-	needProp6 := (propMask & (1 << 6)) != 0
-	needProp7 := (propMask & (1 << 7)) != 0
-	needProp8 := (propMask & (1 << 8)) != 0
-	needProp9 := (propMask & (1 << 9)) != 0
-	needProp89 := needProp8 || needProp9
-	needProp10 := (propMask & (1 << 10)) != 0
-	needProp11 := (propMask & (1 << 11)) != 0
-	needProp12 := (propMask & (1 << 12)) != 0
-	needProp13 := (propMask & (1 << 13)) != 0
-	needProp14 := (propMask & (1 << 14)) != 0
 	_ = curRow[xEnd-1]
 	_ = prevRow[xEnd-1]
+	prop2 := props[2]
+	needProp8 := (propMask & (1 << 8)) != 0
+	needProp9 := (propMask & (1 << 9)) != 0
+	if mode == 0 {
+		state := fr.state
+		buf := fr.buf
+		nbits := fr.bits
+		clusters := fr.clusters
+		configs := fr.configs
+		ansTable := fr.ansTable
+		for x := xStart; x < xEnd; x++ {
+			wv := int64(curRow[x-1])
+			nv := int64(prevRow[x])
+			nwv := int64(prevRow[x-1])
+			var nev, nnv, neev, wwv int64
+			if needNE {
+				nev = int64(prevRow[x+1])
+			}
+			if needNN {
+				nnv = int64(prev2Row[x])
+			}
+			if needNEE {
+				neev = int64(prevRow[x+2])
+			}
+			if needWW {
+				wwv = int64(curRow[x-2])
+			}
+			var p8 int32
+			if needProp8 {
+				curP9 := wv + nv - nwv
+				p8 = int32(wv - prevProp9)
+				prevProp9 = curP9
+			}
+			idx := uint32(0)
+			for {
+				nd := &nodes[idx]
+				p := nd.property
+				if p < 0 {
+					break
+				}
+				var pv int32
+				switch p {
+				case 2:
+					pv = prop2
+				case 3:
+					pv = int32(x)
+				case 4:
+					pv = absInt32Safe(nv)
+				case 5:
+					pv = absInt32Safe(wv)
+				case 6:
+					pv = int32(nv)
+				case 7:
+					pv = int32(wv)
+				case 8:
+					pv = p8
+				case 9:
+					pv = int32(wv + nv - nwv)
+				case 10:
+					pv = int32(wv - nwv)
+				case 11:
+					pv = int32(nwv - nv)
+				case 12:
+					pv = int32(nv - nev)
+				case 13:
+					pv = int32(nv - nnv)
+				case 14:
+					pv = int32(wv - wwv)
+				default:
+					pv = props[p]
+				}
+				if pv > nd.value {
+					idx = nd.left
+				} else {
+					idx = nd.right
+				}
+			}
+			ln := &nodes[idx]
+			cl := clusters[ln.ctx]
+			e := ansTable[(uint32(cl)<<ansLogTabSize)|(state&ansTabMask)]
+			tok := e & 0xff
+			state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+			if state < (1 << 16) {
+				if nbits < 16 {
+					fr.buf, fr.bits = buf, nbits
+					fr.refill()
+					buf, nbits = fr.buf, fr.bits
+					if nbits < 16 {
+						fr.state = state
+						return prevProp9, fr.failEOF(16)
+					}
+				}
+				state = (state << 16) | uint32(buf&0xffff)
+				buf >>= 16
+				nbits -= 16
+			}
+			cfg := configs[cl]
+			var u uint32
+			if tok < cfg.split {
+				u = tok
+			} else {
+				fr.state, fr.buf, fr.bits = state, buf, nbits
+				var uerr error
+				u, uerr = fr.readHybridFast(cfg, tok)
+				if uerr != nil {
+					return prevProp9, uerr
+				}
+				buf, nbits = fr.buf, fr.bits
+			}
+			diff := int64(unpackSigned(u))*int64(ln.multiplier) + int64(ln.offset)
+			var predVal int64
+			if ln.predictor == 5 {
+				predVal = clamp64(wv+nv-nwv, min(wv, nv), max(wv, nv))
+			} else if ln.predictor == 0 {
+				predVal = 0
+			} else {
+				predVal = modPredict(ln.predictor, wv, nv, nwv, nev, nnv, neev, wwv, 0)
+			}
+			curRow[x] = int32(diff + predVal)
+		}
+		fr.state, fr.buf, fr.bits = state, buf, nbits
+		if needProp9 && !needProp8 && xEnd > xStart {
+			lx := xEnd - 1
+			prevProp9 = int64(curRow[lx-1]) + int64(prevRow[lx]) - int64(prevRow[lx-1])
+		}
+		return prevProp9, nil
+	}
+	if mode == 2 {
+		buf := fr.buf
+		nbits := fr.bits
+		clusters := fr.clusters
+		configs := fr.configs
+		huff := fr.huff
+		for x := xStart; x < xEnd; x++ {
+			wv := int64(curRow[x-1])
+			nv := int64(prevRow[x])
+			nwv := int64(prevRow[x-1])
+			var nev, nnv, neev, wwv int64
+			if needNE {
+				nev = int64(prevRow[x+1])
+			}
+			if needNN {
+				nnv = int64(prev2Row[x])
+			}
+			if needNEE {
+				neev = int64(prevRow[x+2])
+			}
+			if needWW {
+				wwv = int64(curRow[x-2])
+			}
+			var p8 int32
+			if needProp8 {
+				curP9 := wv + nv - nwv
+				p8 = int32(wv - prevProp9)
+				prevProp9 = curP9
+			}
+			idx := uint32(0)
+			for {
+				nd := &nodes[idx]
+				p := nd.property
+				if p < 0 {
+					break
+				}
+				var pv int32
+				switch p {
+				case 2:
+					pv = prop2
+				case 3:
+					pv = int32(x)
+				case 4:
+					pv = absInt32Safe(nv)
+				case 5:
+					pv = absInt32Safe(wv)
+				case 6:
+					pv = int32(nv)
+				case 7:
+					pv = int32(wv)
+				case 8:
+					pv = p8
+				case 9:
+					pv = int32(wv + nv - nwv)
+				case 10:
+					pv = int32(wv - nwv)
+				case 11:
+					pv = int32(nwv - nv)
+				case 12:
+					pv = int32(nv - nev)
+				case 13:
+					pv = int32(nv - nnv)
+				case 14:
+					pv = int32(wv - wwv)
+				default:
+					pv = props[p]
+				}
+				if pv > nd.value {
+					idx = nd.left
+				} else {
+					idx = nd.right
+				}
+			}
+			ln := &nodes[idx]
+			cl := clusters[ln.ctx]
+			ht := &huff[cl]
+			if nbits < 15 {
+				fr.buf, fr.bits = buf, nbits
+				fr.refill()
+				buf, nbits = fr.buf, fr.bits
+			}
+			v := uint32(buf) & huffRootMask
+			e := ht.root[v]
+			var tok uint32
+			if e.bits != 0xff {
+				b := int(e.bits)
+				if nbits < b {
+					fr.buf, fr.bits = buf, nbits
+					return prevProp9, fr.failEOF(b)
+				}
+				buf >>= uint(b)
+				nbits -= b
+				tok = uint32(e.sym)
+			} else {
+				fr.buf, fr.bits = buf, nbits
+				var perr error
+				tok, perr = fr.readPrefixSlow(ht, v)
+				if perr != nil {
+					return prevProp9, perr
+				}
+				buf, nbits = fr.buf, fr.bits
+			}
+			cfg := configs[cl]
+			var u uint32
+			if tok < cfg.split {
+				u = tok
+			} else {
+				fr.buf, fr.bits = buf, nbits
+				var uerr error
+				u, uerr = fr.readHybridFast(cfg, tok)
+				if uerr != nil {
+					return prevProp9, uerr
+				}
+				buf, nbits = fr.buf, fr.bits
+			}
+			diff := int64(unpackSigned(u))*int64(ln.multiplier) + int64(ln.offset)
+			var predVal int64
+			if ln.predictor == 5 {
+				predVal = clamp64(wv+nv-nwv, min(wv, nv), max(wv, nv))
+			} else if ln.predictor == 0 {
+				predVal = 0
+			} else {
+				predVal = modPredict(ln.predictor, wv, nv, nwv, nev, nnv, neev, wwv, 0)
+			}
+			curRow[x] = int32(diff + predVal)
+		}
+		fr.buf, fr.bits = buf, nbits
+		if needProp9 && !needProp8 && xEnd > xStart {
+			lx := xEnd - 1
+			prevProp9 = int64(curRow[lx-1]) + int64(prevRow[lx]) - int64(prevRow[lx-1])
+		}
+		return prevProp9, nil
+	}
 	for x := xStart; x < xEnd; x++ {
 		wv := int64(curRow[x-1])
 		nv := int64(prevRow[x])
@@ -1762,50 +2610,51 @@ func decodeModularInnerNoWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd i
 		if needWW {
 			wwv = int64(curRow[x-2])
 		}
-		if needProp3 {
-			props[3] = int32(x)
-		}
-		if needProp4 {
-			props[4] = absInt32Safe(nv)
-		}
-		if needProp5 {
-			props[5] = absInt32Safe(wv)
-		}
-		if needProp6 {
-			props[6] = int32(nv)
-		}
-		if needProp7 {
-			props[7] = int32(wv)
-		}
-		if needProp89 {
-			curProp9 := wv + nv - nwv
-			if needProp8 {
-				props[8] = int32(wv - prevProp9)
-			}
-			if needProp9 {
-				props[9] = int32(curProp9)
-			}
-			prevProp9 = curProp9
-		}
-		if needProp10 {
-			props[10] = int32(wv - nwv)
-		}
-		if needProp11 {
-			props[11] = int32(nwv - nv)
-		}
-		if needProp12 {
-			props[12] = int32(nv - nev)
-		}
-		if needProp13 {
-			props[13] = int32(nv - nnv)
-		}
-		if needProp14 {
-			props[14] = int32(wv - wwv)
+		var p8 int32
+		if needProp8 {
+			curP9 := wv + nv - nwv
+			p8 = int32(wv - prevProp9)
+			prevProp9 = curP9
 		}
 		idx := uint32(0)
-		for nodes[idx].property >= 0 {
+		for {
 			nd := &nodes[idx]
-			if props[nd.property] > nd.value {
+			p := nd.property
+			if p < 0 {
+				break
+			}
+			var pv int32
+			switch p {
+			case 2:
+				pv = prop2
+			case 3:
+				pv = int32(x)
+			case 4:
+				pv = absInt32Safe(nv)
+			case 5:
+				pv = absInt32Safe(wv)
+			case 6:
+				pv = int32(nv)
+			case 7:
+				pv = int32(wv)
+			case 8:
+				pv = p8
+			case 9:
+				pv = int32(wv + nv - nwv)
+			case 10:
+				pv = int32(wv - nwv)
+			case 11:
+				pv = int32(nwv - nv)
+			case 12:
+				pv = int32(nv - nev)
+			case 13:
+				pv = int32(nv - nnv)
+			case 14:
+				pv = int32(wv - wwv)
+			default:
+				pv = props[p]
+			}
+			if pv > nd.value {
 				idx = nd.left
 			} else {
 				idx = nd.right
@@ -1814,11 +2663,7 @@ func decodeModularInnerNoWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd i
 		ln := &nodes[idx]
 		var u uint32
 		var err error
-		if mode == 0 {
-			u, err = fr.readUintANSNoLZ(int(ln.ctx))
-		} else if mode == 2 {
-			u, err = fr.readUintPrefixNoLZ(int(ln.ctx))
-		} else if mode == 1 {
+		if mode == 1 {
 			u, err = fr.readUintANSLZ(int(ln.ctx))
 		} else {
 			u, err = fr.readUintPrefixLZ(int(ln.ctx))
@@ -1836,6 +2681,10 @@ func decodeModularInnerNoWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd i
 			predVal = modPredict(ln.predictor, wv, nv, nwv, nev, nnv, neev, wwv, 0)
 		}
 		curRow[x] = int32(diff + predVal)
+	}
+	if needProp9 && !needProp8 && xEnd > xStart {
+		lx := xEnd - 1
+		prevProp9 = int64(curRow[lx-1]) + int64(prevRow[lx]) - int64(prevRow[lx-1])
 	}
 	return prevProp9, nil
 }
@@ -2274,66 +3123,35 @@ func inverseRCT(mi *modularImage, tr *modularTransform) error {
 		return nil
 	}
 	perm := tr.rctType / 7
-	typ := tr.rctType % 7
+	typ := int64(tr.rctType % 7)
 	i0 := perm % 3
 	i1 := (perm + 1 + perm/3) % 3
 	i2 := (perm + 2 - perm/3) % 3
 	ch := [3][]int32{c0, c1, c2}
 	o0, o1, o2 := ch[i0], ch[i1], ch[i2]
-	_ = c0[n-1]
-	_ = c1[n-1]
-	_ = c2[n-1]
-	_ = o0[n-1]
-	_ = o1[n-1]
-	_ = o2[n-1]
-	switch typ {
-	case 0:
-		for i := range n {
-			a, b, c := c0[i], c1[i], c2[i]
-			o0[i], o1[i], o2[i] = a, b, c
-		}
-	case 1:
-		for i := range n {
-			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
-			c += a
-			o0[i], o1[i], o2[i] = int32(a), int32(b), int32(c)
-		}
-	case 2:
-		for i := range n {
-			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
-			b += a
-			o0[i], o1[i], o2[i] = int32(a), int32(b), int32(c)
-		}
-	case 3:
-		for i := range n {
-			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
-			c += a
-			b += a
-			o0[i], o1[i], o2[i] = int32(a), int32(b), int32(c)
-		}
-	case 4:
-		for i := range n {
-			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
-			b += (a + c) >> 1
-			o0[i], o1[i], o2[i] = int32(a), int32(b), int32(c)
-		}
-	case 5:
-		for i := range n {
-			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
-			c += a
-			b += (a + c) >> 1
-			o0[i], o1[i], o2[i] = int32(a), int32(b), int32(c)
-		}
-	case 6:
-		for i := range n {
-			a, b, c := int64(c0[i]), int64(c1[i]), int64(c2[i])
-			tmp := a - (c >> 1)
-			e := c + tmp
-			f := tmp - (b >> 1)
-			d := f + b
-			o0[i], o1[i], o2[i] = int32(d), int32(e), int32(f)
-		}
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 {
+		args := inverseRCTArgs{c0: &c0[0], c1: &c1[0], c2: &c2[0], o0: &o0[0], o1: &o1[0], o2: &o2[0], n: int64(n), typ: typ}
+		inverseRCTSIMD(&args)
+		return nil
 	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := w * n / nw
+		e := (w + 1) * n / nw
+		args := inverseRCTArgs{c0: &c0[s], c1: &c1[s], c2: &c2[s], o0: &o0[s], o1: &o1[s], o2: &o2[s], n: int64(e - s), typ: typ}
+		go func(a inverseRCTArgs) {
+			inverseRCTSIMD(&a)
+			wg.Done()
+		}(args)
+	}
+	args := inverseRCTArgs{c0: &c0[0], c1: &c1[0], c2: &c2[0], o0: &o0[0], o1: &o1[0], o2: &o2[0], n: int64(n / nw), typ: typ}
+	inverseRCTSIMD(&args)
+	wg.Wait()
 	return nil
 }
 
@@ -2482,61 +3300,63 @@ func squeezeTendency(a, b, c int64) int64 {
 	return 0
 }
 
-// horizISqueezeInto 将水平均值通道与残差通道合成为水平方向两倍宽度的原始通道并写入预分配目标缓冲
+// horizISqueezeInto 将水平均值通道与残差通道按多核行分片合成为水平方向两倍宽度的原始通道并写入预分配目标缓冲
 // 入参: in1 低频均值通道, in2 水平高频残差通道, out 预分配目标像素切片
 // 返回: modularChannel 逆变换还原后的通道
 func horizISqueezeInto(in1, in2 modularChannel, out []int32) modularChannel {
 	w1, w2, h := in1.w, in2.w, in1.h
 	outW := w1 + w2
-	for y := range h {
-		r1 := in1.data[y*w1 : (y+1)*w1]
-		r2 := in2.data[y*w2 : (y+1)*w2]
-		ro := out[y*outW : (y+1)*outW]
-		if w2 > 0 {
-			_ = r1[w1-1]
-			_ = r2[w2-1]
-			_ = ro[outW-1]
-			avg := int64(r1[0])
-			residu := int64(r2[0])
-			nextAvg := avg
-			if w1 > 1 {
-				nextAvg = int64(r1[1])
-			}
-			diff := residu + squeezeTendency(avg, avg, nextAvg)
-			first := avg + diff/2
-			second := first - diff
-			ro[0] = int32(first)
-			ro[1] = int32(second)
-			left := second
-			for x := 1; x < w2-1; x++ {
-				avg = int64(r1[x])
-				residu = int64(r2[x])
-				nextAvg = int64(r1[x+1])
-				diff = residu + squeezeTendency(left, avg, nextAvg)
-				first = avg + diff/2
-				second = first - diff
-				ro[x<<1] = int32(first)
-				ro[(x<<1)+1] = int32(second)
-				left = second
-			}
-			if w2 > 1 {
-				last := w2 - 1
-				avg = int64(r1[last])
-				residu = int64(r2[last])
-				nextAvg = avg
-				if w1 > w2 {
-					nextAvg = int64(r1[w2])
+	parallelRows(outW, h, func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
+			r1 := in1.data[y*w1 : (y+1)*w1]
+			r2 := in2.data[y*w2 : (y+1)*w2]
+			ro := out[y*outW : (y+1)*outW]
+			if w2 > 0 {
+				_ = r1[w1-1]
+				_ = r2[w2-1]
+				_ = ro[outW-1]
+				avg := int64(r1[0])
+				residu := int64(r2[0])
+				nextAvg := avg
+				if w1 > 1 {
+					nextAvg = int64(r1[1])
 				}
-				diff = residu + squeezeTendency(left, avg, nextAvg)
-				first = avg + diff/2
-				ro[last<<1] = int32(first)
-				ro[(last<<1)+1] = int32(first - diff)
+				diff := residu + squeezeTendency(avg, avg, nextAvg)
+				first := avg + diff/2
+				second := first - diff
+				ro[0] = int32(first)
+				ro[1] = int32(second)
+				left := second
+				for x := 1; x < w2-1; x++ {
+					avg = int64(r1[x])
+					residu = int64(r2[x])
+					nextAvg = int64(r1[x+1])
+					diff = residu + squeezeTendency(left, avg, nextAvg)
+					first = avg + diff/2
+					second = first - diff
+					ro[x<<1] = int32(first)
+					ro[(x<<1)+1] = int32(second)
+					left = second
+				}
+				if w2 > 1 {
+					last := w2 - 1
+					avg = int64(r1[last])
+					residu = int64(r2[last])
+					nextAvg = avg
+					if w1 > w2 {
+						nextAvg = int64(r1[w2])
+					}
+					diff = residu + squeezeTendency(left, avg, nextAvg)
+					first = avg + diff/2
+					ro[last<<1] = int32(first)
+					ro[(last<<1)+1] = int32(first - diff)
+				}
+			}
+			if w1 > w2 {
+				ro[w2<<1] = r1[w2]
 			}
 		}
-		if w1 > w2 {
-			ro[w2<<1] = r1[w2]
-		}
-	}
+	})
 	hs := in1.hshift
 	if hs > 0 {
 		hs--
@@ -2544,91 +3364,94 @@ func horizISqueezeInto(in1, in2 modularChannel, out []int32) modularChannel {
 	return modularChannel{w: outW, h: h, hshift: hs, vshift: in1.vshift, decoded: true, data: out}
 }
 
-// vertISqueezeInto 将垂直均值通道与残差通道合成为垂直方向两倍高度的原始通道并写入预分配目标缓冲
+// vertISqueezeStrip 对指定列区间[x0,x1)按行序调用SIMD内核执行垂直逆Squeeze重建
+// 入参: d1 均值平面数据, d2 残差平面数据, out 目标平面数据, w 通道宽度, h1 均值高度, h2 残差高度, x0 起始列, x1 结束列（不含）
+func vertISqueezeStrip(d1, d2, out []int32, w, h1, h2, x0, x1 int) {
+	cnt := int64(x1 - x0)
+	if cnt <= 0 {
+		return
+	}
+	r1Next0 := &d1[x0]
+	if h1 > 1 {
+		r1Next0 = &d1[w+x0]
+	}
+	a0 := vertISqueezeRowArgs{
+		r1:     &d1[x0],
+		r2:     &d2[x0],
+		r1Next: r1Next0,
+		roTop:  &d1[x0],
+		ro0:    &out[x0],
+		ro1:    &out[w+x0],
+		n:      cnt,
+	}
+	vertISqueezeRowSIMD(&a0)
+	for y := 1; y < h2-1; y++ {
+		off := y*w + x0
+		args := vertISqueezeRowArgs{
+			r1:     &d1[off],
+			r2:     &d2[off],
+			r1Next: &d1[(y+1)*w+x0],
+			roTop:  &out[(2*y-1)*w+x0],
+			ro0:    &out[(2*y)*w+x0],
+			ro1:    &out[(2*y+1)*w+x0],
+			n:      cnt,
+		}
+		vertISqueezeRowSIMD(&args)
+	}
+	if h2 > 1 {
+		last := h2 - 1
+		off := last*w + x0
+		r1NextLast := &d1[off]
+		if h1 > h2 {
+			r1NextLast = &d1[h2*w+x0]
+		}
+		args := vertISqueezeRowArgs{
+			r1:     &d1[off],
+			r2:     &d2[off],
+			r1Next: r1NextLast,
+			roTop:  &out[(2*last-1)*w+x0],
+			ro0:    &out[(2*last)*w+x0],
+			ro1:    &out[(2*last+1)*w+x0],
+			n:      cnt,
+		}
+		vertISqueezeRowSIMD(&args)
+	}
+}
+
+// vertISqueezeInto 使用SIMD与对齐64像素列块多核并行将垂直均值与残差通道合成为两倍高度原始通道
 // 入参: in1 低频均值通道, in2 垂直高频残差通道, out 预分配目标像素切片
 // 返回: modularChannel 逆变换还原后的通道
 func vertISqueezeInto(in1, in2 modularChannel, out []int32) modularChannel {
 	w, h1, h2 := in1.w, in1.h, in2.h
 	outH := h1 + h2
 	if w > 0 && h2 > 0 {
-		r1 := in1.data[:w]
-		r2 := in2.data[:w]
-		ro0 := out[:w]
-		ro1 := out[w : 2*w]
-		_ = r1[w-1]
-		_ = r2[w-1]
-		_ = ro0[w-1]
-		_ = ro1[w-1]
-		if h1 > 1 {
-			r1Next := in1.data[w : 2*w]
-			_ = r1Next[w-1]
-			for x := range w {
-				avg := int64(r1[x])
-				diff := int64(r2[x]) + squeezeTendency(avg, avg, int64(r1Next[x]))
-				first := avg + diff/2
-				ro0[x] = int32(first)
-				ro1[x] = int32(first - diff)
-			}
+		d1, d2 := in1.data, in2.data
+		nw := runtime.GOMAXPROCS(0)
+		if nw <= 1 || w*h2 < 65536 || w < 128 {
+			vertISqueezeStrip(d1, d2, out, w, h1, h2, 0, w)
 		} else {
-			for x := range w {
-				avg := int64(r1[x])
-				diff := int64(r2[x])
-				first := avg + diff/2
-				ro0[x] = int32(first)
-				ro1[x] = int32(first - diff)
+			blocks := (w + 63) / 64
+			if nw > blocks {
+				nw = blocks
 			}
-		}
-		for y := 1; y < h2-1; y++ {
-			r1 = in1.data[y*w : (y+1)*w]
-			r2 = in2.data[y*w : (y+1)*w]
-			r1Next := in1.data[(y+1)*w : (y+2)*w]
-			roTop := out[(2*y-1)*w : (2*y)*w]
-			ro0 = out[(2*y)*w : (2*y+1)*w]
-			ro1 = out[(2*y+1)*w : (2*y+2)*w]
-			_ = r1[w-1]
-			_ = r2[w-1]
-			_ = r1Next[w-1]
-			_ = roTop[w-1]
-			_ = ro0[w-1]
-			_ = ro1[w-1]
-			for x := range w {
-				avg := int64(r1[x])
-				diff := int64(r2[x]) + squeezeTendency(int64(roTop[x]), avg, int64(r1Next[x]))
-				first := avg + diff/2
-				ro0[x] = int32(first)
-				ro1[x] = int32(first - diff)
+			if maxW := (w * h2) / 32768; nw > maxW {
+				nw = maxW
 			}
-		}
-		if h2 > 1 {
-			last := h2 - 1
-			r1 = in1.data[last*w : (last+1)*w]
-			r2 = in2.data[last*w : (last+1)*w]
-			roTop := out[(2*last-1)*w : (2*last)*w]
-			ro0 = out[(2*last)*w : (2*last+1)*w]
-			ro1 = out[(2*last+1)*w : (2*last+2)*w]
-			_ = r1[w-1]
-			_ = r2[w-1]
-			_ = roTop[w-1]
-			_ = ro0[w-1]
-			_ = ro1[w-1]
-			if h1 > h2 {
-				r1Next := in1.data[h2*w : (h2+1)*w]
-				_ = r1Next[w-1]
-				for x := range w {
-					avg := int64(r1[x])
-					diff := int64(r2[x]) + squeezeTendency(int64(roTop[x]), avg, int64(r1Next[x]))
-					first := avg + diff/2
-					ro0[x] = int32(first)
-					ro1[x] = int32(first - diff)
-				}
+			if nw <= 1 {
+				vertISqueezeStrip(d1, d2, out, w, h1, h2, 0, w)
 			} else {
-				for x := range w {
-					avg := int64(r1[x])
-					diff := int64(r2[x]) + squeezeTendency(int64(roTop[x]), avg, avg)
-					first := avg + diff/2
-					ro0[x] = int32(first)
-					ro1[x] = int32(first - diff)
+				var wg sync.WaitGroup
+				wg.Add(nw - 1)
+				for i := 1; i < nw; i++ {
+					x0 := (i * blocks / nw) * 64
+					x1 := min(((i+1)*blocks/nw)*64, w)
+					go func(sx, ex int) {
+						vertISqueezeStrip(d1, d2, out, w, h1, h2, sx, ex)
+						wg.Done()
+					}(x0, x1)
 				}
+				vertISqueezeStrip(d1, d2, out, w, h1, h2, 0, min((blocks/nw)*64, w))
+				wg.Wait()
 			}
 		}
 	}
