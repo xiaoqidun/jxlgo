@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build amd64
+//go:build amd64 && !purego
 
 package jxlgo
 
@@ -205,6 +205,78 @@ func packInt32ToNRGBA8AVX2(args *packInt32RowArgs) int64
 //
 //go:noescape
 func horizISqueeze8RowsAVX2(args *horizISqueezeRowsArgs) int64
+
+// invGaborishRowAVX2 使用AVX2指令集8像素并行计算单行5x5对称逆Gaborish卷积
+// 入参: args 5行源指针、目标指针、长度与对称核系数参数结构体
+//
+//go:noescape
+func invGaborishRowAVX2(args *invGaborishRowArgs)
+
+// fdct2D8x8F64AVX2 使用AVX2指令集4列并行执行双精度8x8二维正向DCT
+// 入参: args 输入输出与常量表参数结构体
+//
+//go:noescape
+func fdct2D8x8F64AVX2(args *fdctColF64Args)
+
+// fdctCol8F64AVX2 使用AVX2指令集4列并行执行双精度8行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func fdctCol8F64AVX2(args *fdctColF64Args)
+
+// fdctCol16F64AVX2 使用AVX2指令集4列并行执行双精度16行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func fdctCol16F64AVX2(args *fdctColF64Args)
+
+// fdctCol32F64AVX2 使用AVX2指令集4列并行执行双精度32行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func fdctCol32F64AVX2(args *fdctColF64Args)
+
+// linearSRGBToXYBAVX2 使用AVX2指令集4像素并行双精度精确执行线性sRGB至XYB转换，遇非零越界或非有限值提前返回已完成像素数
+// 入参: args 输入输出平面指针、长度、缩放矩阵与偏置参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func linearSRGBToXYBAVX2(args *linearSRGBToXYBArgs) int64
+
+// rgbToYCbCrAVX2 使用AVX2指令集4像素并行双精度精确执行RGB至JXL YCbCr转换
+// 入参: args 输入RGB指针、输出Cb/Y/Cr指针与长度参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func rgbToYCbCrAVX2(args *rgbToYCbCrArgs) int64
+
+// vertFSqueezeAvgRowAVX2 使用AVX2指令集8像素并行计算垂直正向Squeeze单行均值，遇超出27位安全范围样本提前返回
+// 入参: args 两源行指针、目标均值行指针与宽度参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func vertFSqueezeAvgRowAVX2(args *vertFSqueezeAvgRowArgs) int64
+
+// vertFSqueezeResRowAVX2 使用AVX2指令集8像素并行计算垂直正向Squeeze单行残差，遇超出27位安全范围样本提前返回
+// 入参: args 两源行、当前均值、下一均值、上方源行与目标残差行指针参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func vertFSqueezeResRowAVX2(args *vertFSqueezeResRowArgs) int64
+
+// horizFSqueezeAvgRowAVX2 使用AVX2指令集8对并行计算水平正向Squeeze单行均值，遇超出27位安全范围样本提前返回
+// 入参: args 源行指针、目标均值行指针与残差宽度参数结构体
+// 返回: int64 向量主循环已完成处理的均值像素数
+//
+//go:noescape
+func horizFSqueezeAvgRowAVX2(args *horizFSqueezeAvgRowArgs) int64
+
+// horizFSqueezeResRowAVX2 使用AVX2指令集8列并行计算水平正向Squeeze内区单行残差，遇超出27位安全范围样本提前返回
+// 入参: args 源行内区指针、均值行内区指针、目标残差指针与元素数参数结构体
+// 返回: int64 向量主循环已完成处理的残差列数
+//
+//go:noescape
+func horizFSqueezeResRowAVX2(args *horizFSqueezeResRowArgs) int64
 
 // gaborishRowSIMD 按硬件能力分发至AVX2或纯Go实现执行Gaborish单行卷积
 // 入参: args 行指针、长度与卷积权重参数结构体
@@ -688,4 +760,203 @@ func horizISqueeze8RowsSIMD(args *horizISqueezeRowsArgs) int {
 		return int(horizISqueeze8RowsAVX2(args))
 	}
 	return 0
+}
+
+// invGaborishRowSIMD 按硬件能力分发至AVX2或纯Go实现执行逆Gaborish 5x5单行卷积
+// 入参: args 5行源指针、目标指针、长度与对称核系数参数结构体
+func invGaborishRowSIMD(args *invGaborishRowArgs) {
+	if simdHasAVX2 {
+		invGaborishRowAVX2(args)
+		return
+	}
+	invGaborishRowGo(args)
+}
+
+// fdct2D8x8F64SIMD 按硬件能力分发至AVX2或纯Go实现执行双精度8x8二维正向DCT
+// 入参: args 输入输出与常量表参数结构体
+func fdct2D8x8F64SIMD(args *fdctColF64Args) {
+	if simdHasAVX2 {
+		fdct2D8x8F64AVX2(args)
+		return
+	}
+	fdct2D8x8F64Go(args)
+}
+
+// fdctCol8F64SIMD 按硬件能力与列对齐分发至AVX2或纯Go实现执行双精度8行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol8F64SIMD(args *fdctColF64Args) {
+	if simdHasAVX2 && args.cols > 0 && (args.cols&3) == 0 {
+		fdctCol8F64AVX2(args)
+		return
+	}
+	fdctCol8F64Go(args)
+}
+
+// fdctCol16F64SIMD 按硬件能力与列对齐分发至AVX2或纯Go实现执行双精度16行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol16F64SIMD(args *fdctColF64Args) {
+	if simdHasAVX2 && args.cols > 0 && (args.cols&3) == 0 {
+		fdctCol16F64AVX2(args)
+		return
+	}
+	fdctCol16F64Go(args)
+}
+
+// fdctCol32F64SIMD 按硬件能力与列对齐分发至AVX2或纯Go实现执行双精度32行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol32F64SIMD(args *fdctColF64Args) {
+	if simdHasAVX2 && args.cols > 0 && (args.cols&3) == 0 {
+		fdctCol32F64AVX2(args)
+		return
+	}
+	fdctCol32F64Go(args)
+}
+
+// linearSRGBToXYBSIMD 按硬件能力分发至AVX2或纯Go实现执行线性sRGB至XYB转换
+// 入参: args 输入输出平面指针、长度、缩放矩阵与偏置参数结构体
+func linearSRGBToXYBSIMD(args *linearSRGBToXYBArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.n >= 4 {
+		done := linearSRGBToXYBAVX2(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := *args
+		tail.r = (*float32)(unsafe.Add(unsafe.Pointer(args.r), off))
+		tail.g = (*float32)(unsafe.Add(unsafe.Pointer(args.g), off))
+		tail.b = (*float32)(unsafe.Add(unsafe.Pointer(args.b), off))
+		tail.xOut = (*float32)(unsafe.Add(unsafe.Pointer(args.xOut), off))
+		tail.yOut = (*float32)(unsafe.Add(unsafe.Pointer(args.yOut), off))
+		tail.bOut = (*float32)(unsafe.Add(unsafe.Pointer(args.bOut), off))
+		tail.n = args.n - done
+		linearSRGBToXYBGo(&tail)
+		return
+	}
+	linearSRGBToXYBGo(args)
+}
+
+// rgbToYCbCrSIMD 按硬件能力分发至AVX2或纯Go实现执行RGB至JXL YCbCr转换
+// 入参: args 输入RGB指针、输出Cb/Y/Cr指针与长度参数结构体
+func rgbToYCbCrSIMD(args *rgbToYCbCrArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.n >= 4 {
+		done := rgbToYCbCrAVX2(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := rgbToYCbCrArgs{
+			r:  (*float32)(unsafe.Add(unsafe.Pointer(args.r), off)),
+			g:  (*float32)(unsafe.Add(unsafe.Pointer(args.g), off)),
+			b:  (*float32)(unsafe.Add(unsafe.Pointer(args.b), off)),
+			cb: (*float32)(unsafe.Add(unsafe.Pointer(args.cb), off)),
+			y:  (*float32)(unsafe.Add(unsafe.Pointer(args.y), off)),
+			cr: (*float32)(unsafe.Add(unsafe.Pointer(args.cr), off)),
+			n:  args.n - done,
+		}
+		rgbToYCbCrGo(&tail)
+		return
+	}
+	rgbToYCbCrGo(args)
+}
+
+// vertFSqueezeAvgRowSIMD 按硬件能力分发至AVX2或纯Go实现执行垂直正向Squeeze单行均值计算
+// 入参: args 两源行指针、目标均值行指针与宽度参数结构体
+func vertFSqueezeAvgRowSIMD(args *vertFSqueezeAvgRowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.n >= 8 {
+		done := vertFSqueezeAvgRowAVX2(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := vertFSqueezeAvgRowArgs{
+			s0: (*int32)(unsafe.Add(unsafe.Pointer(args.s0), off)),
+			s1: (*int32)(unsafe.Add(unsafe.Pointer(args.s1), off)),
+			r1: (*int32)(unsafe.Add(unsafe.Pointer(args.r1), off)),
+			n:  args.n - done,
+		}
+		vertFSqueezeAvgRowGo(&tail)
+		return
+	}
+	vertFSqueezeAvgRowGo(args)
+}
+
+// vertFSqueezeResRowSIMD 按硬件能力分发至AVX2或纯Go实现执行垂直正向Squeeze单行残差计算
+// 入参: args 两源行、当前均值、下一均值、上方源行与目标残差行指针参数结构体
+func vertFSqueezeResRowSIMD(args *vertFSqueezeResRowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.n >= 8 {
+		done := vertFSqueezeResRowAVX2(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := vertFSqueezeResRowArgs{
+			s0:     (*int32)(unsafe.Add(unsafe.Pointer(args.s0), off)),
+			s1:     (*int32)(unsafe.Add(unsafe.Pointer(args.s1), off)),
+			r1:     (*int32)(unsafe.Add(unsafe.Pointer(args.r1), off)),
+			r1Next: (*int32)(unsafe.Add(unsafe.Pointer(args.r1Next), off)),
+			top:    (*int32)(unsafe.Add(unsafe.Pointer(args.top), off)),
+			r2:     (*int32)(unsafe.Add(unsafe.Pointer(args.r2), off)),
+			n:      args.n - done,
+		}
+		vertFSqueezeResRowGo(&tail)
+		return
+	}
+	vertFSqueezeResRowGo(args)
+}
+
+// horizFSqueezeAvgRowSIMD 按硬件能力分发至AVX2或纯Go实现执行水平正向Squeeze单行均值计算
+// 入参: args 源行指针、目标均值行指针与残差宽度参数结构体
+func horizFSqueezeAvgRowSIMD(args *horizFSqueezeAvgRowArgs) {
+	if args.w2 <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.w2 >= 8 {
+		done := horizFSqueezeAvgRowAVX2(args)
+		if done >= args.w2 {
+			return
+		}
+		tail := horizFSqueezeAvgRowArgs{
+			src: (*int32)(unsafe.Add(unsafe.Pointer(args.src), uintptr(done)*8)),
+			r1:  (*int32)(unsafe.Add(unsafe.Pointer(args.r1), uintptr(done)*4)),
+			w2:  args.w2 - done,
+		}
+		horizFSqueezeAvgRowGo(&tail)
+		return
+	}
+	horizFSqueezeAvgRowGo(args)
+}
+
+// horizFSqueezeResRowSIMD 按硬件能力分发至AVX2或纯Go实现执行水平正向Squeeze内区单行残差计算
+// 入参: args 源行内区指针、均值行内区指针、目标残差指针与元素数参数结构体
+func horizFSqueezeResRowSIMD(args *horizFSqueezeResRowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.n >= 8 {
+		done := horizFSqueezeResRowAVX2(args)
+		if done >= args.n {
+			return
+		}
+		tail := horizFSqueezeResRowArgs{
+			src: (*int32)(unsafe.Add(unsafe.Pointer(args.src), uintptr(done)*8)),
+			r1:  (*int32)(unsafe.Add(unsafe.Pointer(args.r1), uintptr(done)*4)),
+			r2:  (*int32)(unsafe.Add(unsafe.Pointer(args.r2), uintptr(done)*4)),
+			n:   args.n - done,
+		}
+		horizFSqueezeResRowGo(&tail)
+		return
+	}
+	horizFSqueezeResRowGo(args)
 }

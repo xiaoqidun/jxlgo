@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build arm64
+//go:build arm64 && !purego
 
 package jxlgo
 
@@ -184,6 +184,78 @@ func inverseRCTNEON(args *inverseRCTArgs) int64
 //
 //go:noescape
 func vertISqueezeRowNEON(args *vertISqueezeRowArgs) int64
+
+// invGaborishRowNEON 使用ARM64 NEON指令集4像素并行计算单行5x5对称逆Gaborish卷积
+// 入参: args 5行源指针、目标指针、长度与对称核系数参数结构体
+//
+//go:noescape
+func invGaborishRowNEON(args *invGaborishRowArgs)
+
+// fdct2D8x8F64NEON 使用ARM64 NEON指令集2列并行执行双精度8x8二维正向DCT
+// 入参: args 输入输出与常量表参数结构体
+//
+//go:noescape
+func fdct2D8x8F64NEON(args *fdctColF64Args)
+
+// fdctCol8F64NEON 使用ARM64 NEON指令集2列并行执行双精度8行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func fdctCol8F64NEON(args *fdctColF64Args)
+
+// fdctCol16F64NEON 使用ARM64 NEON指令集2列并行执行双精度16行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func fdctCol16F64NEON(args *fdctColF64Args)
+
+// fdctCol32F64NEON 使用ARM64 NEON指令集2列并行执行双精度32行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func fdctCol32F64NEON(args *fdctColF64Args)
+
+// linearSRGBToXYBNEON 使用ARM64 NEON指令集2像素并行双精度精确执行线性sRGB至XYB转换，遇非零越界或非有限值提前返回已完成像素数
+// 入参: args 输入输出平面指针、长度、缩放矩阵与偏置参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func linearSRGBToXYBNEON(args *linearSRGBToXYBArgs) int64
+
+// rgbToYCbCrNEON 使用ARM64 NEON指令集2像素并行双精度精确执行RGB至JXL YCbCr转换
+// 入参: args 输入RGB指针、输出Cb/Y/Cr指针与长度参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func rgbToYCbCrNEON(args *rgbToYCbCrArgs) int64
+
+// vertFSqueezeAvgRowNEON 使用ARM64 NEON指令集4像素并行计算垂直正向Squeeze单行均值，遇超出27位安全范围样本提前返回
+// 入参: args 两源行指针、目标均值行指针与宽度参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func vertFSqueezeAvgRowNEON(args *vertFSqueezeAvgRowArgs) int64
+
+// vertFSqueezeResRowNEON 使用ARM64 NEON指令集4像素并行计算垂直正向Squeeze单行残差，遇超出27位安全范围样本提前返回
+// 入参: args 两源行、当前均值、下一均值、上方源行与目标残差行指针参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func vertFSqueezeResRowNEON(args *vertFSqueezeResRowArgs) int64
+
+// horizFSqueezeAvgRowNEON 使用ARM64 NEON指令集4对并行计算水平正向Squeeze单行均值，遇超出27位安全范围样本提前返回
+// 入参: args 源行指针、目标均值行指针与残差宽度参数结构体
+// 返回: int64 向量主循环已完成处理的均值像素数
+//
+//go:noescape
+func horizFSqueezeAvgRowNEON(args *horizFSqueezeAvgRowArgs) int64
+
+// horizFSqueezeResRowNEON 使用ARM64 NEON指令集4列并行计算水平正向Squeeze内区单行残差，遇超出27位安全范围样本提前返回
+// 入参: args 源行内区指针、均值行内区指针、目标残差指针与元素数参数结构体
+// 返回: int64 向量主循环已完成处理的残差列数
+//
+//go:noescape
+func horizFSqueezeResRowNEON(args *horizFSqueezeResRowArgs) int64
 
 // gaborishRowSIMD 调用ARM64 NEON实现执行Gaborish单行卷积
 // 入参: args 行指针、长度与卷积权重参数结构体
@@ -605,4 +677,195 @@ func packInt32ToNRGBA8SIMD(args *packInt32RowArgs) {
 // 返回: int 始终返回0
 func horizISqueeze8RowsSIMD(args *horizISqueezeRowsArgs) int {
 	return 0
+}
+
+// invGaborishRowSIMD 调用ARM64 NEON实现执行逆Gaborish 5x5单行卷积
+// 入参: args 5行源指针、目标指针、长度与对称核系数参数结构体
+func invGaborishRowSIMD(args *invGaborishRowArgs) {
+	invGaborishRowNEON(args)
+}
+
+// fdct2D8x8F64SIMD 调用ARM64 NEON实现执行双精度8x8二维正向DCT
+// 入参: args 输入输出与常量表参数结构体
+func fdct2D8x8F64SIMD(args *fdctColF64Args) {
+	fdct2D8x8F64NEON(args)
+}
+
+// fdctCol8F64SIMD 按列对齐调用ARM64 NEON或纯Go实现执行双精度8行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol8F64SIMD(args *fdctColF64Args) {
+	if args.cols > 0 && (args.cols&1) == 0 {
+		fdctCol8F64NEON(args)
+		return
+	}
+	fdctCol8F64Go(args)
+}
+
+// fdctCol16F64SIMD 按列对齐调用ARM64 NEON或纯Go实现执行双精度16行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol16F64SIMD(args *fdctColF64Args) {
+	if args.cols > 0 && (args.cols&1) == 0 {
+		fdctCol16F64NEON(args)
+		return
+	}
+	fdctCol16F64Go(args)
+}
+
+// fdctCol32F64SIMD 按列对齐调用ARM64 NEON或纯Go实现执行双精度32行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol32F64SIMD(args *fdctColF64Args) {
+	if args.cols > 0 && (args.cols&1) == 0 {
+		fdctCol32F64NEON(args)
+		return
+	}
+	fdctCol32F64Go(args)
+}
+
+// linearSRGBToXYBSIMD 调用ARM64 NEON实现执行线性sRGB至XYB转换，尾段或特殊值自动回退纯Go处理
+// 入参: args 输入输出平面指针、长度、缩放矩阵与偏置参数结构体
+func linearSRGBToXYBSIMD(args *linearSRGBToXYBArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 2 {
+		done := linearSRGBToXYBNEON(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := *args
+		tail.r = (*float32)(unsafe.Add(unsafe.Pointer(args.r), off))
+		tail.g = (*float32)(unsafe.Add(unsafe.Pointer(args.g), off))
+		tail.b = (*float32)(unsafe.Add(unsafe.Pointer(args.b), off))
+		tail.xOut = (*float32)(unsafe.Add(unsafe.Pointer(args.xOut), off))
+		tail.yOut = (*float32)(unsafe.Add(unsafe.Pointer(args.yOut), off))
+		tail.bOut = (*float32)(unsafe.Add(unsafe.Pointer(args.bOut), off))
+		tail.n = args.n - done
+		linearSRGBToXYBGo(&tail)
+		return
+	}
+	linearSRGBToXYBGo(args)
+}
+
+// rgbToYCbCrSIMD 调用ARM64 NEON实现执行RGB至JXL YCbCr转换
+// 入参: args 输入RGB指针、输出Cb/Y/Cr指针与长度参数结构体
+func rgbToYCbCrSIMD(args *rgbToYCbCrArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 2 {
+		done := rgbToYCbCrNEON(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := rgbToYCbCrArgs{
+			r:  (*float32)(unsafe.Add(unsafe.Pointer(args.r), off)),
+			g:  (*float32)(unsafe.Add(unsafe.Pointer(args.g), off)),
+			b:  (*float32)(unsafe.Add(unsafe.Pointer(args.b), off)),
+			cb: (*float32)(unsafe.Add(unsafe.Pointer(args.cb), off)),
+			y:  (*float32)(unsafe.Add(unsafe.Pointer(args.y), off)),
+			cr: (*float32)(unsafe.Add(unsafe.Pointer(args.cr), off)),
+			n:  args.n - done,
+		}
+		rgbToYCbCrGo(&tail)
+		return
+	}
+	rgbToYCbCrGo(args)
+}
+
+// vertFSqueezeAvgRowSIMD 调用ARM64 NEON实现执行垂直正向Squeeze单行均值计算
+// 入参: args 两源行指针、目标均值行指针与宽度参数结构体
+func vertFSqueezeAvgRowSIMD(args *vertFSqueezeAvgRowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := vertFSqueezeAvgRowNEON(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := vertFSqueezeAvgRowArgs{
+			s0: (*int32)(unsafe.Add(unsafe.Pointer(args.s0), off)),
+			s1: (*int32)(unsafe.Add(unsafe.Pointer(args.s1), off)),
+			r1: (*int32)(unsafe.Add(unsafe.Pointer(args.r1), off)),
+			n:  args.n - done,
+		}
+		vertFSqueezeAvgRowGo(&tail)
+		return
+	}
+	vertFSqueezeAvgRowGo(args)
+}
+
+// vertFSqueezeResRowSIMD 调用ARM64 NEON实现执行垂直正向Squeeze单行残差计算
+// 入参: args 两源行、当前均值、下一均值、上方源行与目标残差行指针参数结构体
+func vertFSqueezeResRowSIMD(args *vertFSqueezeResRowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := vertFSqueezeResRowNEON(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := vertFSqueezeResRowArgs{
+			s0:     (*int32)(unsafe.Add(unsafe.Pointer(args.s0), off)),
+			s1:     (*int32)(unsafe.Add(unsafe.Pointer(args.s1), off)),
+			r1:     (*int32)(unsafe.Add(unsafe.Pointer(args.r1), off)),
+			r1Next: (*int32)(unsafe.Add(unsafe.Pointer(args.r1Next), off)),
+			top:    (*int32)(unsafe.Add(unsafe.Pointer(args.top), off)),
+			r2:     (*int32)(unsafe.Add(unsafe.Pointer(args.r2), off)),
+			n:      args.n - done,
+		}
+		vertFSqueezeResRowGo(&tail)
+		return
+	}
+	vertFSqueezeResRowGo(args)
+}
+
+// horizFSqueezeAvgRowSIMD 调用ARM64 NEON实现执行水平正向Squeeze单行均值计算
+// 入参: args 源行指针、目标均值行指针与残差宽度参数结构体
+func horizFSqueezeAvgRowSIMD(args *horizFSqueezeAvgRowArgs) {
+	if args.w2 <= 0 {
+		return
+	}
+	if args.w2 >= 4 {
+		done := horizFSqueezeAvgRowNEON(args)
+		if done >= args.w2 {
+			return
+		}
+		tail := horizFSqueezeAvgRowArgs{
+			src: (*int32)(unsafe.Add(unsafe.Pointer(args.src), uintptr(done)*8)),
+			r1:  (*int32)(unsafe.Add(unsafe.Pointer(args.r1), uintptr(done)*4)),
+			w2:  args.w2 - done,
+		}
+		horizFSqueezeAvgRowGo(&tail)
+		return
+	}
+	horizFSqueezeAvgRowGo(args)
+}
+
+// horizFSqueezeResRowSIMD 调用ARM64 NEON实现执行水平正向Squeeze内区单行残差计算
+// 入参: args 源行内区指针、均值行内区指针、目标残差指针与元素数参数结构体
+func horizFSqueezeResRowSIMD(args *horizFSqueezeResRowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := horizFSqueezeResRowNEON(args)
+		if done >= args.n {
+			return
+		}
+		tail := horizFSqueezeResRowArgs{
+			src: (*int32)(unsafe.Add(unsafe.Pointer(args.src), uintptr(done)*8)),
+			r1:  (*int32)(unsafe.Add(unsafe.Pointer(args.r1), uintptr(done)*4)),
+			r2:  (*int32)(unsafe.Add(unsafe.Pointer(args.r2), uintptr(done)*4)),
+			n:   args.n - done,
+		}
+		horizFSqueezeResRowGo(&tail)
+		return
+	}
+	horizFSqueezeResRowGo(args)
 }

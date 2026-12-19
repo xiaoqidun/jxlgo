@@ -3152,10 +3152,10 @@ func xybToSRGBPlanesFused(xPlane, yPlane, bPlane []float32, toGray bool, oim Ops
 	wg.Wait()
 }
 
-// linearSRGBToXYB 使用指定Opsin逆矩阵的逆阵与偏置将线性sRGB三通道平面正向转换为XYB色彩空间平面
-// 入参: rPlane 线性红色平面, gPlane 线性绿色平面, bPlane 线性蓝色平面, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）
-// 返回: []float32 X通道平面, []float32 Y通道平面, []float32 B通道平面
-func linearSRGBToXYB(rPlane, gPlane, bPlane []float32, oim OpsinInverseMatrix, intensityTarget float32) (xPlane, yPlane, bOut []float32) {
+// prepareLinearSRGBToXYBArgs 预计算线性sRGB至XYB双精度SIMD转换所需的缩放矩阵、偏置与立方根偏置参数
+// 入参: oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）
+// 返回: linearSRGBToXYBArgs 填充完矩阵与偏置常量的参数结构
+func prepareLinearSRGBToXYBArgs(oim OpsinInverseMatrix, intensityTarget float32) linearSRGBToXYBArgs {
 	it := float64(intensityTarget)
 	if it <= 0 {
 		it = 255.0
@@ -3174,51 +3174,144 @@ func linearSRGBToXYB(rPlane, gPlane, bPlane []float32, oim OpsinInverseMatrix, i
 			m = inv
 		}
 	}
-	b0 := float64(oim.OpsinBias[0])
-	b1 := float64(oim.OpsinBias[1])
-	b2 := float64(oim.OpsinBias[2])
-	cb0 := math.Cbrt(b0)
-	cb1 := math.Cbrt(b1)
-	cb2 := math.Cbrt(b2)
+	var base linearSRGBToXYBArgs
+	for i := range 9 {
+		base.mat[i] = m[i] * scale
+	}
+	base.bias = [3]float64{
+		float64(oim.OpsinBias[0]),
+		float64(oim.OpsinBias[1]),
+		float64(oim.OpsinBias[2]),
+	}
+	base.cb = [3]float64{
+		math.Cbrt(base.bias[0]),
+		math.Cbrt(base.bias[1]),
+		math.Cbrt(base.bias[2]),
+	}
+	return base
+}
+
+// linearSRGBToXYBInto 使用SIMD与可选多核分片将线性sRGB三通道平面正向转换为XYB并写入指定输出平面（支持就地转换）
+// 入参: rPlane 线性红色平面, gPlane 线性绿色平面, bPlane 线性蓝色平面, xOut 输出X平面, yOut 输出Y平面, bOut 输出B平面, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）, workers 并发工作Goroutine数量（<=0按GOMAXPROCS自动选择）
+func linearSRGBToXYBInto(rPlane, gPlane, bPlane, xOut, yOut, bOut []float32, oim OpsinInverseMatrix, intensityTarget float32, workers int) {
+	n := len(rPlane)
+	if n == 0 {
+		return
+	}
+	_ = gPlane[n-1]
+	_ = bPlane[n-1]
+	_ = xOut[n-1]
+	_ = yOut[n-1]
+	_ = bOut[n-1]
+	base := prepareLinearSRGBToXYBArgs(oim, intensityTarget)
+	nw := normalizeWorkers(workers)
+	if nw <= 1 || n < 32768 {
+		base.r = &rPlane[0]
+		base.g = &gPlane[0]
+		base.b = &bPlane[0]
+		base.xOut = &xOut[0]
+		base.yOut = &yOut[0]
+		base.bOut = &bOut[0]
+		base.n = int64(n)
+		linearSRGBToXYBSIMD(&base)
+		return
+	}
+	if maxW := n / 16384; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := int(int64(w)*int64(n)/int64(nw)) &^ 15
+		e := int(int64(w+1)*int64(n)/int64(nw)) &^ 15
+		if w == nw-1 {
+			e = n
+		}
+		a := base
+		a.r = &rPlane[s]
+		a.g = &gPlane[s]
+		a.b = &bPlane[s]
+		a.xOut = &xOut[s]
+		a.yOut = &yOut[s]
+		a.bOut = &bOut[s]
+		a.n = int64(e - s)
+		go func(arg linearSRGBToXYBArgs) {
+			linearSRGBToXYBSIMD(&arg)
+			wg.Done()
+		}(a)
+	}
+	e0 := int(int64(n)/int64(nw)) &^ 15
+	base.r = &rPlane[0]
+	base.g = &gPlane[0]
+	base.b = &bPlane[0]
+	base.xOut = &xOut[0]
+	base.yOut = &yOut[0]
+	base.bOut = &bOut[0]
+	base.n = int64(e0)
+	linearSRGBToXYBSIMD(&base)
+	wg.Wait()
+}
+
+// linearSRGBToXYB 使用指定Opsin逆矩阵的逆阵与偏置将线性sRGB三通道平面正向转换为XYB色彩空间平面
+// 入参: rPlane 线性红色平面, gPlane 线性绿色平面, bPlane 线性蓝色平面, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）
+// 返回: []float32 X通道平面, []float32 Y通道平面, []float32 B通道平面
+func linearSRGBToXYB(rPlane, gPlane, bPlane []float32, oim OpsinInverseMatrix, intensityTarget float32) (xPlane, yPlane, bOut []float32) {
 	n := len(rPlane)
 	xPlane = make([]float32, n)
 	yPlane = make([]float32, n)
 	bOut = make([]float32, n)
-	for i := range n {
-		r := float64(rPlane[i]) * scale
-		g := float64(gPlane[i]) * scale
-		b := float64(bPlane[i]) * scale
-		lm := m[0]*r + m[1]*g + m[2]*b - b0
-		mm := m[3]*r + m[4]*g + m[5]*b - b1
-		sm := m[6]*r + m[7]*g + m[8]*b - b2
-		lg := math.Cbrt(lm) + cb0
-		mg := math.Cbrt(mm) + cb1
-		sg := math.Cbrt(sm) + cb2
-		xPlane[i] = float32(0.5 * (lg - mg))
-		yPlane[i] = float32(0.5 * (lg + mg))
-		bOut[i] = float32(sg)
-	}
+	linearSRGBToXYBInto(rPlane, gPlane, bPlane, xPlane, yPlane, bOut, oim, intensityTarget, 0)
 	return xPlane, yPlane, bOut
 }
 
-// rgbToYCbCr 将R、G、B浮点平面转换为JXL内部使用的Cb、Y、Cr平面
-// 入参: rPlane 红色平面, gPlane 绿色平面, bPlane 蓝色平面
+// rgbToYCbCrWorkers 使用SIMD与指定并发度将R、G、B浮点平面转换为JXL内部使用的Cb、Y、Cr平面
+// 入参: rPlane 红色平面, gPlane 绿色平面, bPlane 蓝色平面, workers 并发工作Goroutine数量（<=0按GOMAXPROCS自动选择）
 // 返回: []float32 Cb通道平面, []float32 Y通道平面, []float32 Cr通道平面
-func rgbToYCbCr(rPlane, gPlane, bPlane []float32) (cbPlane, yPlane, crPlane []float32) {
-	const bias = 128.0 / 255.0
+func rgbToYCbCrWorkers(rPlane, gPlane, bPlane []float32, workers int) (cbPlane, yPlane, crPlane []float32) {
 	n := len(rPlane)
 	cbPlane = make([]float32, n)
 	yPlane = make([]float32, n)
 	crPlane = make([]float32, n)
-	for i := range n {
-		r := float64(rPlane[i])
-		g := float64(gPlane[i])
-		b := float64(bPlane[i])
-		yPlane[i] = float32(0.299*r + 0.587*g + 0.114*b - bias)
-		cbPlane[i] = float32(-0.1687358916478555*r - 0.3312641083521445*g + 0.5*b)
-		crPlane[i] = float32(0.5*r - 0.4186875891583452*g - 0.0813124108416548*b)
+	if n == 0 {
+		return cbPlane, yPlane, crPlane
 	}
+	_ = gPlane[n-1]
+	_ = bPlane[n-1]
+	nw := normalizeWorkers(workers)
+	if nw <= 1 || n < 65536 {
+		args := rgbToYCbCrArgs{r: &rPlane[0], g: &gPlane[0], b: &bPlane[0], cb: &cbPlane[0], y: &yPlane[0], cr: &crPlane[0], n: int64(n)}
+		rgbToYCbCrSIMD(&args)
+		return cbPlane, yPlane, crPlane
+	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := int(int64(w)*int64(n)/int64(nw)) &^ 15
+		e := int(int64(w+1)*int64(n)/int64(nw)) &^ 15
+		if w == nw-1 {
+			e = n
+		}
+		args := rgbToYCbCrArgs{r: &rPlane[s], g: &gPlane[s], b: &bPlane[s], cb: &cbPlane[s], y: &yPlane[s], cr: &crPlane[s], n: int64(e - s)}
+		go func(a rgbToYCbCrArgs) {
+			rgbToYCbCrSIMD(&a)
+			wg.Done()
+		}(args)
+	}
+	e0 := int(int64(n)/int64(nw)) &^ 15
+	args := rgbToYCbCrArgs{r: &rPlane[0], g: &gPlane[0], b: &bPlane[0], cb: &cbPlane[0], y: &yPlane[0], cr: &crPlane[0], n: int64(e0)}
+	rgbToYCbCrSIMD(&args)
+	wg.Wait()
 	return cbPlane, yPlane, crPlane
+}
+
+// rgbToYCbCr 使用SIMD与多核分片将R、G、B浮点平面转换为JXL内部使用的Cb、Y、Cr平面
+// 入参: rPlane 红色平面, gPlane 绿色平面, bPlane 蓝色平面
+// 返回: []float32 Cb通道平面, []float32 Y通道平面, []float32 Cr通道平面
+func rgbToYCbCr(rPlane, gPlane, bPlane []float32) (cbPlane, yPlane, crPlane []float32) {
+	return rgbToYCbCrWorkers(rPlane, gPlane, bPlane, 0)
 }
 
 // ycbcrToRGB 使用SIMD与多核分片将JXL内部Cb、Y、Cr平面就地转换为R、G、B平面
@@ -3228,6 +3321,8 @@ func ycbcrToRGB(cbPlane, yPlane, crPlane []float32) {
 	if n == 0 {
 		return
 	}
+	_ = cbPlane[n-1]
+	_ = crPlane[n-1]
 	nw := runtime.GOMAXPROCS(0)
 	if nw <= 1 || n < 65536 {
 		args := ycbcrRowArgs{cb: &cbPlane[0], y: &yPlane[0], cr: &crPlane[0], n: int64(n)}
@@ -3240,15 +3335,15 @@ func ycbcrToRGB(cbPlane, yPlane, crPlane []float32) {
 	var wg sync.WaitGroup
 	wg.Add(nw - 1)
 	for w := 1; w < nw; w++ {
-		s := w * n / nw
-		e := (w + 1) * n / nw
+		s := int(int64(w) * int64(n) / int64(nw))
+		e := int(int64(w+1) * int64(n) / int64(nw))
 		args := ycbcrRowArgs{cb: &cbPlane[s], y: &yPlane[s], cr: &crPlane[s], n: int64(e - s)}
 		go func(a ycbcrRowArgs) {
 			ycbcrToRGBSIMD(&a)
 			wg.Done()
 		}(args)
 	}
-	args := ycbcrRowArgs{cb: &cbPlane[0], y: &yPlane[0], cr: &crPlane[0], n: int64(n / nw)}
+	args := ycbcrRowArgs{cb: &cbPlane[0], y: &yPlane[0], cr: &crPlane[0], n: int64(int64(n) / int64(nw))}
 	ycbcrToRGBSIMD(&args)
 	wg.Wait()
 }
@@ -3356,6 +3451,12 @@ func applyTransferEOTFPlane(plane []float32, ce ColorEncoding, it float64) {
 // applyTransferEOTF 按色彩编码配置对非线性RGB平面就地应用电光传递函数转换为线性光
 // 入参: rPlane 红色通道平面, gPlane 绿色通道平面, bPlane 蓝色通道平面, ce 源色彩编码配置, intensityTarget 目标峰值亮度（尼特）
 func applyTransferEOTF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, intensityTarget float32) {
+	applyTransferEOTFWorkers(rPlane, gPlane, bPlane, ce, intensityTarget, 0)
+}
+
+// applyTransferEOTFWorkers 按色彩编码配置与指定并发度对非线性RGB平面就地应用电光传递函数转换为线性光
+// 入参: rPlane 红色通道平面, gPlane 绿色通道平面, bPlane 蓝色通道平面, ce 源色彩编码配置, intensityTarget 目标峰值亮度（尼特）, workers 并发工作Goroutine数量（<=0按GOMAXPROCS自动选择）
+func applyTransferEOTFWorkers(rPlane, gPlane, bPlane []float32, ce ColorEncoding, intensityTarget float32, workers int) {
 	if ce.ColorSpace == ColorSpaceXYB || ce.ColorSpace == ColorSpaceUnknown {
 		return
 	}
@@ -3415,18 +3516,30 @@ func applyTransferEOTF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 		}
 		return
 	}
-	if gPlane != nil && bPlane != nil && n >= 16384 && runtime.GOMAXPROCS(0) > 1 {
+	nw := normalizeWorkers(workers)
+	if gPlane != nil && bPlane != nil && n >= 16384 && nw > 1 {
 		var wg sync.WaitGroup
-		wg.Add(2)
+		if nw >= 3 {
+			wg.Add(2)
+			go func() {
+				applyTransferEOTFPlane(gPlane, ce, it)
+				wg.Done()
+			}()
+			go func() {
+				applyTransferEOTFPlane(bPlane, ce, it)
+				wg.Done()
+			}()
+			applyTransferEOTFPlane(rPlane, ce, it)
+			wg.Wait()
+			return
+		}
+		wg.Add(1)
 		go func() {
 			applyTransferEOTFPlane(gPlane, ce, it)
 			wg.Done()
 		}()
-		go func() {
-			applyTransferEOTFPlane(bPlane, ce, it)
-			wg.Done()
-		}()
 		applyTransferEOTFPlane(rPlane, ce, it)
+		applyTransferEOTFPlane(bPlane, ce, it)
 		wg.Wait()
 		return
 	}
@@ -3436,9 +3549,9 @@ func applyTransferEOTF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 }
 
 // rasterToXYBPlanes 将Raster颜色通道经线性化与色域适配转换为XYB三通道平面
-// 入参: raster 源光栅图像, ce 源色彩编码配置, iccProfile 可选内嵌ICC配置字节, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）
+// 入参: raster 源光栅图像, ce 源色彩编码配置, iccProfile 可选内嵌ICC配置字节, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）, workers 并发工作Goroutine数量
 // 返回: []float32 X通道平面, []float32 Y通道平面, []float32 B通道平面
-func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim OpsinInverseMatrix, intensityTarget float32) (xPlane, yPlane, bPlane []float32) {
+func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim OpsinInverseMatrix, intensityTarget float32, workers int) (xPlane, yPlane, bPlane []float32) {
 	n := raster.Width * raster.Height
 	srcPlanes := raster.floatPlanes(n)
 	if ce.WantICC && len(iccProfile) > 0 {
@@ -3468,14 +3581,16 @@ func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim 
 					b[i] = float32(sb)
 				}
 			}
-			return linearSRGBToXYB(r, g, b, oim, intensityTarget)
+			linearSRGBToXYBInto(r, g, b, r, g, b, oim, intensityTarget, workers)
+			return r, g, b
 		}
 		linSRGB := defaultColorEncoding(false)
 		linSRGB.TransferFunction = TransferLinear
 		linSRGB.RenderingIntent = ce.RenderingIntent
 		cmsIn, _ := prepareCMYKPlanesForCMS(srcPlanes, raster.ExtraChannels, raster.ColorChannels, iccProfile)
 		if conv, ok := (builtinCMS{}).transformWithContext(ce, iccProfile, linSRGB, nil, cmsIn, raster.ColorChannels, intensityTarget, intensityTarget, oim); ok && len(conv) >= 3 {
-			return linearSRGBToXYB(conv[0], conv[1], conv[2], oim, intensityTarget)
+			linearSRGBToXYBInto(conv[0], conv[1], conv[2], conv[0], conv[1], conv[2], oim, intensityTarget, workers)
+			return conv[0], conv[1], conv[2]
 		}
 	}
 	r := make([]float32, n)
@@ -3494,7 +3609,7 @@ func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim 
 		unscaleXYBPlanes(r, g, b)
 		return r, g, b
 	}
-	applyTransferEOTF(r, g, b, ce, intensityTarget)
+	applyTransferEOTFWorkers(r, g, b, ce, intensityTarget, workers)
 	if !ce.WantICC && raster.ColorChannels >= 3 {
 		if m, need := linearSRGBToTargetMatrix(ce); need {
 			if invM, ok := mat3Inv(m); ok {
@@ -3507,7 +3622,8 @@ func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim 
 			}
 		}
 	}
-	return linearSRGBToXYB(r, g, b, oim, intensityTarget)
+	linearSRGBToXYBInto(r, g, b, r, g, b, oim, intensityTarget, workers)
+	return r, g, b
 }
 
 // applyXYBToLinearTarget 将解码得到的XYB平面就地转换至目标色彩空间的线性光平面，灰度目标归并至首通道

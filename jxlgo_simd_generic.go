@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !amd64 && !arm64
+//go:build (!amd64 && !arm64) || purego
 
 package jxlgo
 
@@ -189,4 +189,70 @@ func packInt32ToNRGBA8SIMD(args *packInt32RowArgs) {
 // 返回: int 始终返回0
 func horizISqueeze8RowsSIMD(args *horizISqueezeRowsArgs) int {
 	return 0
+}
+
+// invGaborishRowSIMD 回退至纯Go标量逆Gaborish 5x5单行卷积实现
+// 入参: args 5行源指针、目标指针、长度与对称核系数参数结构体
+func invGaborishRowSIMD(args *invGaborishRowArgs) {
+	invGaborishRowGo(args)
+}
+
+// fdct2D8x8F64SIMD 回退至纯Go标量双精度8x8二维正向DCT实现
+// 入参: args 输入输出与常量表参数结构体
+func fdct2D8x8F64SIMD(args *fdctColF64Args) {
+	fdct2D8x8F64Go(args)
+}
+
+// fdctCol8F64SIMD 回退至纯Go标量双精度8行逐列正向DCT实现
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol8F64SIMD(args *fdctColF64Args) {
+	fdctCol8F64Go(args)
+}
+
+// fdctCol16F64SIMD 回退至纯Go标量双精度16行逐列正向DCT实现
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol16F64SIMD(args *fdctColF64Args) {
+	fdctCol16F64Go(args)
+}
+
+// fdctCol32F64SIMD 回退至纯Go标量双精度32行逐列正向DCT实现
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol32F64SIMD(args *fdctColF64Args) {
+	fdctCol32F64Go(args)
+}
+
+// linearSRGBToXYBSIMD 回退至纯Go标量线性sRGB至XYB转换实现
+// 入参: args 输入输出平面指针、长度、缩放矩阵与偏置参数结构体
+func linearSRGBToXYBSIMD(args *linearSRGBToXYBArgs) {
+	linearSRGBToXYBGo(args)
+}
+
+// rgbToYCbCrSIMD 回退至纯Go标量RGB至JXL YCbCr转换实现
+// 入参: args 输入RGB指针、输出Cb/Y/Cr指针与长度参数结构体
+func rgbToYCbCrSIMD(args *rgbToYCbCrArgs) {
+	rgbToYCbCrGo(args)
+}
+
+// vertFSqueezeAvgRowSIMD 回退至纯Go标量垂直正向Squeeze单行均值实现
+// 入参: args 两源行指针、目标均值行指针与宽度参数结构体
+func vertFSqueezeAvgRowSIMD(args *vertFSqueezeAvgRowArgs) {
+	vertFSqueezeAvgRowGo(args)
+}
+
+// vertFSqueezeResRowSIMD 回退至纯Go标量垂直正向Squeeze单行残差实现
+// 入参: args 两源行、当前均值、下一均值、上方源行与目标残差行指针参数结构体
+func vertFSqueezeResRowSIMD(args *vertFSqueezeResRowArgs) {
+	vertFSqueezeResRowGo(args)
+}
+
+// horizFSqueezeAvgRowSIMD 回退至纯Go标量水平正向Squeeze单行均值实现
+// 入参: args 源行指针、目标均值行指针与残差宽度参数结构体
+func horizFSqueezeAvgRowSIMD(args *horizFSqueezeAvgRowArgs) {
+	horizFSqueezeAvgRowGo(args)
+}
+
+// horizFSqueezeResRowSIMD 回退至纯Go标量水平正向Squeeze内区单行残差实现
+// 入参: args 源行内区指针、均值行内区指针、目标残差指针与元素数参数结构体
+func horizFSqueezeResRowSIMD(args *horizFSqueezeResRowArgs) {
+	horizFSqueezeResRowGo(args)
 }

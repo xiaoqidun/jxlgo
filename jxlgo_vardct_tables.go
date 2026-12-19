@@ -331,27 +331,26 @@ func log2Pow2(n int) int {
 // dct1D 执行归一化一维DCT-II正向变换
 // 入参: in 输入样本切片, out 输出系数切片, n 变换长度（2的整数次幂）
 func dct1D(in, out []float64, n int) {
-	if n == 1 {
+	switch n {
+	case 1:
 		out[0] = in[0]
 		return
-	}
-	if n <= 32 {
-		tab := getDCTCosTable(log2Pow2(n))
-		invN := 1.0 / float64(n)
-		s0 := 0.0
-		for i := range n {
-			s0 += in[i]
-		}
-		out[0] = s0 * invN
-		scale := math.Sqrt2 * invN
-		for k := 1; k < n; k++ {
-			row := tab[k*n : (k+1)*n]
-			sum := 0.0
-			for i := range n {
-				sum += in[i] * row[i]
-			}
-			out[k] = sum * scale
-		}
+	case 2:
+		a, b := in[0], in[1]
+		out[0] = (a + b) * 0.5
+		out[1] = (a - b) * 0.5
+		return
+	case 4:
+		fdct1D4(in, out)
+		return
+	case 8:
+		fdct1D8(in, out)
+		return
+	case 16:
+		fdct1D16F64(in, out, false)
+		return
+	case 32:
+		fdct1D32F64(in, out, false)
 		return
 	}
 	var scratch [1024]float64
@@ -367,6 +366,10 @@ func dct1D(in, out []float64, n int) {
 // dct1DFast 基于预计算旋转因子的Lee分治算法递归执行未归一化一维快速DCT-II正向变换
 // 入参: in 输入样本切片, out 输出系数切片, tmp 递归临时工作缓冲, n 变换长度, p 变换长度二进制指数
 func dct1DFast(in, out, tmp []float64, n, p int) {
+	if n == 8 {
+		fdct1D8Unscaled(in, out)
+		return
+	}
 	if n == 1 {
 		out[0] = in[0]
 		return
@@ -602,9 +605,70 @@ func transposeMatrix(src, dst []float64, rows, cols int) {
 	}
 }
 
-// columnDCT 对二维矩阵的每一列独立执行一维正向DCT变换
+// fdctCol64F64 基于SIMD 32点双精度列正向DCT与一级Lee分解执行64行逐列正向DCT
+// 入参: src 64xcols源矩阵, dst 64xcols目标矩阵, work 长度至少为64*cols的临时缓冲, cols 列数
+func fdctCol64F64(src, dst, work []float64, cols int) {
+	half := 32 * cols
+	ev := work[:half]
+	od := work[half : 2*half]
+	for r := range 32 {
+		sTop := src[r*cols : (r+1)*cols]
+		sBot := src[(63-r)*cols : (64-r)*cols]
+		eRow := ev[r*cols : (r+1)*cols]
+		oRow := od[r*cols : (r+1)*cols]
+		s := s2Sec64Table[r] * (1.0 / 64.0)
+		_ = sTop[cols-1]
+		_ = sBot[cols-1]
+		_ = eRow[cols-1]
+		_ = oRow[cols-1]
+		for c := range cols {
+			a := sTop[c]
+			b := sBot[c]
+			eRow[c] = (a + b) * 0.5
+			oRow[c] = (a - b) * s
+		}
+	}
+	strideBytes := int64(cols) * 8
+	evArgs := fdctColF64Args{src: &ev[0], dst: &ev[0], c: &fdctSIMDConstF64, strideBytes: strideBytes, cols: int64(cols), unscaled: 0}
+	odArgs := fdctColF64Args{src: &od[0], dst: &od[0], c: &fdctSIMDConstF64, strideBytes: strideBytes, cols: int64(cols), unscaled: 1}
+	fdctCol32F64SIMD(&evArgs)
+	fdctCol32F64SIMD(&odArgs)
+	for r := range 31 {
+		copy(dst[2*r*cols:(2*r+1)*cols], ev[r*cols:(r+1)*cols])
+		oCur := od[r*cols : (r+1)*cols]
+		oNext := od[(r+1)*cols : (r+2)*cols]
+		dOdd := dst[(2*r+1)*cols : (2*r+2)*cols]
+		_ = oCur[cols-1]
+		_ = oNext[cols-1]
+		_ = dOdd[cols-1]
+		for c := range cols {
+			dOdd[c] = oCur[c] + oNext[c]
+		}
+	}
+	copy(dst[62*cols:63*cols], ev[31*cols:32*cols])
+	copy(dst[63*cols:64*cols], od[31*cols:32*cols])
+}
+
+// columnDCT 对二维矩阵的每一列独立执行一维正向DCT变换，常见高度分发至SIMD列内核
 // 入参: src 源矩阵切片, dst 输出矩阵切片, rows 矩阵行数, cols 矩阵列数
 func columnDCT(src, dst []float64, rows, cols int) {
+	if cols > 0 && (cols&3) == 0 {
+		strideBytes := int64(cols) * 8
+		switch rows {
+		case 8:
+			a := fdctColF64Args{src: &src[0], dst: &dst[0], c: &fdctSIMDConstF64, strideBytes: strideBytes, cols: int64(cols)}
+			fdctCol8F64SIMD(&a)
+			return
+		case 16:
+			a := fdctColF64Args{src: &src[0], dst: &dst[0], c: &fdctSIMDConstF64, strideBytes: strideBytes, cols: int64(cols)}
+			fdctCol16F64SIMD(&a)
+			return
+		case 32:
+			a := fdctColF64Args{src: &src[0], dst: &dst[0], c: &fdctSIMDConstF64, strideBytes: strideBytes, cols: int64(cols)}
+			fdctCol32F64SIMD(&a)
+			return
+		}
+	}
 	var inCol, outCol [256]float64
 	for c := range cols {
 		for r := range rows {
@@ -939,6 +1003,50 @@ func dct2DInto(samples, out []float64, rows, cols int, scratch []float64) {
 	n := rows * cols
 	if n == 1 {
 		out[0] = samples[0]
+		return
+	}
+	if rows == 8 && cols == 8 {
+		args := fdctColF64Args{src: &samples[0], dst: &out[0], c: &fdctSIMDConstF64}
+		fdct2D8x8F64SIMD(&args)
+		return
+	}
+	if rows == 16 && cols == 16 {
+		var tmp1, tmp2 [256]float64
+		a1 := fdctColF64Args{src: &samples[0], dst: &tmp1[0], c: &fdctSIMDConstF64, strideBytes: 16 * 8, cols: 16}
+		fdctCol16F64SIMD(&a1)
+		transposeSquareF64(tmp1[:], tmp2[:], 16)
+		a2 := fdctColF64Args{src: &tmp2[0], dst: &out[0], c: &fdctSIMDConstF64, strideBytes: 16 * 8, cols: 16}
+		fdctCol16F64SIMD(&a2)
+		return
+	}
+	if rows == 32 && cols == 32 {
+		var buf []float64
+		if len(scratch) >= 2048 {
+			buf = scratch[:2048]
+		} else {
+			buf = make([]float64, 2048)
+		}
+		tmp1 := buf[:1024]
+		tmp2 := buf[1024:2048]
+		a1 := fdctColF64Args{src: &samples[0], dst: &tmp1[0], c: &fdctSIMDConstF64, strideBytes: 32 * 8, cols: 32}
+		fdctCol32F64SIMD(&a1)
+		transposeSquareF64(tmp1, tmp2, 32)
+		a2 := fdctColF64Args{src: &tmp2[0], dst: &out[0], c: &fdctSIMDConstF64, strideBytes: 32 * 8, cols: 32}
+		fdctCol32F64SIMD(&a2)
+		return
+	}
+	if rows == 64 && cols == 64 {
+		var buf []float64
+		if len(scratch) >= 8192 {
+			buf = scratch[:8192]
+		} else {
+			buf = make([]float64, 8192)
+		}
+		tmp1 := buf[:4096]
+		tmp2 := buf[4096:8192]
+		fdctCol64F64(samples, tmp1, tmp2, 64)
+		transposeSquareF64(tmp1, tmp2, 64)
+		fdctCol64F64(tmp2, out, tmp1, 64)
 		return
 	}
 	var stk [192]float64
@@ -1487,24 +1595,24 @@ func auxDCT2x2(block []float64, stride, s int) {
 	}
 }
 
-// samplesToTransformCoeffs 按指定VarDCT变换类型将空间样本块正向变换为系数数组
-// 入参: samp 输入空间样本切片, dctType 变长DCT类型编号
-// 返回: []float64 正向变换得到的系数切片
-func samplesToTransformCoeffs(samp []float64, dctType int) []float64 {
+// samplesToTransformCoeffsInto 按指定VarDCT变换类型将空间样本块正向变换并写入目标系数切片
+// 入参: samp 输入空间样本切片, coeffs 输出系数切片, scratch 可选复用的临时工作缓冲, dctType 变长DCT类型编号
+func samplesToTransformCoeffsInto(samp, coeffs, scratch []float64, dctType int) {
 	info := dctTypes[dctType]
 	if info.isLargeDCT {
-		return dct2D(samp, info.rows, info.cols)
+		dct2DInto(samp, coeffs, info.rows, info.cols, scratch)
+		return
 	}
-	coeffs := make([]float64, 64)
+	clear(coeffs[:64])
 	switch dctType {
 	case dct2x2:
-		copy(coeffs, samp[:64])
+		copy(coeffs[:64], samp[:64])
 		auxDCT2x2(coeffs, 8, 8)
 		auxDCT2x2(coeffs, 8, 4)
 		auxDCT2x2(coeffs, 8, 2)
 	case dct4x4:
 		var dcs [64]float64
-		var sp [16]float64
+		var sp, sub [16]float64
 		for y := range 2 {
 			for x := range 2 {
 				for iy := range 4 {
@@ -1512,7 +1620,7 @@ func samplesToTransformCoeffs(samp []float64, dctType int) []float64 {
 						sp[iy*4+ix] = samp[(4*y+iy)*8+(4*x+ix)]
 					}
 				}
-				sub := dct2D(sp[:], 4, 4)
+				dct2DInto(sp[:], sub[:], 4, 4, nil)
 				dcs[y*8+x] = sub[0]
 				for iy := range 4 {
 					startX := 0
@@ -1563,14 +1671,14 @@ func samplesToTransformCoeffs(samp []float64, dctType int) []float64 {
 		coeffs[9] = dcs[9]
 	case dct8x4:
 		var dcs [2]float64
-		var sp [32]float64
+		var sp, sub [32]float64
 		for x := range 2 {
 			for iy := range 8 {
 				for ix := range 4 {
 					sp[iy*4+ix] = samp[iy*8+x*4+ix]
 				}
 			}
-			sub := dct2D(sp[:], 8, 4)
+			dct2DInto(sp[:], sub[:], 8, 4, nil)
 			dcs[x] = sub[0]
 			for iy := range 4 {
 				startX := 0
@@ -1586,14 +1694,14 @@ func samplesToTransformCoeffs(samp []float64, dctType int) []float64 {
 		coeffs[8] = 0.5 * (dcs[0] - dcs[1])
 	case dct4x8:
 		var dcs [2]float64
-		var sp [32]float64
+		var sp, sub [32]float64
 		for y := range 2 {
 			for iy := range 4 {
 				for ix := range 8 {
 					sp[iy*8+ix] = samp[(y*4+iy)*8+ix]
 				}
 			}
-			sub := dct2D(sp[:], 4, 8)
+			dct2DInto(sp[:], sub[:], 4, 8, nil)
 			dcs[y] = sub[0]
 			for iy := range 4 {
 				startX := 0
@@ -1647,13 +1755,13 @@ func samplesToTransformCoeffs(samp []float64, dctType int) []float64 {
 		if flipX == 1 {
 			offX = 0
 		}
-		var s44 [16]float64
+		var s44, c44 [16]float64
 		for iy := range 4 {
 			for ix := range 4 {
 				s44[iy*4+ix] = samp[(flipY*4+iy)*8+(offX+ix)]
 			}
 		}
-		c44 := dct2D(s44[:], 4, 4)
+		dct2DInto(s44[:], c44[:], 4, 4, nil)
 		dc44 := c44[0]
 		for iy := range 4 {
 			startX := 0
@@ -1668,13 +1776,13 @@ func samplesToTransformCoeffs(samp []float64, dctType int) []float64 {
 		if flipY == 1 {
 			offY = 0
 		}
-		var s48 [32]float64
+		var s48, c48 [32]float64
 		for iy := range 4 {
 			for ix := range 8 {
 				s48[iy*8+ix] = samp[(offY+iy)*8+ix]
 			}
 		}
-		c48 := dct2D(s48[:], 4, 8)
+		dct2DInto(s48[:], c48[:], 4, 8, nil)
 		dc48 := c48[0]
 		for iy := range 4 {
 			startX := 0
@@ -1690,8 +1798,21 @@ func samplesToTransformCoeffs(samp []float64, dctType int) []float64 {
 		coeffs[0] = 0.5 * (c0PlusC8 + dc48)
 		coeffs[8] = 0.5 * (c0PlusC8 - dc48)
 	default:
-		return dct2D(samp, 8, 8)
+		dct2DInto(samp, coeffs, 8, 8, scratch)
 	}
+}
+
+// samplesToTransformCoeffs 按指定VarDCT变换类型将空间样本块正向变换为系数数组
+// 入参: samp 输入空间样本切片, dctType 变长DCT类型编号
+// 返回: []float64 正向变换得到的系数切片
+func samplesToTransformCoeffs(samp []float64, dctType int) []float64 {
+	info := dctTypes[dctType]
+	n := 64
+	if info.isLargeDCT {
+		n = info.rows * info.cols
+	}
+	coeffs := make([]float64, n)
+	samplesToTransformCoeffsInto(samp, coeffs, nil, dctType)
 	return coeffs
 }
 

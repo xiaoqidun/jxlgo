@@ -24,10 +24,15 @@ import (
 
 // vardctMaxWorkBufCap等常量定义VarDCT工作区与系数块对象池的容量上限，防止超大单图缓冲常驻内存
 const (
-	vardctMaxWorkBufCap = 4096
-	vardctMaxScratchCap = 12288
-	vardctMaxNZGridCap  = 16384
-	vardctMaxSlabCap    = 65536
+	vardctMaxWorkBufCap  = 4096
+	vardctMaxScratchCap  = 12288
+	vardctMaxNZGridCap   = 16384
+	vardctSlabSize       = 16384
+	vardctMaxSlabCap     = 65536
+	vardctF64PoolMinBits = 10
+	vardctF64PoolMaxBits = 20
+	vardctF64PoolBuckets = vardctF64PoolMaxBits - vardctF64PoolMinBits + 1
+	vardctF64PoolMaxLen  = 1 << vardctF64PoolMaxBits
 )
 
 // defaultQuantOnce等变量保存按矩阵编号懒初始化的默认反量化矩阵缓存、工作区对象池与高频熵模型映射表
@@ -40,6 +45,7 @@ var (
 	vardctWorkPool   sync.Pool
 	vardctNZGridPool sync.Pool
 	vardctSlabPool   sync.Pool
+	vardctF64Pools   [vardctF64PoolBuckets]sync.Pool
 
 	defaultBlockCtxMapValues = []uint8{
 		0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6, 6, 6,
@@ -163,6 +169,18 @@ type int32Buf struct {
 	data []int32
 }
 
+// float64Buf 包装VarDCT编码阶段连续双精度系数缓冲指针以避免sync.Pool装箱逃逸
+type float64Buf struct {
+	data []float64
+}
+
+// vardctInt32SlabAlloc 为单个编码工作线程提供无锁连续int32系数切片分配器
+type vardctInt32SlabAlloc struct {
+	cur   *int32Buf
+	pos   int
+	slabs []*int32Buf
+}
+
 // getVarDCTWork 从对象池获取单分组VarDCT逆变换工作区缓冲
 // 返回: *vardctReconstructWork 可复用的工作区指针
 func getVarDCTWork() *vardctReconstructWork {
@@ -239,6 +257,100 @@ func getVarDCTInt32Slab(need int) *int32Buf {
 		}
 	}
 	return &int32Buf{data: make([]int32, need)}
+}
+
+// getVarDCTInt32SlabRaw 从对象池获取或分配不少于need长度的未清零高频系数大块缓冲，供调用方完整覆写
+// 入参: need 所需最小int32元素数量
+// 返回: *int32Buf 可用的系数大块缓冲指针
+func getVarDCTInt32SlabRaw(need int) *int32Buf {
+	if need <= vardctMaxSlabCap {
+		if b, ok := vardctSlabPool.Get().(*int32Buf); ok {
+			if cap(b.data) >= need {
+				b.data = b.data[:cap(b.data)]
+				return b
+			}
+			vardctSlabPool.Put(b)
+		}
+	}
+	return &int32Buf{data: make([]int32, need)}
+}
+
+// alloc 从当前工作线程连续slab中切出长度为size的int32切片
+// 入参: size 所需系数元素数量
+// 返回: []int32 切分出的系数切片
+func (a *vardctInt32SlabAlloc) alloc(size int) []int32 {
+	if a.cur == nil || a.pos+size > len(a.cur.data) {
+		need := max(size, vardctSlabSize)
+		if need > vardctMaxSlabCap && size <= vardctMaxSlabCap {
+			need = vardctMaxSlabCap
+		}
+		a.cur = getVarDCTInt32SlabRaw(need)
+		a.pos = 0
+		a.slabs = append(a.slabs, a.cur)
+	}
+	out := a.cur.data[a.pos : a.pos+size : a.pos+size]
+	a.pos += size
+	return out
+}
+
+// flush 将当前工作线程借出的全部slab批量注册到帧数据待统一释放
+// 入参: vd 目标VarDCT帧数据指针
+func (a *vardctInt32SlabAlloc) flush(vd *vardctFrameData) {
+	if len(a.slabs) == 0 {
+		return
+	}
+	vd.slabMu.Lock()
+	vd.coeffSlabs = append(vd.coeffSlabs, a.slabs...)
+	vd.slabMu.Unlock()
+	a.slabs = nil
+	a.cur = nil
+	a.pos = 0
+}
+
+// vardctF64Bucket 计算双精度切片长度对应的对象池分桶编号，超出上限返回-1
+// 入参: n 双精度元素数量
+// 返回: int 分桶索引（-1表示不可池化）
+func vardctF64Bucket(n int) int {
+	if n <= 0 || n > vardctF64PoolMaxLen {
+		return -1
+	}
+	b := bits.Len(uint(n - 1))
+	if b < vardctF64PoolMinBits {
+		return 0
+	}
+	return b - vardctF64PoolMinBits
+}
+
+// getVarDCTF64Slab 从分桶对象池获取或分配长度为n的连续双精度缓冲
+// 入参: n 所需双精度元素数量
+// 返回: *float64Buf 可用的双精度缓冲指针
+func getVarDCTF64Slab(n int) *float64Buf {
+	if idx := vardctF64Bucket(n); idx >= 0 {
+		if b, ok := vardctF64Pools[idx].Get().(*float64Buf); ok {
+			if cap(b.data) >= n {
+				b.data = b.data[:n]
+				return b
+			}
+			vardctF64Pools[idx].Put(b)
+		}
+		bucketCap := 1 << (vardctF64PoolMinBits + idx)
+		buf := make([]float64, bucketCap)
+		return &float64Buf{data: buf[:n]}
+	}
+	return &float64Buf{data: make([]float64, n)}
+}
+
+// putVarDCTF64Slab 按容量上限将双精度连续缓冲归还对应分桶对象池
+// 入参: b 待归还的双精度缓冲指针
+func putVarDCTF64Slab(b *float64Buf) {
+	if b == nil {
+		return
+	}
+	c := cap(b.data)
+	if idx := vardctF64Bucket(c); idx >= 0 && c == 1<<(vardctF64PoolMinBits+idx) {
+		b.data = b.data[:c]
+		vardctF64Pools[idx].Put(b)
+	}
 }
 
 // release 将VarDCT帧解码期间借出的系数大块缓冲按容量上限安全归还对象池并清空系数引用

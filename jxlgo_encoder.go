@@ -1787,6 +1787,7 @@ func buildModularEncodeConfig(raster *Raster, hdr *codestreamHeader, opts Encode
 		predictor:       pred,
 		quantSteps:      qSteps,
 		useANS:          effort >= 3,
+		workers:         opts.Workers,
 	}
 	if hasWideIntOrF32 {
 		cfg.predictor = 0
@@ -1806,6 +1807,9 @@ func encodeModularFrameSections(
 	feat *frameFeaturesEncode,
 	workers int,
 ) ([][]byte, error) {
+	if workers > 0 {
+		cfg.workers = workers
+	}
 	w, h := fh.codedSize()
 	gd := fh.groupDim()
 	gxCount := (w + gd - 1) / gd
@@ -2082,13 +2086,17 @@ func encodeModularFrameSections(
 		var globalTokens []entropyToken
 		var globalMult uint32
 		if activeGlobal > 0 {
-			globalTokens, globalMult = collectModularTokens(gmi, globalCount, globalNodes, 0)
+			globalTokens, globalMult = collectModularTokensInto(gmi, globalCount, globalNodes, 0, nil, workers)
 		}
 		taskTokens := make([][]entropyToken, len(tasks))
 		taskMults := make([]uint32, len(tasks))
+		innerWorkers := workers
+		if resolveWorkers(workers, len(tasks)) > 1 {
+			innerWorkers = 1
+		}
 		if err := runWorkers(ctx, workers, len(tasks), func(_ context.Context, ti int) error {
 			subMI := &modularImage{channels: tasks[ti].chans, wp: gmi.wp}
-			taskTokens[ti], taskMults[ti] = collectModularTokens(subMI, len(tasks[ti].chans), globalNodes, tasks[ti].streamIdx)
+			taskTokens[ti], taskMults[ti] = collectModularTokensInto(subMI, len(tasks[ti].chans), globalNodes, tasks[ti].streamIdx, nil, innerWorkers)
 			return nil
 		}); err != nil {
 			return nil, err
@@ -2189,9 +2197,14 @@ func encodeModularFrameSections(
 		return nil, err
 	}
 	sections[0] = lfgBW.bytes()
+	subWorkers := workers
+	if resolveWorkers(workers, len(tasks)) > 1 {
+		subWorkers = 1
+	}
 	if err := runWorkers(ctx, workers, len(tasks), func(_ context.Context, ti int) error {
 		tk := tasks[ti]
 		subCfg := cfg
+		subCfg.workers = subWorkers
 		subCfg.useRCT = false
 		subCfg.usePalette = false
 		subCfg.useSqueeze = false
@@ -2225,7 +2238,7 @@ func buildModularChannelsAndConfig(raster *Raster, hdr *codestreamHeader, fh *fr
 		if fh.upsampling > 1 && !opts.AlreadyDownsampled {
 			colorRaster = downsampleRasterColor(raster, int(fh.upsampling))
 		}
-		xP, yP, bP := rasterToXYBPlanes(colorRaster, hdr.colorEncoding, hdr.iccProfile, hdr.opsinMatrix, hdr.toneMapping.IntensityTarget)
+		xP, yP, bP := rasterToXYBPlanes(colorRaster, hdr.colorEncoding, hdr.iccProfile, hdr.opsinMatrix, hdr.toneMapping.IntensityTarget, opts.Workers)
 		cw, ch := colorRaster.Width, colorRaster.Height
 		n := cw * ch
 		yData := make([]int32, n)
@@ -2269,7 +2282,7 @@ func buildModularChannelsAndConfig(raster *Raster, hdr *codestreamHeader, fh *fr
 		if fh.upsampling > 1 && !opts.AlreadyDownsampled {
 			colorRaster = downsampleRasterColor(raster, int(fh.upsampling))
 		}
-		cbP, yP, crP := rgbToYCbCr(colorRaster.Planes[0], colorRaster.Planes[1], colorRaster.Planes[2])
+		cbP, yP, crP := rgbToYCbCrWorkers(colorRaster.Planes[0], colorRaster.Planes[1], colorRaster.Planes[2], opts.Workers)
 		src := [3][]float32{cbP, yP, crP}
 		hs, vs, _ := computeVarDCTChannelShifts(fh)
 		cw, ch := colorRaster.Width, colorRaster.Height
@@ -2471,7 +2484,11 @@ func writePreviewFrame(ctx context.Context, bw *bitWriter, preview *Raster, hdr 
 		chans, mcfg := buildModularChannelsAndConfig(preview, &prevHdr, pfh, prevOpts)
 		sections, err = encodeModularFrameSections(ctx, chans, mcfg, pfh, &prevHdr, nil, opts.Workers)
 	} else {
-		sections, _, err = encodeVarDCTFrameData(ctx, preview, &prevHdr, pfh, prevOpts, nil)
+		var vd *vardctFrameData
+		sections, vd, err = encodeVarDCTFrameData(ctx, preview, &prevHdr, pfh, prevOpts, nil)
+		if vd != nil {
+			vd.release()
+		}
 	}
 	if err != nil {
 		return err
@@ -2790,7 +2807,11 @@ func writePatchRefFrame(ctx context.Context, bw *bitWriter, atlas *Raster, hdr *
 		chans, mcfg := buildModularChannelsAndConfig(atlas, hdr, rfh, refOpts)
 		sections, err = encodeModularFrameSections(ctx, chans, mcfg, rfh, hdr, nil, opts.Workers)
 	} else {
-		sections, _, err = encodeVarDCTFrameData(ctx, atlas, hdr, rfh, refOpts, nil)
+		var vd *vardctFrameData
+		sections, vd, err = encodeVarDCTFrameData(ctx, atlas, hdr, rfh, refOpts, nil)
+		if vd != nil {
+			vd.release()
+		}
 	}
 	if err != nil {
 		return err

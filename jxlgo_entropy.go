@@ -24,20 +24,31 @@ import (
 
 // ansLogTabSize、lz77WinSize、huffRootBits等常量定义ANS状态表规模、LZ77滑动窗口大小与哈夫曼根查找表位数
 const (
-	ansLogTabSize = 12
-	ansTabSize    = 1 << ansLogTabSize
-	ansTabMask    = ansTabSize - 1
-	ansSignature  = 0x130000
-	lz77WinSize   = 1 << 20
-	lz77WinMask   = lz77WinSize - 1
-	huffRootBits  = 10
-	huffRootSize  = 1 << huffRootBits
-	huffRootMask  = huffRootSize - 1
-	ansPoolMaxCl  = 256
+	ansLogTabSize     = 12
+	ansTabSize        = 1 << ansLogTabSize
+	ansTabMask        = ansTabSize - 1
+	ansSignature      = 0x130000
+	lz77WinSize       = 1 << 20
+	lz77WinMask       = lz77WinSize - 1
+	huffRootBits      = 10
+	huffRootSize      = 1 << huffRootBits
+	huffRootMask      = huffRootSize - 1
+	ansPoolMaxCl      = 256
+	ansEncPoolMinBits = 8
+	ansEncPoolMaxBits = 21
+	ansEncPoolBuckets = ansEncPoolMaxBits - ansEncPoolMinBits + 1
+	ansBitChunkMaxCap = 1 << ansEncPoolMaxBits
+	lz77HashBits      = 15
+	lz77HashSize      = 1 << lz77HashBits
 )
 
-// ansTablePools 按2的幂聚类数分桶复用扁平ANS查找表，避免高频大块内存分配
-var ansTablePools [9]sync.Pool
+// ansTablePools、ansBitChunkPools、lz77HashPool与rawEncSymPools复用扁平ANS表、分桶编码位段栈及LZ77匹配工作区
+var (
+	ansTablePools    [9]sync.Pool
+	ansBitChunkPools [ansEncPoolBuckets]sync.Pool
+	lz77HashPool     sync.Pool
+	rawEncSymPools   [ansEncPoolBuckets]sync.Pool
+)
 
 // kCodeLengthCodeOrder、kSpecialDistances、ansLogCountLUT等表保存码长前缀解码顺序、LZ77二维距离偏移与ANS对数频次查找表
 var (
@@ -184,14 +195,38 @@ type huffEncCode struct {
 	bits uint8
 }
 
+// ansBitChunk 表示rANS反向编码阶段暂存的位段值与有效位宽
+type ansBitChunk struct {
+	val  uint32
+	bits uint8
+}
+
+// ansBitChunkBuf 包装rANS编码位段栈切片指针以避免sync.Pool装箱逃逸
+type ansBitChunkBuf struct {
+	data []ansBitChunk
+}
+
+// rawEncSymBuf 包装LZ77原始符号切片指针以避免sync.Pool装箱逃逸
+type rawEncSymBuf struct {
+	data []rawEncSym
+}
+
+// ansEncSym 保存单个rANS符号的48位定点乘法逆元、归一化频次与扁平逆别名表偏移
+type ansEncSym struct {
+	rcp    uint64
+	freq   uint32
+	invOff uint32
+}
+
 // entropyEncoder 表示支持多流共享码表的哈夫曼与rANS熵编码器
 type entropyEncoder struct {
 	clusters  []uint8
 	configs   []hybridUintConfig
 	usePrefix bool
 	huffEnc   [][]huffEncCode
-	allCounts [][]uint32
-	invAlias  [][][]uint16
+	ansLogAlp uint8
+	ansSyms   []ansEncSym
+	invAlias  []uint16
 }
 
 // rawEncSym 表示LZ77匹配转换后的单个原始熵编码符号及其附加位
@@ -2174,11 +2209,120 @@ func encodeEntropyStreamPrefix(bw *bitWriter, numDist int, tokens []entropyToken
 	}
 }
 
-// normalizeANSCounts 将原始符号频次按比例归一化为总和恰好为4096的ANS频次表
-// 入参: freqs 各符号原始出现频次, maxAlpha 允许的最大字母表容量
-// 返回: []uint32 归一化后的ANS频次切片, int 有效字母表大小
-func normalizeANSCounts(freqs []uint64, maxAlpha int) ([]uint32, int) {
-	counts := make([]uint32, maxAlpha)
+// ansDivRecip 计算rANS归一化频次对应的48位定点乘法逆元，对全部32位无符号状态精确等价于整数除法
+// 入参: freq 归一化符号频次（1至4096）
+// 返回: uint64 预计算的48位定点乘法逆元
+func ansDivRecip(freq uint32) uint64 {
+	return ((uint64(1) << 48) + uint64(freq) - 1) / uint64(freq)
+}
+
+// ansDivMod 使用预计算48位定点乘法逆元无除法计算state/freq与state%freq
+// 入参: state 32位无符号rANS状态, freq 归一化符号频次（1至4096）, rcp 对应的定点乘法逆元
+// 返回: uint32 整数商, uint32 整数余数
+func ansDivMod(state, freq uint32, rcp uint64) (uint32, uint32) {
+	hi, _ := bits.Mul64(uint64(state)<<16, rcp)
+	q := uint32(hi)
+	return q, state - q*freq
+}
+
+// ansEncPoolBucket 计算给定期望容量在熵编码分桶缓冲池中的桶索引与标准桶容量
+// 入参: capNeed 期望最小容量
+// 返回: int 桶索引（超出上限返回-1）, int 对应桶容量
+func ansEncPoolBucket(capNeed int) (int, int) {
+	if capNeed > ansBitChunkMaxCap {
+		return -1, capNeed
+	}
+	if capNeed <= 1<<ansEncPoolMinBits {
+		return 0, 1 << ansEncPoolMinBits
+	}
+	b := bits.Len(uint(capNeed-1)) - ansEncPoolMinBits
+	return b, 1 << (ansEncPoolMinBits + b)
+}
+
+// getANSBitChunkBuf 从分桶对象池获取容量不小于capNeed的rANS编码位段栈缓冲
+// 入参: capNeed 期望的最小初始容量
+// 返回: *ansBitChunkBuf 长度为0的可用位段栈缓冲指针
+func getANSBitChunkBuf(capNeed int) *ansBitChunkBuf {
+	bucket, allocCap := ansEncPoolBucket(capNeed)
+	if bucket >= 0 {
+		if b, ok := ansBitChunkPools[bucket].Get().(*ansBitChunkBuf); ok && cap(b.data) >= capNeed {
+			b.data = b.data[:0]
+			return b
+		}
+	}
+	return &ansBitChunkBuf{data: make([]ansBitChunk, 0, allocCap)}
+}
+
+// putANSBitChunkBuf 将未超上限的rANS编码位段栈缓冲按实际容量归还对应分桶对象池
+// 入参: b 待归还的位段栈缓冲指针
+func putANSBitChunkBuf(b *ansBitChunkBuf) {
+	if b == nil {
+		return
+	}
+	c := cap(b.data)
+	if c < 1<<ansEncPoolMinBits || c > ansBitChunkMaxCap {
+		return
+	}
+	bucket := bits.Len(uint(c)) - 1 - ansEncPoolMinBits
+	if bucket >= 0 && bucket < ansEncPoolBuckets {
+		b.data = b.data[:0]
+		ansBitChunkPools[bucket].Put(b)
+	}
+}
+
+// getLZ77HashBuf 从对象池获取LZ77三元组哈希头数组
+// 返回: *[lz77HashSize]int32 可用的哈希头数组指针
+func getLZ77HashBuf() *[lz77HashSize]int32 {
+	if b, ok := lz77HashPool.Get().(*[lz77HashSize]int32); ok {
+		return b
+	}
+	return new([lz77HashSize]int32)
+}
+
+// putLZ77HashBuf 将LZ77三元组哈希头数组归还对象池
+// 入参: b 待归还的哈希头数组指针
+func putLZ77HashBuf(b *[lz77HashSize]int32) {
+	if b != nil {
+		lz77HashPool.Put(b)
+	}
+}
+
+// getRawEncSymBuf 从分桶对象池获取容量不小于capNeed的LZ77原始符号切片缓冲
+// 入参: capNeed 期望的最小初始容量
+// 返回: *rawEncSymBuf 长度为0的可用原始符号缓冲指针
+func getRawEncSymBuf(capNeed int) *rawEncSymBuf {
+	bucket, allocCap := ansEncPoolBucket(capNeed)
+	if bucket >= 0 {
+		if b, ok := rawEncSymPools[bucket].Get().(*rawEncSymBuf); ok && cap(b.data) >= capNeed {
+			b.data = b.data[:0]
+			return b
+		}
+	}
+	return &rawEncSymBuf{data: make([]rawEncSym, 0, allocCap)}
+}
+
+// putRawEncSymBuf 将未超上限的LZ77原始符号切片缓冲按实际容量归还对应分桶对象池
+// 入参: b 待归还的原始符号缓冲指针
+func putRawEncSymBuf(b *rawEncSymBuf) {
+	if b == nil {
+		return
+	}
+	c := cap(b.data)
+	if c < 1<<ansEncPoolMinBits || c > ansBitChunkMaxCap {
+		return
+	}
+	bucket := bits.Len(uint(c)) - 1 - ansEncPoolMinBits
+	if bucket >= 0 && bucket < ansEncPoolBuckets {
+		b.data = b.data[:0]
+		rawEncSymPools[bucket].Put(b)
+	}
+}
+
+// normalizeANSCountsInto 将原始符号频次按比例归一化为总和恰好为4096的ANS频次表并写入目标切片
+// 入参: freqs 各符号原始出现频次, counts 长度不小于maxAlpha的目标频次切片, maxAlpha 允许的最大字母表容量
+// 返回: int 有效字母表大小
+func normalizeANSCountsInto(freqs []uint64, counts []uint32, maxAlpha int) int {
+	clear(counts[:maxAlpha])
 	var total uint64
 	nonZero := 0
 	lastSym := 0
@@ -2191,11 +2335,11 @@ func normalizeANSCounts(freqs []uint64, maxAlpha int) ([]uint32, int) {
 	}
 	if nonZero == 0 {
 		counts[0] = ansTabSize
-		return counts, 1
+		return 1
 	}
 	if nonZero == 1 {
 		counts[lastSym] = ansTabSize
-		return counts, lastSym + 1
+		return lastSym + 1
 	}
 	alphabetSize := lastSym + 1
 	var sum uint32
@@ -2236,7 +2380,53 @@ func normalizeANSCounts(freqs []uint64, maxAlpha int) ([]uint32, int) {
 		counts[best]++
 		sum++
 	}
-	return counts, alphabetSize
+	return alphabetSize
+}
+
+// normalizeANSCounts 将原始符号频次按比例归一化为总和恰好为4096的ANS频次表
+// 入参: freqs 各符号原始出现频次, maxAlpha 允许的最大字母表容量
+// 返回: []uint32 归一化后的ANS频次切片, int 有效字母表大小
+func normalizeANSCounts(freqs []uint64, maxAlpha int) ([]uint32, int) {
+	counts := make([]uint32, maxAlpha)
+	return counts, normalizeANSCountsInto(freqs, counts, maxAlpha)
+}
+
+// buildFlatANSEncoderTables 写入全部聚类的ANS概率分布并构建扁平化定点逆元与逆别名查找表
+// 入参: bw 目标位写入器, freqs 各聚类原始频次切片, numClusters 聚类总数, logAlpha 字母表对数位宽
+// 返回: []ansEncSym 扁平符号逆元与偏移表, []uint16 连续逆别名映射表, error 别名表构建错误
+func buildFlatANSEncoderTables(bw *bitWriter, freqs [][]uint64, numClusters int, logAlpha uint32) ([]ansEncSym, []uint16, error) {
+	maxAlpha := 1 << logAlpha
+	syms := make([]ansEncSym, numClusters*maxAlpha)
+	invAlias := make([]uint16, numClusters*ansTabSize)
+	var countsBuf [256]uint32
+	var aliasTbl [ansTabSize]uint32
+	for c := range numClusters {
+		alphaSz := normalizeANSCountsInto(freqs[c], countsBuf[:], maxAlpha)
+		writeANSDistribution(bw, countsBuf[:maxAlpha], alphaSz)
+		if _, err := buildAliasTableInto(countsBuf[:maxAlpha], alphaSz, logAlpha, aliasTbl[:]); err != nil {
+			return nil, nil, err
+		}
+		symBase := c << logAlpha
+		invOff := uint32(c * ansTabSize)
+		for s := range alphaSz {
+			cnt := countsBuf[s]
+			if cnt > 0 {
+				syms[symBase+s] = ansEncSym{
+					rcp:    ansDivRecip(cnt),
+					freq:   cnt,
+					invOff: invOff,
+				}
+				invOff += cnt
+			}
+		}
+		for x := range ansTabSize {
+			e := aliasTbl[x]
+			sym := int(e & 0xff)
+			pos := (e >> 8) & ansTabMask
+			invAlias[syms[symBase+sym].invOff+pos] = uint16(x)
+		}
+	}
+	return syms, invAlias, nil
 }
 
 // writeANSDistribution 将单个归一化ANS概率分布按JXL语法写入位写入器
@@ -2508,28 +2698,13 @@ func buildAndWriteEntropyEncoder(bw *bitWriter, numDist int, clusters []uint8, s
 	for i := range numClusters {
 		writeHybridUintConfig(bw, configs[i], logAlpha)
 	}
-	ee.allCounts = make([][]uint32, numClusters)
-	ee.invAlias = make([][][]uint16, numClusters)
-	var aliasTbl [ansTabSize]uint32
-	for c := range numClusters {
-		counts, alphaSz := normalizeANSCounts(freqs[c], maxAlpha)
-		writeANSDistribution(bw, counts, alphaSz)
-		ee.allCounts[c] = counts
-		if _, err := buildAliasTableInto(counts, alphaSz, logAlpha, aliasTbl[:]); err != nil {
-			return nil, err
-		}
-		inv := make([][]uint16, maxAlpha)
-		for s := range alphaSz {
-			if counts[s] > 0 {
-				inv[s] = make([]uint16, counts[s])
-			}
-		}
-		for x := range ansTabSize {
-			e := aliasTbl[x]
-			inv[e&0xff][(e>>8)&ansTabMask] = uint16(x)
-		}
-		ee.invAlias[c] = inv
+	syms, invAlias, err := buildFlatANSEncoderTables(bw, freqs, numClusters, logAlpha)
+	if err != nil {
+		return nil, err
 	}
+	ee.ansLogAlp = uint8(logAlpha)
+	ee.ansSyms = syms
+	ee.invAlias = invAlias
 	return ee, nil
 }
 
@@ -2550,28 +2725,32 @@ func (ee *entropyEncoder) encodeStream(bw *bitWriter, tokens []entropyToken) {
 		}
 		return
 	}
-	type bitChunk struct {
-		val  uint32
-		bits uint8
-	}
-	stack := make([]bitChunk, 0, len(tokens)*2)
+	cbuf := getANSBitChunkBuf(len(tokens) * 2)
+	defer putANSBitChunkBuf(cbuf)
+	stack := cbuf.data
 	state := uint32(ansSignature)
+	syms := ee.ansSyms
+	invAlias := ee.invAlias
+	logAlp := ee.ansLogAlp
+	clusters := ee.clusters
+	configs := ee.configs
 	for i := len(tokens) - 1; i >= 0; i-- {
 		t := tokens[i]
-		cl := ee.clusters[t.ctx]
-		tok, nb, eb := encodeHybridUintToken(ee.configs[cl], t.val)
+		cl := clusters[t.ctx]
+		tok, nb, eb := encodeHybridUintToken(configs[cl], t.val)
 		if nb > 0 {
-			stack = append(stack, bitChunk{val: eb, bits: nb})
+			stack = append(stack, ansBitChunk{val: eb, bits: nb})
 		}
-		freq := ee.allCounts[cl][tok]
+		es := syms[int(cl)<<logAlp+int(tok)]
+		freq := es.freq
 		if uint64(state) >= (uint64(freq) << 20) {
-			stack = append(stack, bitChunk{val: state & 0xffff, bits: 16})
+			stack = append(stack, ansBitChunk{val: state & 0xffff, bits: 16})
 			state >>= 16
 		}
-		q := state / freq
-		r := state % freq
-		state = (q << ansLogTabSize) | uint32(ee.invAlias[cl][tok][r])
+		q, r := ansDivMod(state, freq, es.rcp)
+		state = (q << ansLogTabSize) | uint32(invAlias[es.invOff+r])
 	}
+	cbuf.data = stack
 	bw.writeBits(uint64(state), 32)
 	for i := len(stack) - 1; i >= 0; i-- {
 		bw.writeBits(uint64(stack[i].val), int(stack[i].bits))
@@ -2711,15 +2890,15 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 		maxLZSym = 512
 	}
 	specialDistMap := buildLZ77SpecialDistMap(distMultiplier)
-	const hashBits = 15
-	const hashSize = 1 << hashBits
-	head := make([]int32, hashSize)
+	headBuf := getLZ77HashBuf()
+	defer putLZ77HashBuf(headBuf)
+	head := headBuf[:]
 	for i := range head {
 		head[i] = -1
 	}
 	hash3 := func(a, b, c uint32) uint32 {
 		h := a*2654435761 ^ b*2246822519 ^ c*3266489917
-		return (h >> (32 - hashBits)) & (hashSize - 1)
+		return (h >> (32 - lz77HashBits)) & (lz77HashSize - 1)
 	}
 	distCluster := uint8(numClusters)
 	totalClusters := numClusters + 1
@@ -2729,7 +2908,9 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 	allConfigs := make([]hybridUintConfig, totalClusters)
 	copy(allConfigs, configs)
 	allConfigs[distCluster] = distConf
-	syms := make([]rawEncSym, 0, len(tokens))
+	symsBuf := getRawEncSymBuf(len(tokens))
+	defer putRawEncSymBuf(symsBuf)
+	syms := symsBuf.data
 	n := len(tokens)
 	matchedCount := 0
 	for i := 0; i < n; {
@@ -2784,6 +2965,7 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 		syms = append(syms, rawEncSym{cluster: cl, sym: uint32(tok), nb: nb, eb: eb})
 		i++
 	}
+	symsBuf.data = syms
 	if matchedCount*10 < n*2 {
 		if preferANS {
 			return encodeEntropyStreamANS(bw, numDist, tokens, clusters, origConfigs)
@@ -2871,52 +3053,16 @@ func encodeEntropyStreamLZ77(bw *bitWriter, numDist int, tokens []entropyToken, 
 	for i := range totalClusters {
 		writeHybridUintConfig(bw, allConfigs[i], logAlpha)
 	}
-	allCounts := make([][]uint32, totalClusters)
-	invAlias := make([][][]uint16, totalClusters)
-	var aliasTbl [ansTabSize]uint32
-	for c := range totalClusters {
-		counts, alphaSz := normalizeANSCounts(freqs[c], maxAlpha)
-		writeANSDistribution(bw, counts, alphaSz)
-		allCounts[c] = counts
-		if _, err := buildAliasTableInto(counts, alphaSz, logAlpha, aliasTbl[:]); err != nil {
-			return err
-		}
-		inv := make([][]uint16, maxAlpha)
-		for s := range alphaSz {
-			if counts[s] > 0 {
-				inv[s] = make([]uint16, counts[s])
-			}
-		}
-		for x := range ansTabSize {
-			e := aliasTbl[x]
-			inv[e&0xff][(e>>8)&ansTabMask] = uint16(x)
-		}
-		invAlias[c] = inv
+	ansSyms, invAlias, err := buildFlatANSEncoderTables(bw, freqs, totalClusters, logAlpha)
+	if err != nil {
+		return err
 	}
-	type bitChunk struct {
-		val  uint32
-		bits uint8
+	ee := entropyEncoder{
+		ansLogAlp: logAlpha,
+		ansSyms:   ansSyms,
+		invAlias:  invAlias,
 	}
-	stack := make([]bitChunk, 0, len(syms)*2)
-	state := uint32(ansSignature)
-	for i := len(syms) - 1; i >= 0; i-- {
-		s := syms[i]
-		if s.nb > 0 {
-			stack = append(stack, bitChunk{val: s.eb, bits: s.nb})
-		}
-		freq := allCounts[s.cluster][s.sym]
-		if uint64(state) >= (uint64(freq) << 20) {
-			stack = append(stack, bitChunk{val: state & 0xffff, bits: 16})
-			state >>= 16
-		}
-		q := state / freq
-		r := state % freq
-		state = (q << ansLogTabSize) | uint32(invAlias[s.cluster][s.sym][r])
-	}
-	bw.writeBits(uint64(state), 32)
-	for i := len(stack) - 1; i >= 0; i-- {
-		bw.writeBits(uint64(stack[i].val), int(stack[i].bits))
-	}
+	ee.encodeRawSyms(bw, syms)
 	return nil
 }
 
@@ -3031,12 +3177,12 @@ func buildAndWriteEntropyEncoderWithLZ77(
 	allConfigs := make([]hybridUintConfig, totalClusters)
 	copy(allConfigs, configs)
 	allConfigs[distCluster] = distConf
-	const hashBits = 15
-	const hashSize = 1 << hashBits
-	head := make([]int32, hashSize)
+	headBuf := getLZ77HashBuf()
+	defer putLZ77HashBuf(headBuf)
+	head := headBuf[:]
 	hash3 := func(a, b, c uint32) uint32 {
 		h := a*2654435761 ^ b*2246822519 ^ c*3266489917
-		return (h >> (32 - hashBits)) & (hashSize - 1)
+		return (h >> (32 - lz77HashBits)) & (lz77HashSize - 1)
 	}
 	allSyms := make([][]rawEncSym, len(streams))
 	totalMatched := 0
@@ -3189,28 +3335,13 @@ func buildAndWriteEntropyEncoderWithLZ77(
 	for i := range totalClusters {
 		writeHybridUintConfig(bw, allConfigs[i], logAlpha)
 	}
-	ee.allCounts = make([][]uint32, totalClusters)
-	ee.invAlias = make([][][]uint16, totalClusters)
-	var aliasTbl [ansTabSize]uint32
-	for c := range totalClusters {
-		counts, alphaSz := normalizeANSCounts(freqs[c], maxAlpha)
-		writeANSDistribution(bw, counts, alphaSz)
-		ee.allCounts[c] = counts
-		if _, err := buildAliasTableInto(counts, alphaSz, logAlpha, aliasTbl[:]); err != nil {
-			return nil, nil, err
-		}
-		inv := make([][]uint16, maxAlpha)
-		for s := range alphaSz {
-			if counts[s] > 0 {
-				inv[s] = make([]uint16, counts[s])
-			}
-		}
-		for x := range ansTabSize {
-			e := aliasTbl[x]
-			inv[e&0xff][(e>>8)&ansTabMask] = uint16(x)
-		}
-		ee.invAlias[c] = inv
+	ansSyms, invAlias, err := buildFlatANSEncoderTables(bw, freqs, totalClusters, logAlpha)
+	if err != nil {
+		return nil, nil, err
 	}
+	ee.ansLogAlp = logAlpha
+	ee.ansSyms = ansSyms
+	ee.invAlias = invAlias
 	return ee, allSyms, nil
 }
 
@@ -3229,26 +3360,28 @@ func (ee *entropyEncoder) encodeRawSyms(bw *bitWriter, syms []rawEncSym) {
 		}
 		return
 	}
-	type bitChunk struct {
-		val  uint32
-		bits uint8
-	}
-	stack := make([]bitChunk, 0, len(syms)*2)
+	cbuf := getANSBitChunkBuf(len(syms) * 2)
+	defer putANSBitChunkBuf(cbuf)
+	stack := cbuf.data
 	state := uint32(ansSignature)
+	ansSyms := ee.ansSyms
+	invAlias := ee.invAlias
+	logAlp := ee.ansLogAlp
 	for i := len(syms) - 1; i >= 0; i-- {
 		s := syms[i]
 		if s.nb > 0 {
-			stack = append(stack, bitChunk{val: s.eb, bits: s.nb})
+			stack = append(stack, ansBitChunk{val: s.eb, bits: s.nb})
 		}
-		freq := ee.allCounts[s.cluster][s.sym]
+		es := ansSyms[int(s.cluster)<<logAlp+int(s.sym)]
+		freq := es.freq
 		if uint64(state) >= (uint64(freq) << 20) {
-			stack = append(stack, bitChunk{val: state & 0xffff, bits: 16})
+			stack = append(stack, ansBitChunk{val: state & 0xffff, bits: 16})
 			state >>= 16
 		}
-		q := state / freq
-		r := state % freq
-		state = (q << ansLogTabSize) | uint32(ee.invAlias[s.cluster][s.sym][r])
+		q, r := ansDivMod(state, freq, es.rcp)
+		state = (q << ansLogTabSize) | uint32(invAlias[es.invOff+r])
 	}
+	cbuf.data = stack
 	bw.writeBits(uint64(state), 32)
 	for i := len(stack) - 1; i >= 0; i-- {
 		bw.writeBits(uint64(stack[i].val), int(stack[i].bits))
