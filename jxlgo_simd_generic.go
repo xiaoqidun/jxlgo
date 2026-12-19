@@ -177,3 +177,16 @@ func inverseRCTSIMD(args *inverseRCTArgs) {
 func vertISqueezeRowSIMD(args *vertISqueezeRowArgs) {
 	vertISqueezeRowGo(args)
 }
+
+// packInt32ToNRGBA8SIMD 回退至纯Go实现执行int32 RGB(A)到8位NRGBA或预乘RGBA行打包
+// 入参: args 源整数通道指针、目标字节指针、像素数与预乘标志参数结构体
+func packInt32ToNRGBA8SIMD(args *packInt32RowArgs) {
+	packInt32ToNRGBA8Go(args)
+}
+
+// horizISqueeze8RowsSIMD 回退至纯Go无边界检查路径执行水平逆Squeeze行重建
+// 入参: args 连续8行的均值指针、残差指针、目标指针与宽度参数结构体
+// 返回: int 始终返回0
+func horizISqueeze8RowsSIMD(args *horizISqueezeRowsArgs) int {
+	return 0
+}

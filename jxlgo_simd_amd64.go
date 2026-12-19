@@ -192,6 +192,20 @@ func inverseRCTAVX2(args *inverseRCTArgs) int64
 //go:noescape
 func vertISqueezeRowAVX2(args *vertISqueezeRowArgs) int64
 
+// packInt32ToNRGBA8AVX2 使用AVX2指令集8像素并行钳制打包int32 RGB(A)行为8位NRGBA或预乘RGBA字节行
+// 入参: args 源整数通道指针、目标字节指针、像素数与预乘标志参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func packInt32ToNRGBA8AVX2(args *packInt32RowArgs) int64
+
+// horizISqueeze8RowsAVX2 使用AVX2指令集8行并行执行水平逆Squeeze向量重建，遇超出27位安全范围样本提前返回已完成列数
+// 入参: args 连续8行的均值指针、残差指针、目标指针与行列宽度参数结构体
+// 返回: int64 向量主循环已完成处理的残差列数
+//
+//go:noescape
+func horizISqueeze8RowsAVX2(args *horizISqueezeRowsArgs) int64
+
 // gaborishRowSIMD 按硬件能力分发至AVX2或纯Go实现执行Gaborish单行卷积
 // 入参: args 行指针、长度与卷积权重参数结构体
 func gaborishRowSIMD(args *gaborishRowArgs) {
@@ -635,4 +649,43 @@ func vertISqueezeRowSIMD(args *vertISqueezeRowArgs) {
 		return
 	}
 	vertISqueezeRowGo(args)
+}
+
+// packInt32ToNRGBA8SIMD 按硬件能力分发至AVX2或纯Go实现执行int32 RGB(A)到8位NRGBA或预乘RGBA行打包
+// 入参: args 源整数通道指针、目标字节指针、像素数与预乘标志参数结构体
+func packInt32ToNRGBA8SIMD(args *packInt32RowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.n >= 8 {
+		done := packInt32ToNRGBA8AVX2(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := packInt32RowArgs{
+			r:      (*int32)(unsafe.Add(unsafe.Pointer(args.r), off)),
+			g:      (*int32)(unsafe.Add(unsafe.Pointer(args.g), off)),
+			b:      (*int32)(unsafe.Add(unsafe.Pointer(args.b), off)),
+			dst:    (*byte)(unsafe.Add(unsafe.Pointer(args.dst), off)),
+			n:      args.n - done,
+			premul: args.premul,
+		}
+		if args.a != nil {
+			tail.a = (*int32)(unsafe.Add(unsafe.Pointer(args.a), off))
+		}
+		packInt32ToNRGBA8Go(&tail)
+		return
+	}
+	packInt32ToNRGBA8Go(args)
+}
+
+// horizISqueeze8RowsSIMD 按硬件能力分发至AVX2执行8行并行水平逆Squeeze重建并返回已完成列数
+// 入参: args 连续8行的均值指针、残差指针、目标指针与宽度参数结构体
+// 返回: int 已完成处理的残差列数
+func horizISqueeze8RowsSIMD(args *horizISqueezeRowsArgs) int {
+	if simdHasAVX2 && args.w2 >= 8 && args.w1 >= 9 {
+		return int(horizISqueeze8RowsAVX2(args))
+	}
+	return 0
 }

@@ -258,6 +258,17 @@ type packFloat32RowArgs struct {
 	premul int64
 }
 
+// packInt32RowArgs 封装整数平面按行钳制打包为8位NRGBA或RGBA交错像素缓冲的参数
+type packInt32RowArgs struct {
+	r      *int32
+	g      *int32
+	b      *int32
+	a      *int32
+	dst    *byte
+	n      int64
+	premul int64
+}
+
 // scaleXYBArgs 封装ScaledXYB正向与反向SIMD缩放参数
 type scaleXYBArgs struct {
 	x *float32
@@ -304,6 +315,15 @@ type vertISqueezeRowArgs struct {
 	ro0    *int32
 	ro1    *int32
 	n      int64
+}
+
+// horizISqueezeRowsArgs 封装Modular水平逆Squeeze多行并行向量重建参数
+type horizISqueezeRowsArgs struct {
+	r1 *int32
+	r2 *int32
+	ro *int32
+	w1 int64
+	w2 int64
 }
 
 // buildIDCTConstF64 静态构建双精度SIMD IDCT旋转与Lee余弦倒数常量表
@@ -1216,6 +1236,53 @@ func packFloat32ToNRGBA64Go(args *packFloat32RowArgs) {
 		dst[o+5] = byte(bv)
 		dst[o+6] = 0xff
 		dst[o+7] = 0xff
+	}
+}
+
+// packInt32ToNRGBA8Go 纯Go参考实现，将int32 RGB(A)行直接钳制打包为8位NRGBA或预乘RGBA字节行
+// 入参: args 源整数通道指针、目标字节指针、像素数与预乘标志参数结构体
+func packInt32ToNRGBA8Go(args *packInt32RowArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	rp := unsafe.Slice(args.r, n)
+	gp := unsafe.Slice(args.g, n)
+	bp := unsafe.Slice(args.b, n)
+	dst := unsafe.Slice(args.dst, n*4)
+	_ = rp[n-1]
+	_ = gp[n-1]
+	_ = bp[n-1]
+	_ = dst[n*4-1]
+	if args.a != nil {
+		ap := unsafe.Slice(args.a, n)
+		_ = ap[n-1]
+		if args.premul != 0 {
+			for x := range n {
+				av := clampInt32ToU8(ap[x])
+				o := x * 4
+				dst[o] = min(clampInt32ToU8(rp[x]), av)
+				dst[o+1] = min(clampInt32ToU8(gp[x]), av)
+				dst[o+2] = min(clampInt32ToU8(bp[x]), av)
+				dst[o+3] = av
+			}
+			return
+		}
+		for x := range n {
+			o := x * 4
+			dst[o] = clampInt32ToU8(rp[x])
+			dst[o+1] = clampInt32ToU8(gp[x])
+			dst[o+2] = clampInt32ToU8(bp[x])
+			dst[o+3] = clampInt32ToU8(ap[x])
+		}
+		return
+	}
+	for x := range n {
+		o := x * 4
+		dst[o] = clampInt32ToU8(rp[x])
+		dst[o+1] = clampInt32ToU8(gp[x])
+		dst[o+2] = clampInt32ToU8(bp[x])
+		dst[o+3] = 255
 	}
 }
 

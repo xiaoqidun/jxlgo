@@ -1292,9 +1292,11 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 			return err
 		}
 		extraPrec := uint(epVal)
+		vd.slabMu.Lock()
 		if uint8(extraPrec) > vd.lfExtraPrec {
 			vd.lfExtraPrec = uint8(extraPrec)
 		}
+		vd.slabMu.Unlock()
 		modOrder := [3]int{1, 0, 2}
 		chans := make([]modularChannel, 3)
 		for k := range 3 {
@@ -1303,7 +1305,8 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 			ch := lfbh >> vd.chanVShift[c]
 			chans[k] = modularChannel{w: cw, h: ch}
 		}
-		mi := &modularImage{channels: chans, wp: defaultWPParams(), bitDepth: modBitDepth}
+		mi := &modularImage{channels: chans, wp: defaultWPParams(), bitDepth: modBitDepth, usePool: true}
+		defer mi.releasePoolBufs()
 		if err := decodeModularSubstream(br, mi, globalTree, 1+lfGroupIdx, 0, true); err != nil {
 			return err
 		}
@@ -1376,7 +1379,9 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 		},
 		wp:       defaultWPParams(),
 		bitDepth: modBitDepth,
+		usePool:  true,
 	}
+	defer hfMeta.releasePoolBufs()
 	if err := decodeModularSubstream(br, hfMeta, globalTree, 1+2*numLFGroups+lfGroupIdx, 0, true); err != nil {
 		return err
 	}

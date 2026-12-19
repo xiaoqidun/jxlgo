@@ -921,44 +921,23 @@ func (r *Raster) imageFromIntPlanes(nPix, alphaIdx int, highDepth bool) (image.I
 	if premul {
 		img := image.NewRGBA(rect)
 		parallelRows(w, h, func(y0, y1 int) {
-			for y := y0; y < y1; y++ {
-				off := y * w
-				dRow := img.Pix[y*img.Stride : y*img.Stride+w*4]
-				for x := range w {
-					av := clampInt32ToU8(aInt[off+x])
-					o := x * 4
-					dRow[o] = min(clampInt32ToU8(rInt[off+x]), av)
-					dRow[o+1] = min(clampInt32ToU8(gInt[off+x]), av)
-					dRow[o+2] = min(clampInt32ToU8(bInt[off+x]), av)
-					dRow[o+3] = av
-				}
-			}
+			p0 := y0 * w
+			cnt := (y1 - y0) * w
+			pa := packInt32RowArgs{r: &rInt[p0], g: &gInt[p0], b: &bInt[p0], a: &aInt[p0], dst: &img.Pix[p0*4], n: int64(cnt), premul: 1}
+			packInt32ToNRGBA8SIMD(&pa)
 		})
 		return img, true
 	}
 	img := image.NewNRGBA(rect)
 	parallelRows(w, h, func(y0, y1 int) {
-		for y := y0; y < y1; y++ {
-			off := y * w
-			dRow := img.Pix[y*img.Stride : y*img.Stride+w*4]
-			if aInt != nil {
-				for x := range w {
-					o := x * 4
-					dRow[o] = clampInt32ToU8(rInt[off+x])
-					dRow[o+1] = clampInt32ToU8(gInt[off+x])
-					dRow[o+2] = clampInt32ToU8(bInt[off+x])
-					dRow[o+3] = clampInt32ToU8(aInt[off+x])
-				}
-			} else {
-				for x := range w {
-					o := x * 4
-					dRow[o] = clampInt32ToU8(rInt[off+x])
-					dRow[o+1] = clampInt32ToU8(gInt[off+x])
-					dRow[o+2] = clampInt32ToU8(bInt[off+x])
-					dRow[o+3] = 255
-				}
-			}
+		p0 := y0 * w
+		cnt := (y1 - y0) * w
+		var aPtr *int32
+		if aInt != nil {
+			aPtr = &aInt[p0]
 		}
+		pa := packInt32RowArgs{r: &rInt[p0], g: &gInt[p0], b: &bInt[p0], a: aPtr, dst: &img.Pix[p0*4], n: int64(cnt)}
+		packInt32ToNRGBA8SIMD(&pa)
 	})
 	return img, true
 }
@@ -1917,6 +1896,30 @@ func (r *Raster) packIntToBuffer(dst *PixelBuffer, nPix, stride, alphaIdx int, b
 	w, h := r.Width, r.Height
 	data := dst.Data
 	if st == SampleUint8 {
+		if layout == PixelRGBA && !srcPremul {
+			parallelRows(w, h, func(y0, y1 int) {
+				if stride == w*4 {
+					p0 := y0 * w
+					var aPtr *int32
+					if aP != nil {
+						aPtr = &aP[p0]
+					}
+					pa := packInt32RowArgs{r: &rP[p0], g: &gP[p0], b: &bP[p0], a: aPtr, dst: &data[p0*4], n: int64((y1 - y0) * w)}
+					packInt32ToNRGBA8SIMD(&pa)
+					return
+				}
+				for y := y0; y < y1; y++ {
+					in := y * w
+					var aPtr *int32
+					if aP != nil {
+						aPtr = &aP[in]
+					}
+					pa := packInt32RowArgs{r: &rP[in], g: &gP[in], b: &bP[in], a: aPtr, dst: &data[y*stride], n: int64(w)}
+					packInt32ToNRGBA8SIMD(&pa)
+				}
+			})
+			return true
+		}
 		parallelRows(w, h, func(y0, y1 int) {
 			for y := y0; y < y1; y++ {
 				in := y * w

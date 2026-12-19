@@ -15,6 +15,7 @@
 package jxlgo
 
 import (
+	"image"
 	"math"
 	"math/bits"
 	"runtime"
@@ -743,6 +744,25 @@ func putModInt32Buf(b *int32Buf) {
 		b.data = b.data[:c]
 		modInt32Pools[idx].Put(b)
 	}
+}
+
+// allocModularChannel 为Modular通道分配像素缓冲，启用对象池时借用分桶缓冲并按需清零
+// 入参: mi 所属Modular图像, ch 目标通道指针, zero 为真时将复用缓冲清零
+func allocModularChannel(mi *modularImage, ch *modularChannel, zero bool) {
+	n := ch.w * ch.h
+	if n <= 0 {
+		return
+	}
+	if mi != nil && mi.usePool {
+		b := getModInt32Buf(n)
+		if zero {
+			clear(b.data)
+		}
+		mi.poolBufs = append(mi.poolBufs, b)
+		ch.data = b.data
+		return
+	}
+	ch.data = make([]int32, n)
 }
 
 // getWPState 从对象池获取并重置交织行结构的加权预测器状态
@@ -3186,7 +3206,14 @@ func inversePalette(mi *modularImage, tr *modularTransform) error {
 	clampSingle := nbDel == 0 && tr.dPred == 0 && tr.numC == 1 && nbCol > 0
 	expanded := make([]modularChannel, tr.numC)
 	for c := range tr.numC {
-		d := make([]int32, w*h)
+		var d []int32
+		if mi.usePool && w*h > 0 {
+			b := getModInt32Buf(w * h)
+			mi.poolBufs = append(mi.poolBufs, b)
+			d = b.data
+		} else {
+			d = make([]int32, w*h)
+		}
 		var wst *wpState
 		if tr.dPred == 6 {
 			wst = getWPState(mi.wp, w)
@@ -3300,61 +3327,139 @@ func squeezeTendency(a, b, c int64) int64 {
 	return 0
 }
 
-// horizISqueezeInto 将水平均值通道与残差通道按多核行分片合成为水平方向两倍宽度的原始通道并写入预分配目标缓冲
+// horizISqueezeRowFrom 从指定残差列起始对单行执行消除边界检查且复用nextAvg的64位精确水平逆Squeeze重建
+// 入参: r1 均值行切片, r2 残差行切片, ro 目标行切片, w1 均值行宽, w2 残差行宽, startX 起始残差列索引
+func horizISqueezeRowFrom(r1, r2, ro []int32, w1, w2, startX int) {
+	if w2 == 0 {
+		if w1 > 0 {
+			ro[0] = r1[0]
+		}
+		return
+	}
+	outW := w1 + w2
+	_ = r1[w1-1]
+	_ = r2[w2-1]
+	_ = ro[outW-1]
+	if startX == 0 {
+		avg := int64(r1[0])
+		residu := int64(r2[0])
+		if w2 == 1 {
+			nextAvg := avg
+			if w1 > 1 {
+				nextAvg = int64(r1[1])
+			}
+			diff := residu + squeezeTendency(avg, avg, nextAvg)
+			first := avg + diff/2
+			ro[0] = int32(first)
+			ro[1] = int32(first - diff)
+			if w1 > 1 {
+				ro[2] = r1[1]
+			}
+			return
+		}
+		nextAvg := int64(r1[1])
+		diff := residu + squeezeTendency(avg, avg, nextAvg)
+		first := avg + diff/2
+		left := first - diff
+		ro[0] = int32(first)
+		ro[1] = int32(left)
+		avg = nextAvg
+		if m := w2 - 2; m > 0 {
+			r1Next := r1[2:w2]
+			r2Mid := r2[1 : w2-1]
+			roMid := ro[2 : (w2-1)<<1]
+			_ = r1Next[m-1]
+			_ = r2Mid[m-1]
+			_ = roMid[m*2-1]
+			for i := range m {
+				nextAvg = int64(r1Next[i])
+				diff = int64(r2Mid[i]) + squeezeTendency(left, avg, nextAvg)
+				first = avg + diff/2
+				left = first - diff
+				roMid[i<<1] = int32(first)
+				roMid[(i<<1)+1] = int32(left)
+				avg = nextAvg
+			}
+		}
+		last := w2 - 1
+		nextAvg = avg
+		if w1 > w2 {
+			nextAvg = int64(r1[w2])
+		}
+		diff = int64(r2[last]) + squeezeTendency(left, avg, nextAvg)
+		first = avg + diff/2
+		ro[last<<1] = int32(first)
+		ro[(last<<1)+1] = int32(first - diff)
+		if w1 > w2 {
+			ro[w2<<1] = r1[w2]
+		}
+		return
+	}
+	if startX < w2 {
+		left := int64(ro[(startX<<1)-1])
+		avg := int64(r1[startX])
+		if endMid := w2 - 1; startX < endMid {
+			m := endMid - startX
+			r1Next := r1[startX+1 : w2]
+			r2Mid := r2[startX:endMid]
+			roMid := ro[startX<<1 : endMid<<1]
+			_ = r1Next[m-1]
+			_ = r2Mid[m-1]
+			_ = roMid[m*2-1]
+			for i := range m {
+				nextAvg := int64(r1Next[i])
+				diff := int64(r2Mid[i]) + squeezeTendency(left, avg, nextAvg)
+				first := avg + diff/2
+				left = first - diff
+				roMid[i<<1] = int32(first)
+				roMid[(i<<1)+1] = int32(left)
+				avg = nextAvg
+			}
+		}
+		last := w2 - 1
+		nextAvg := avg
+		if w1 > w2 {
+			nextAvg = int64(r1[w2])
+		}
+		diff := int64(r2[last]) + squeezeTendency(left, avg, nextAvg)
+		first := avg + diff/2
+		ro[last<<1] = int32(first)
+		ro[(last<<1)+1] = int32(first - diff)
+	}
+	if w1 > w2 {
+		ro[w2<<1] = r1[w2]
+	}
+}
+
+// horizISqueezeInto 使用多核行分片与8行并行SIMD内核将水平均值与残差通道合成为两倍宽度原始通道并写入预分配缓冲
 // 入参: in1 低频均值通道, in2 水平高频残差通道, out 预分配目标像素切片
 // 返回: modularChannel 逆变换还原后的通道
 func horizISqueezeInto(in1, in2 modularChannel, out []int32) modularChannel {
 	w1, w2, h := in1.w, in2.w, in1.h
 	outW := w1 + w2
+	d1, d2 := in1.data, in2.data
 	parallelRows(outW, h, func(y0, y1 int) {
-		for y := y0; y < y1; y++ {
-			r1 := in1.data[y*w1 : (y+1)*w1]
-			r2 := in2.data[y*w2 : (y+1)*w2]
-			ro := out[y*outW : (y+1)*outW]
-			if w2 > 0 {
-				_ = r1[w1-1]
-				_ = r2[w2-1]
-				_ = ro[outW-1]
-				avg := int64(r1[0])
-				residu := int64(r2[0])
-				nextAvg := avg
-				if w1 > 1 {
-					nextAvg = int64(r1[1])
+		y := y0
+		if w2 >= 8 && w1 >= 9 {
+			for ; y+8 <= y1; y += 8 {
+				args := horizISqueezeRowsArgs{
+					r1: &d1[y*w1],
+					r2: &d2[y*w2],
+					ro: &out[y*outW],
+					w1: int64(w1),
+					w2: int64(w2),
 				}
-				diff := residu + squeezeTendency(avg, avg, nextAvg)
-				first := avg + diff/2
-				second := first - diff
-				ro[0] = int32(first)
-				ro[1] = int32(second)
-				left := second
-				for x := 1; x < w2-1; x++ {
-					avg = int64(r1[x])
-					residu = int64(r2[x])
-					nextAvg = int64(r1[x+1])
-					diff = residu + squeezeTendency(left, avg, nextAvg)
-					first = avg + diff/2
-					second = first - diff
-					ro[x<<1] = int32(first)
-					ro[(x<<1)+1] = int32(second)
-					left = second
-				}
-				if w2 > 1 {
-					last := w2 - 1
-					avg = int64(r1[last])
-					residu = int64(r2[last])
-					nextAvg = avg
-					if w1 > w2 {
-						nextAvg = int64(r1[w2])
+				done := horizISqueeze8RowsSIMD(&args)
+				if done < w2 || w1 > w2 {
+					for k := range 8 {
+						ry := y + k
+						horizISqueezeRowFrom(d1[ry*w1:(ry+1)*w1], d2[ry*w2:(ry+1)*w2], out[ry*outW:(ry+1)*outW], w1, w2, done)
 					}
-					diff = residu + squeezeTendency(left, avg, nextAvg)
-					first = avg + diff/2
-					ro[last<<1] = int32(first)
-					ro[(last<<1)+1] = int32(first - diff)
 				}
 			}
-			if w1 > w2 {
-				ro[w2<<1] = r1[w2]
-			}
+		}
+		for ; y < y1; y++ {
+			horizISqueezeRowFrom(d1[y*w1:(y+1)*w1], d2[y*w2:(y+1)*w2], out[y*outW:(y+1)*outW], w1, w2, 0)
 		}
 	})
 	hs := in1.hshift
@@ -3563,7 +3668,15 @@ func inverseSqueezeReduced(mi *modularImage, tr *modularTransform, minShift int)
 					}
 					outN := (in1.w + in2.w) * in1.h
 					if isFinal {
-						mi.channels[c] = horizISqueezeInto(in1, in2, make([]int32, outN))
+						var outData []int32
+						if mi.usePool && outN > 0 {
+							ob := getModInt32Buf(outN)
+							mi.poolBufs = append(mi.poolBufs, ob)
+							outData = ob.data
+						} else {
+							outData = make([]int32, outN)
+						}
+						mi.channels[c] = horizISqueezeInto(in1, in2, outData)
 						poolTags[c] = nil
 					} else {
 						ob := getModInt32Buf(outN)
@@ -3576,7 +3689,15 @@ func inverseSqueezeReduced(mi *modularImage, tr *modularTransform, minShift int)
 					}
 					outN := in1.w * (in1.h + in2.h)
 					if isFinal {
-						mi.channels[c] = vertISqueezeInto(in1, in2, make([]int32, outN))
+						var outData []int32
+						if mi.usePool && outN > 0 {
+							ob := getModInt32Buf(outN)
+							mi.poolBufs = append(mi.poolBufs, ob)
+							outData = ob.data
+						} else {
+							outData = make([]int32, outN)
+						}
+						mi.channels[c] = vertISqueezeInto(in1, in2, outData)
 						poolTags[c] = nil
 					} else {
 						ob := getModInt32Buf(outN)
@@ -3841,6 +3962,165 @@ func decodeModularGroup(br *bitReader, gmod *modularImage, globalTree *maTree, f
 		}
 	}
 	return nil
+}
+
+// packModular8BitSRGBOrientedStrip 对源行区间[y0,y1)执行单趟EXIF方向变换并直接钳制打包为8位NRGBA或预乘RGBA字节
+// 入参: pix 目标交错像素缓冲, dstW 目标图像宽度, w 源宽度, h 源高度, y0 起始源行, y1 结束源行（不含）, rInt 红色整数平面, gInt 绿色整数平面, bInt 蓝色整数平面, aInt 可选Alpha整数平面, premul 是否执行预乘钳制, ori 目标方向枚举
+func packModular8BitSRGBOrientedStrip(pix []byte, dstW, w, h, y0, y1 int, rInt, gInt, bInt, aInt []int32, premul bool, ori Orientation) {
+	writePix := func(si, di int) {
+		o := di * 4
+		if aInt != nil {
+			av := clampInt32ToU8(aInt[si])
+			if premul {
+				pix[o] = min(clampInt32ToU8(rInt[si]), av)
+				pix[o+1] = min(clampInt32ToU8(gInt[si]), av)
+				pix[o+2] = min(clampInt32ToU8(bInt[si]), av)
+				pix[o+3] = av
+				return
+			}
+			pix[o] = clampInt32ToU8(rInt[si])
+			pix[o+1] = clampInt32ToU8(gInt[si])
+			pix[o+2] = clampInt32ToU8(bInt[si])
+			pix[o+3] = av
+			return
+		}
+		pix[o] = clampInt32ToU8(rInt[si])
+		pix[o+1] = clampInt32ToU8(gInt[si])
+		pix[o+2] = clampInt32ToU8(bInt[si])
+		pix[o+3] = 255
+	}
+	switch ori {
+	case OrientationFlipHorizontal:
+		for y := y0; y < y1; y++ {
+			sRow := y * w
+			dRow := y * dstW
+			for x := range w {
+				writePix(sRow+x, dRow+w-1-x)
+			}
+		}
+	case OrientationRotate180:
+		for y := y0; y < y1; y++ {
+			sRow := y * w
+			dRow := (h - 1 - y) * dstW
+			for x := range w {
+				writePix(sRow+x, dRow+w-1-x)
+			}
+		}
+	case OrientationTranspose:
+		const tile = 32
+		for by := y0; by < y1; by += tile {
+			ey := min(by+tile, y1)
+			for bx := 0; bx < w; bx += tile {
+				ex := min(bx+tile, w)
+				for y := by; y < ey; y++ {
+					sRow := y * w
+					for x := bx; x < ex; x++ {
+						writePix(sRow+x, x*dstW+y)
+					}
+				}
+			}
+		}
+	case OrientationRotate90CW:
+		const tile = 32
+		for by := y0; by < y1; by += tile {
+			ey := min(by+tile, y1)
+			for bx := 0; bx < w; bx += tile {
+				ex := min(bx+tile, w)
+				for y := by; y < ey; y++ {
+					sRow := y * w
+					dx := h - 1 - y
+					for x := bx; x < ex; x++ {
+						writePix(sRow+x, x*dstW+dx)
+					}
+				}
+			}
+		}
+	case OrientationAntiTranspose:
+		const tile = 32
+		for by := y0; by < y1; by += tile {
+			ey := min(by+tile, y1)
+			for bx := 0; bx < w; bx += tile {
+				ex := min(bx+tile, w)
+				for y := by; y < ey; y++ {
+					sRow := y * w
+					dx := h - 1 - y
+					for x := bx; x < ex; x++ {
+						writePix(sRow+x, (w-1-x)*dstW+dx)
+					}
+				}
+			}
+		}
+	case OrientationRotate90CCW:
+		const tile = 32
+		for by := y0; by < y1; by += tile {
+			ey := min(by+tile, y1)
+			for bx := 0; bx < w; bx += tile {
+				ex := min(bx+tile, w)
+				for y := by; y < ey; y++ {
+					sRow := y * w
+					for x := bx; x < ex; x++ {
+						writePix(sRow+x, (w-1-x)*dstW+y)
+					}
+				}
+			}
+		}
+	}
+}
+
+// packModular8BitSRGBImage 将无损8位sRGB Modular整数通道直接打包为标准库NRGBA或RGBA图像，跳过全部中间float32平面与旋转缓冲
+// 入参: w 源宽度, h 源高度, rInt 红色整数平面, gInt 绿色整数平面, bInt 蓝色整数平面, aInt 可选Alpha整数平面, premul 是否为关联预乘Alpha, ori 目标EXIF方向
+// 返回: image.Image 打包完成的标准库NRGBA或RGBA图像
+func packModular8BitSRGBImage(w, h int, rInt, gInt, bInt, aInt []int32, premul bool, ori Orientation) image.Image {
+	dstW, dstH := w, h
+	if ori >= OrientationTranspose && ori <= OrientationRotate90CCW {
+		dstW, dstH = h, w
+	}
+	rect := image.Rect(0, 0, dstW, dstH)
+	var img image.Image
+	var pix []byte
+	var pm int64
+	if premul && aInt != nil {
+		ri := image.NewRGBA(rect)
+		img, pix, pm = ri, ri.Pix, 1
+	} else {
+		ni := image.NewNRGBA(rect)
+		img, pix = ni, ni.Pix
+	}
+	if w <= 0 || h <= 0 {
+		return img
+	}
+	if ori <= OrientationIdentity || ori > OrientationRotate90CCW {
+		parallelRows(w, h, func(y0, y1 int) {
+			p0 := y0 * w
+			cnt := (y1 - y0) * w
+			var aPtr *int32
+			if aInt != nil {
+				aPtr = &aInt[p0]
+			}
+			pa := packInt32RowArgs{r: &rInt[p0], g: &gInt[p0], b: &bInt[p0], a: aPtr, dst: &pix[p0*4], n: int64(cnt), premul: pm}
+			packInt32ToNRGBA8SIMD(&pa)
+		})
+		return img
+	}
+	if ori == OrientationFlipVertical {
+		parallelRows(w, h, func(y0, y1 int) {
+			for y := y0; y < y1; y++ {
+				sOff := y * w
+				dOff := (h - 1 - y) * w * 4
+				var aPtr *int32
+				if aInt != nil {
+					aPtr = &aInt[sOff]
+				}
+				pa := packInt32RowArgs{r: &rInt[sOff], g: &gInt[sOff], b: &bInt[sOff], a: aPtr, dst: &pix[dOff], n: int64(w), premul: pm}
+				packInt32ToNRGBA8SIMD(&pa)
+			}
+		})
+		return img
+	}
+	parallelRows(w, h, func(y0, y1 int) {
+		packModular8BitSRGBOrientedStrip(pix, dstW, w, h, y0, y1, rInt, gInt, bInt, aInt, premul && aInt != nil, ori)
+	})
+	return img
 }
 
 // modularIntToFloat 按通道位深将Modular解码得到的整数样本转换为float32值

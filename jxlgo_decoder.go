@@ -2749,6 +2749,73 @@ func releaseUnescapedPoolBufs(poolBufs []*float32Buf, keep [][]float32) {
 	}
 }
 
+// releaseUnescapedIntPoolBufs 仅将未被保留整数平面引用的池化临时int32缓冲安全归还分桶对象池
+// 入参: poolBufs 本帧借出的临时整数缓冲列表, keep 需要逃逸返回给外部调用方的整数平面切片列表
+func releaseUnescapedIntPoolBufs(poolBufs []*int32Buf, keep [][]int32) {
+	for _, b := range poolBufs {
+		if b == nil || len(b.data) == 0 {
+			continue
+		}
+		ptr := &b.data[0]
+		escaped := false
+		for _, p := range keep {
+			if len(p) > 0 && &p[0] == ptr {
+				escaped = true
+				break
+			}
+		}
+		if !escaped {
+			putModInt32Buf(b)
+		}
+	}
+}
+
+// preallocModularLFChannels 预分配所有低频分组待写入的Modular通道缓冲以避免多LF分组并发写竞态
+// 入参: gmod 全局Modular图像
+func preallocModularLFChannels(gmod *modularImage) {
+	if gmod == nil {
+		return
+	}
+	for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
+		ch := &gmod.channels[i]
+		if !ch.decoded && ch.hshift >= 3 && ch.vshift >= 3 && ch.hshift <= 30 && ch.vshift <= 30 && ch.data == nil && ch.w > 0 && ch.h > 0 {
+			allocModularChannel(gmod, ch, true)
+		}
+	}
+}
+
+// isModular8BitSRGBNoOpColor 判断无损8位RGB sRGB Modular帧在当前解码选项下是否无需任何浮点色彩空间转换
+// 入参: hdr 码流头配置, opts 解码选项, srcPremul 是否为关联预乘Alpha
+// 返回: bool 可由int32样本直接输出NRGBA8或RGBA8时返回true
+func isModular8BitSRGBNoOpColor(hdr *codestreamHeader, opts DecodeOptions, srcPremul bool) bool {
+	if !isStdSRGBEncoding(hdr.colorEncoding, TransferSRGB) {
+		return false
+	}
+	if len(opts.OutputICCProfile) > 0 || opts.DisplayNits != 0 || opts.CMS != nil {
+		return false
+	}
+	if opts.OutputColorEncoding == nil {
+		return true
+	}
+	if srcPremul || hdr.toneMapping.IntensityTarget > 255.0 {
+		return false
+	}
+	targetCE := *opts.OutputColorEncoding
+	targetCE.WantICC = false
+	if targetCE.ColorSpace == ColorSpaceRGB || targetCE.ColorSpace == ColorSpaceGray {
+		if targetCE.WhitePoint == 0 {
+			targetCE.WhitePoint = WhitePointD65
+		}
+		if targetCE.ColorSpace == ColorSpaceRGB && targetCE.Primaries == 0 {
+			targetCE.Primaries = PrimariesSRGB
+		}
+		if !targetCE.HaveGamma && targetCE.TransferFunction == 0 {
+			targetCE.TransferFunction = TransferSRGB
+		}
+	}
+	return targetCE.ColorSpace == ColorSpaceRGB && isStdSRGBEncoding(targetCE, TransferSRGB)
+}
+
 // decodeSingleFrameWithSource 解码单个JXL帧的VarDCT或Modular载荷，支持内存切片或基于codestreamSource的稀疏分段按需读取
 // 入参: ctx 用于取消控制的Context, payload 连续帧载荷切片（稀疏模式为nil）, src 可选稀疏码流源, payloadOff 帧载荷在src中的起始偏移, fh 帧头配置, toc 帧TOC目录, numGroups 分组总数, numLFGroups LF分组总数, numSections TOC分段总数, hdr 码流头配置, st 多帧解码会话状态, opts 解码选项, roi 可选原始编码坐标系裁剪区域, outROI 可选输出坐标系裁剪区域
 // 返回: *Raster 可见帧解码生成的光栅图像（不可见帧或参考帧返回nil）, error 解码或格式错误
@@ -2789,12 +2856,19 @@ func decodeSingleFrameCore(
 ) (outRes *Raster, outErr error) {
 	var poolBufs [10]*float32Buf
 	poolCnt := 0
+	var gmod *modularImage
 	defer func() {
 		var keep [][]float32
+		var keepInt [][]int32
 		if outRes != nil {
 			keep = outRes.Planes
+			keepInt = outRes.IntPlanes
 		}
 		releaseUnescapedPoolBufs(poolBufs[:poolCnt], keep)
+		if gmod != nil {
+			releaseUnescapedIntPoolBufs(gmod.poolBufs, keepInt)
+			gmod.poolBufs = nil
+		}
 	}()
 	codedW, codedH := fh.codedSize()
 	payloadLen := uint64(len(payload))
@@ -2810,7 +2884,7 @@ func decodeSingleFrameCore(
 		sz := uint64(toc.sizes[secIdx])
 		return off <= payloadLen && sz <= payloadLen-off
 	}
-	sectionReader := func(secIdx int) (*bitReader, error) {
+	sectionReaderCtx := func(rctx context.Context, secIdx int) (*bitReader, error) {
 		off := toc.offsets[secIdx]
 		sz := uint64(toc.sizes[secIdx])
 		if off > payloadLen {
@@ -2820,7 +2894,7 @@ func decodeSingleFrameCore(
 		if payload != nil {
 			return newBitReader(payload[off:end]), nil
 		}
-		buf, rerr := src.readRange(ctx, payloadOff+int64(off), int64(end-off), opts.Limits)
+		buf, rerr := src.readRange(rctx, payloadOff+int64(off), int64(end-off), opts.Limits)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -2830,7 +2904,7 @@ func decodeSingleFrameCore(
 	var sharedBR *bitReader
 	if singleSection {
 		var rerr error
-		sharedBR, rerr = sectionReader(0)
+		sharedBR, rerr = sectionReaderCtx(ctx, 0)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -2839,7 +2913,7 @@ func decodeSingleFrameCore(
 		if singleSection {
 			return sharedBR, nil
 		}
-		return sectionReader(secIdx)
+		return sectionReaderCtx(ctx, secIdx)
 	}
 	if !singleSection && !sectionAvailable(0) {
 		return nil, formatErr("frame", "truncated LFGlobal section")
@@ -2943,7 +3017,8 @@ func decodeSingleFrameCore(
 			return nil, err
 		}
 	}
-	gmod := initGlobalModularImage(hdr, fh)
+	gmod = initGlobalModularImage(hdr, fh)
+	gmod.usePool = true
 	if err := decodeModularSubstream(lfGlobalBR, gmod, globalTree, 0, fh.groupDim(), false); err != nil {
 		return nil, err
 	}
@@ -3046,47 +3121,53 @@ func decodeSingleFrameCore(
 				useROIFilter = true
 			}
 		}
-		for lfg := range numLFGroups {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+		if numLFGroups > 1 {
+			preallocModularLFChannels(gmod)
+		}
+		if err := runWorkers(ctx, opts.Workers, numLFGroups, func(runCtx context.Context, lfg int) error {
+			if err := runCtx.Err(); err != nil {
+				return err
 			}
 			if useROIFilter && numLFGroups > 1 {
 				lfgx := lfg % lfgxCount
 				lfgy := lfg / lfgxCount
 				if lfgx < lfgx0 || lfgx > lfgx1 || lfgy < lfgy0 || lfgy > lfgy1 {
-					continue
+					return nil
 				}
 			}
 			if !sectionAvailable(1 + lfg) {
 				if opts.AllowPartialFiles {
-					continue
+					return nil
 				}
-				return nil, formatErr("frame", "truncated LF group section")
+				return formatErr("frame", "truncated LF group section")
 			}
-			lbr, berr := getBR(1 + lfg)
+			lbr, berr := sectionReaderCtx(runCtx, 1+lfg)
 			if berr != nil {
-				return nil, berr
+				return berr
 			}
 			if vd != nil {
 				if err := decodeVarDCTLFGroup(lbr, vd, gmod, globalTree, fh, lfg, numLFGroups); err != nil {
 					if opts.AllowPartialFiles {
-						continue
+						return nil
 					}
-					return nil, err
+					return err
 				}
-			} else {
-				if err := decodeModularLFGroup(lbr, gmod, globalTree, fh, lfg, numLFGroups); err != nil {
-					if opts.AllowPartialFiles {
-						continue
-					}
-					return nil, err
-				}
+				return nil
 			}
+			if err := decodeModularLFGroup(lbr, gmod, globalTree, fh, lfg, numLFGroups); err != nil {
+				if opts.AllowPartialFiles {
+					return nil
+				}
+				return err
+			}
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 		for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
 			if gmod.channels[i].hshift >= 3 && gmod.channels[i].vshift >= 3 {
 				if gmod.channels[i].data == nil {
-					gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
+					allocModularChannel(gmod, &gmod.channels[i], true)
 				}
 				gmod.channels[i].decoded = true
 			}
@@ -3112,7 +3193,7 @@ func decodeSingleFrameCore(
 		}
 		for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
 			if !gmod.channels[i].decoded && gmod.channels[i].data == nil {
-				gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
+				allocModularChannel(gmod, &gmod.channels[i], true)
 			}
 		}
 		for p := range maxPasses {
@@ -3137,7 +3218,7 @@ func decodeSingleFrameCore(
 					}
 					return formatErr("frame", "truncated pass group section")
 				}
-				pbr, berr := getBR(passBase + g)
+				pbr, berr := sectionReaderCtx(runCtx, passBase+g)
 				if berr != nil {
 					return berr
 				}
@@ -3160,7 +3241,7 @@ func decodeSingleFrameCore(
 	}
 	for i := range gmod.channels {
 		if gmod.channels[i].data == nil && gmod.channels[i].w > 0 && gmod.channels[i].h > 0 {
-			gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
+			allocModularChannel(gmod, &gmod.channels[i], true)
 		}
 	}
 	if err := applyInverseTransforms(gmod); err != nil {
@@ -3257,7 +3338,57 @@ func decodeSingleFrameCore(
 	if useLocalROI {
 		workW, workH = localRect.Dx(), localRect.Dy()
 	}
-	lazyFloat := preserveInt && !fh.canReference && fh.lfLevel == 0 && fh.blendingInfo.Mode == BlendReplace &&
+	if directImg != nil && vd == nil && !hdr.xybEncoded && !fh.doYCbCr && !hdr.bitDepth.FloatSample && hdr.bitDepth.BitsPerSample == 8 &&
+		fh.upsampling == 1 && !fh.restoration.Gaborish && fh.restoration.EPFIters == 0 &&
+		fh.flags&(FlagPatches|FlagSplines|FlagNoise|FlagUseLFFrame) == 0 &&
+		fh.frameType == FrameRegular && fh.lfLevel == 0 && fh.normalFrame &&
+		!useLocalROI && (outROI == nil || outROI.Empty()) && !st.usedPreBlendICC &&
+		numColor == 3 && hdr.colorEncoding.ColorSpace == ColorSpaceRGB &&
+		(opts.Uncoalesced || fh.duration > 0 || fh.isLast) {
+		layoutOK := opts.Uncoalesced
+		if !layoutOK && fh.fullFrame && fh.resetsCanvas && fh.blendingInfo.Mode == BlendReplace && fh.x0 == 0 && fh.y0 == 0 && fh.width == hdr.width && fh.height == hdr.height {
+			layoutOK = true
+			for _, ebi := range fh.ecBlendingInfo {
+				if ebi.Mode != BlendReplace {
+					layoutOK = false
+					break
+				}
+			}
+		}
+		if layoutOK && (numExtra == 0 || (numExtra == 1 && hdr.extraChannels[0].Type == ExtraChannelAlpha)) && len(gmod.channels) >= numColor+numExtra {
+			var aInt []int32
+			srcPremul := false
+			extraOK := true
+			if numExtra == 1 {
+				ec := hdr.extraChannels[0]
+				if fh.ecUpsampling[0] != 1 || ec.DimShift != 0 || ec.BitDepth.FloatSample || ec.BitDepth.BitsPerSample != 8 || (opts.UnpremultiplyAlpha && ec.AlphaAssociated) {
+					extraOK = false
+				} else {
+					chA := &gmod.channels[numColor]
+					if chA.w != codedW || chA.h != codedH || len(chA.data) < codedW*codedH {
+						extraOK = false
+					} else {
+						aInt = chA.data
+						srcPremul = ec.AlphaAssociated
+					}
+				}
+			}
+			if extraOK && isModular8BitSRGBNoOpColor(hdr, opts, srcPremul) {
+				c0, c1, c2 := &gmod.channels[0], &gmod.channels[1], &gmod.channels[2]
+				if c0.w == codedW && c0.h == codedH && len(c0.data) >= codedW*codedH &&
+					c1.w == codedW && c1.h == codedH && len(c1.data) >= codedW*codedH &&
+					c2.w == codedW && c2.h == codedH && len(c2.data) >= codedW*codedH {
+					ori := OrientationIdentity
+					if !opts.KeepOrientation && !opts.Uncoalesced && hdr.orientation > OrientationIdentity {
+						ori = hdr.orientation
+					}
+					*directImg = packModular8BitSRGBImage(codedW, codedH, c0.data, c1.data, c2.data, aInt, srcPremul, ori)
+					return nil, nil
+				}
+			}
+		}
+	}
+	lazyFloat := preserveInt && (!fh.canReference || fh.isLast) && fh.lfLevel == 0 && fh.blendingInfo.Mode == BlendReplace &&
 		(fh.fullFrame || opts.Uncoalesced) &&
 		!(hdr.colorEncoding.ColorSpace == ColorSpaceGray && numColor == 3) &&
 		opts.OutputColorEncoding == nil && len(opts.OutputICCProfile) == 0 && opts.DisplayNits == 0 &&
@@ -5075,14 +5206,14 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 		sz := uint64(toc.sizes[secIdx])
 		return off <= payloadLen && sz <= payloadLen-off
 	}
-	getBR := func(secIdx int) (*bitReader, error) {
+	getBRCtx := func(rctx context.Context, secIdx int) (*bitReader, error) {
 		off := toc.offsets[secIdx]
 		sz := uint64(toc.sizes[secIdx])
 		if off > payloadLen {
 			return newBitReader(nil), nil
 		}
 		end := min(payloadLen, off+sz)
-		buf, rerr := pc.source.readRange(ctx, payloadOff+int64(off), int64(end-off), opts.Limits)
+		buf, rerr := pc.source.readRange(rctx, payloadOff+int64(off), int64(end-off), opts.Limits)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -5091,7 +5222,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 	singleSection := nsec == 1
 	var sharedBR *bitReader
 	if singleSection {
-		sharedBR, err = getBR(0)
+		sharedBR, err = getBRCtx(ctx, 0)
 		if err != nil {
 			return nil, false, err
 		}
@@ -5100,7 +5231,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 		if singleSection {
 			return sharedBR, nil
 		}
-		return getBR(secIdx)
+		return getBRCtx(ctx, secIdx)
 	}
 	if !singleSection && !sectionAvailable(0) {
 		return nil, false, formatErr("frame", "truncated LFGlobal section")
@@ -5154,6 +5285,8 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 		}
 	}
 	gmod := initGlobalModularImage(hdr, fh)
+	gmod.usePool = true
+	defer gmod.releasePoolBufs()
 	if err := decodeModularSubstream(lfGlobalBR, gmod, globalTree, 0, fh.groupDim(), false); err != nil {
 		return nil, false, err
 	}
@@ -5184,29 +5317,35 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 				return nil, false, err
 			}
 		} else {
-			for lfg := range nlfg {
-				if err := ctx.Err(); err != nil {
-					return nil, false, err
+			if nlfg > 1 {
+				preallocModularLFChannels(gmod)
+			}
+			if err := runWorkers(ctx, opts.Workers, nlfg, func(runCtx context.Context, lfg int) error {
+				if err := runCtx.Err(); err != nil {
+					return err
 				}
 				if !sectionAvailable(1 + lfg) {
 					if opts.AllowPartialFiles {
-						continue
+						return nil
 					}
-					return nil, false, formatErr("frame", "truncated LF group section")
+					return formatErr("frame", "truncated LF group section")
 				}
-				lbr, berr := nextBR(1 + lfg)
+				lbr, berr := getBRCtx(runCtx, 1+lfg)
 				if berr != nil {
-					return nil, false, berr
+					return berr
 				}
 				if err := decodeVarDCTLFGroup(lbr, vd, gmod, globalTree, fh, lfg, nlfg); err != nil && !opts.AllowPartialFiles {
-					return nil, false, err
+					return err
 				}
+				return nil
+			}); err != nil {
+				return nil, false, err
 			}
 		}
 		for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
 			if gmod.channels[i].hshift >= 3 && gmod.channels[i].vshift >= 3 {
 				if gmod.channels[i].data == nil {
-					gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
+					allocModularChannel(gmod, &gmod.channels[i], true)
 				}
 				gmod.channels[i].decoded = true
 			}
@@ -5260,7 +5399,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 				}
 				for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
 					if !gmod.channels[i].decoded && gmod.channels[i].data == nil {
-						gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
+						allocModularChannel(gmod, &gmod.channels[i], true)
 					}
 				}
 				for p := range maxPasses {
@@ -5278,7 +5417,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 							}
 							return formatErr("frame", "truncated pass group section")
 						}
-						pbr, berr := nextBR(passBase + g)
+						pbr, berr := getBRCtx(runCtx, passBase+g)
 						if berr != nil {
 							return berr
 						}
@@ -5330,7 +5469,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 		if numExtra > 0 {
 			for i := range gmod.channels {
 				if gmod.channels[i].data == nil && gmod.channels[i].w > 0 && gmod.channels[i].h > 0 {
-					gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
+					allocModularChannel(gmod, &gmod.channels[i], true)
 				}
 			}
 			if err := applyInverseTransformsReduced(gmod, extraMinShift); err != nil {
@@ -5405,29 +5544,35 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 			lfGroupErr = err
 		}
 	} else {
-		for lfg := range nlfg {
-			if err := ctx.Err(); err != nil {
-				return nil, false, err
+		if nlfg > 1 {
+			preallocModularLFChannels(gmod)
+		}
+		if err := runWorkers(ctx, opts.Workers, nlfg, func(runCtx context.Context, lfg int) error {
+			if err := runCtx.Err(); err != nil {
+				return err
 			}
 			if !sectionAvailable(1 + lfg) {
 				if opts.AllowPartialFiles {
-					continue
+					return nil
 				}
-				return nil, false, formatErr("frame", "truncated LF group section")
+				return formatErr("frame", "truncated LF group section")
 			}
-			lbr, berr := nextBR(1 + lfg)
+			lbr, berr := getBRCtx(runCtx, 1+lfg)
 			if berr != nil {
-				return nil, false, berr
+				return berr
 			}
 			if err := decodeModularLFGroup(lbr, gmod, globalTree, fh, lfg, nlfg); err != nil && !opts.AllowPartialFiles {
-				return nil, false, err
+				return err
 			}
+			return nil
+		}); err != nil {
+			return nil, false, err
 		}
 	}
 	for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
 		if gmod.channels[i].hshift >= 3 && gmod.channels[i].vshift >= 3 {
 			if gmod.channels[i].data == nil {
-				gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
+				allocModularChannel(gmod, &gmod.channels[i], true)
 			}
 			gmod.channels[i].decoded = true
 		}
@@ -5442,7 +5587,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 	} else if maxPasses > 0 {
 		for i := gmod.nbMetaChannels; i < len(gmod.channels); i++ {
 			if !gmod.channels[i].decoded && gmod.channels[i].data == nil {
-				gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
+				allocModularChannel(gmod, &gmod.channels[i], true)
 			}
 		}
 		for p := range maxPasses {
@@ -5460,7 +5605,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 					}
 					return formatErr("frame", "truncated pass group section")
 				}
-				pbr, berr := nextBR(passBase + g)
+				pbr, berr := getBRCtx(runCtx, passBase+g)
 				if berr != nil {
 					return berr
 				}
@@ -5475,7 +5620,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 	}
 	for i := range gmod.channels {
 		if gmod.channels[i].data == nil && gmod.channels[i].w > 0 && gmod.channels[i].h > 0 {
-			gmod.channels[i].data = make([]int32, gmod.channels[i].w*gmod.channels[i].h)
+			allocModularChannel(gmod, &gmod.channels[i], true)
 		}
 	}
 	if err := applyInverseTransformsReduced(gmod, minShift); err != nil {
