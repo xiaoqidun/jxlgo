@@ -353,8 +353,8 @@ func putVarDCTF64Slab(b *float64Buf) {
 	}
 }
 
-// release 将VarDCT帧解码期间借出的系数大块缓冲按容量上限安全归还对象池并清空系数引用
-func (vd *vardctFrameData) release() {
+// releaseCoeffs 在VarDCT像素平面重建完成后立即归还高频系数大块与熵解码表并清空低频与块元数据引用，仅保留sigmaMap供后续EPF滤波使用
+func (vd *vardctFrameData) releaseCoeffs() {
 	if vd == nil {
 		return
 	}
@@ -364,17 +364,34 @@ func (vd *vardctFrameData) release() {
 	vd.slabMu.Unlock()
 	vd.blockCoeffs = [3][][]int32{}
 	vd.blockBounds = [3][]uint16{}
+	vd.lfPlanes = [3][]float64{}
+	vd.lfQuant = [3][]int32{}
+	vd.blockMeta = nil
+	vd.xFromY = nil
+	vd.bFromY = nil
+	vd.sharpness = nil
+	vd.dequant = nil
 	for i := range vd.hfPasses {
 		if vd.hfPasses[i].ed != nil {
 			vd.hfPasses[i].ed.release()
 			vd.hfPasses[i].ed = nil
 		}
 	}
+	vd.hfPasses = nil
 	for _, b := range slabs {
 		if b != nil && cap(b.data) <= vardctMaxSlabCap {
 			vardctSlabPool.Put(b)
 		}
 	}
+}
+
+// release 释放VarDCT帧全部系数缓冲与sigmaMap滤波强度图
+func (vd *vardctFrameData) release() {
+	if vd == nil {
+		return
+	}
+	vd.releaseCoeffs()
+	vd.sigmaMap = nil
 }
 
 // readQuantizer 从码流读取VarDCT帧量化器参数
@@ -1795,8 +1812,9 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 	nbBlockCtx := vd.bctx.numBlockCtx
 	offset := 495 * nbBlockCtx * hfp
 	ed := hp.ed.cloneForStream(0)
+	defer ed.releaseWindow()
 	var fr entropyFastReader
-	if err := fr.init(ed, br); err != nil {
+	if err := fr.initWithHint(ed, br, 3*gbw*gbh*64); err != nil {
 		return err
 	}
 	mode := 0
@@ -2124,6 +2142,15 @@ func decodeVarDCTPassGroup(br *bitReader, vd *vardctFrameData, fh *frameHeader, 
 						if remNZ > size-k {
 							return formatErr("vardct", "remaining non_zeros exceeds remaining coefficients")
 						}
+						if (mode&1) != 0 && fr.lzNumToCopy > 1 {
+							if maxZero := size - k - remNZ; maxZero > 0 {
+								if skipped := fr.skipLZ77Zeros(maxZero); skipped > 0 {
+									k += skipped - 1
+									prev = 0
+									continue
+								}
+							}
+						}
 						nzIdx := (remNZ + blkMask) >> blkShift
 						kIdx := k >> blkShift
 						cCtx := (coeffNumNonzeroContext[nzIdx]+coeffFreqContext[kIdx])*2 + prev + baseCtx
@@ -2431,7 +2458,7 @@ func reconstructVarDCTPlanesROIPooled(ctx context.Context, vd *vardctFrameData, 
 				size := info.rows * info.cols
 				cx := info.coeffCols / 8
 				cy := info.coeffRows / 8
-				if dt == dct16x16 || dt == dct32x32 || dt == dct16x8 || dt == dct8x16 || dt == dct32x16 || dt == dct16x32 || dt == dct32x8 || dt == dct8x32 {
+				if info.isLargeDCT {
 					var active [3]bool
 					var hasAC [3]bool
 					var dCoeffs32 [3][]float32
@@ -2552,8 +2579,14 @@ func reconstructVarDCTPlanesROIPooled(ctx context.Context, vd *vardctFrameData, 
 						work.sampBuf32 = make([]float32, size)
 					}
 					samples32 := work.sampBuf32[:size]
-					if size > 256 && cap(work.dctScratch32) < 2*size {
-						work.dctScratch32 = make([]float32, 2*size)
+					needScratch := 0
+					if max(info.rows, info.cols) >= 128 {
+						needScratch = 3 * size
+					} else if size > 256 {
+						needScratch = 2 * size
+					}
+					if needScratch > 0 && cap(work.dctScratch32) < needScratch {
+						work.dctScratch32 = make([]float32, needScratch)
 					}
 					for c := range 3 {
 						if !active[c] {

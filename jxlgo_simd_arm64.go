@@ -257,6 +257,77 @@ func horizFSqueezeAvgRowNEON(args *horizFSqueezeAvgRowArgs) int64
 //go:noescape
 func horizFSqueezeResRowNEON(args *horizFSqueezeResRowArgs) int64
 
+// idctLeeSplitF32NEON 使用ARM64 NEON指令集4列并行执行单精度大尺寸IDCT的Lee偶奇行分解
+// 入参: args 源矩阵指针、偶奇目标指针、半行数与列数参数结构体
+//
+//go:noescape
+func idctLeeSplitF32NEON(args *idctLeeSplitF32Args)
+
+// idctLeeMergeF32NEON 使用ARM64 NEON指令集4列并行执行单精度大尺寸IDCT的Lee蝶形合并
+// 入参: args 偶奇输入指针、目标矩阵指针、余弦倒数表、半行数与列数参数结构体
+//
+//go:noescape
+func idctLeeMergeF32NEON(args *idctLeeMergeF32Args)
+
+// upsample5x5RowNEON 使用ARM64 NEON指令集4源像素并行执行5x5非可分离上采样内区单源行卷积与极值钳位
+// 入参: args 5源行内区指针、目标指针、展平核表、目标字节跨度、源像素数、上采样倍率与输出行数参数结构体
+// 返回: int64 向量主循环已完成处理的源像素数
+//
+//go:noescape
+func upsample5x5RowNEON(args *upsample5x5RowArgs) int64
+
+// applyMat3RowNEON 使用ARM64 NEON指令集2像素并行以双精度执行三通道3x3广色域矩阵乘
+// 入参: args 三通道切片指针、像素数与3x3双精度矩阵参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func applyMat3RowNEON(args *mat3RowArgs) int64
+
+// mergeLinearGrayRowNEON 使用ARM64 NEON指令集2像素并行以双精度执行线性RGB至灰度合并
+// 入参: args 三通道切片指针与像素数参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func mergeLinearGrayRowNEON(args *mergeLinearGrayArgs) int64
+
+// epfSADHorizVert1ChNEON 使用ARM64 NEON指令集计算EPF Step1单通道单行水平与垂直加权SAD
+// 入参: args 源行指针、目标H/V行指针、长度与单通道总权重参数结构体
+//
+//go:noescape
+func epfSADHorizVert1ChNEON(args *epfSADHV1ChArgs)
+
+// epfStep0Row1ChNEON 使用ARM64 NEON指令集执行EPF Step0单通道单行12邻域滤波
+// 入参: args 7行源指针表、逆强度表、输出行指针、邻域偏移表与像素数参数结构体
+//
+//go:noescape
+func epfStep0Row1ChNEON(args *epfStep0Row1ChArgs)
+
+// epfStep1Row1ChNEON 使用ARM64 NEON指令集基于预计算H/V执行EPF Step1单通道单行滤波
+// 入参: args 源行指针、H/V行指针、逆强度表、输出行指针与像素数参数结构体
+//
+//go:noescape
+func epfStep1Row1ChNEON(args *epfStep1Row1ChArgs)
+
+// epfStep2Row1ChNEON 使用ARM64 NEON指令集执行EPF Step2单通道单行4邻域滤波
+// 入参: args 源行指针、逆强度表、输出行指针与像素数参数结构体
+//
+//go:noescape
+func epfStep2Row1ChNEON(args *epfStep2Row1ChArgs)
+
+// packInt32ToNRGBA8NEON 使用ARM64 NEON指令集4像素并行将int32 RGB(A)钳制打包为8位NRGBA或预乘RGBA字节
+// 入参: args 源整数通道指针、目标字节指针、像素数与预乘标志参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func packInt32ToNRGBA8NEON(args *packInt32RowArgs) int64
+
+// horizISqueeze8RowsNEON 使用ARM64 NEON指令集按4列步进对8行并行执行水平逆Squeeze重建，遇超出27位安全范围样本提前返回
+// 入参: args 连续8行的均值指针、残差指针、目标指针与宽度参数结构体
+// 返回: int64 向量主循环已安全写回的残差列数
+//
+//go:noescape
+func horizISqueeze8RowsNEON(args *horizISqueezeRowsArgs) int64
+
 // gaborishRowSIMD 调用ARM64 NEON实现执行Gaborish单行卷积
 // 入参: args 行指针、长度与卷积权重参数结构体
 func gaborishRowSIMD(args *gaborishRowArgs) {
@@ -666,16 +737,42 @@ func vertISqueezeRowSIMD(args *vertISqueezeRowArgs) {
 	vertISqueezeRowGo(args)
 }
 
-// packInt32ToNRGBA8SIMD 调用纯Go无边界检查实现执行int32 RGB(A)到8位NRGBA或预乘RGBA行打包
+// packInt32ToNRGBA8SIMD 调用ARM64 NEON实现执行int32 RGB(A)到8位NRGBA或预乘RGBA行打包
 // 入参: args 源整数通道指针、目标字节指针、像素数与预乘标志参数结构体
 func packInt32ToNRGBA8SIMD(args *packInt32RowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := packInt32ToNRGBA8NEON(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := packInt32RowArgs{
+			r:      (*int32)(unsafe.Add(unsafe.Pointer(args.r), off)),
+			g:      (*int32)(unsafe.Add(unsafe.Pointer(args.g), off)),
+			b:      (*int32)(unsafe.Add(unsafe.Pointer(args.b), off)),
+			dst:    (*byte)(unsafe.Add(unsafe.Pointer(args.dst), off)),
+			n:      args.n - done,
+			premul: args.premul,
+		}
+		if args.a != nil {
+			tail.a = (*int32)(unsafe.Add(unsafe.Pointer(args.a), off))
+		}
+		packInt32ToNRGBA8Go(&tail)
+		return
+	}
 	packInt32ToNRGBA8Go(args)
 }
 
-// horizISqueeze8RowsSIMD 返回0以由纯Go无边界检查路径执行水平逆Squeeze行重建
+// horizISqueeze8RowsSIMD 调用ARM64 NEON执行8行并行水平逆Squeeze重建并返回已完成列数
 // 入参: args 连续8行的均值指针、残差指针、目标指针与宽度参数结构体
-// 返回: int 始终返回0
+// 返回: int 已完成处理的残差列数
 func horizISqueeze8RowsSIMD(args *horizISqueezeRowsArgs) int {
+	if args.w2 >= 4 && args.w1 >= 5 {
+		return int(horizISqueeze8RowsNEON(args))
+	}
 	return 0
 }
 
@@ -868,4 +965,119 @@ func horizFSqueezeResRowSIMD(args *horizFSqueezeResRowArgs) {
 		return
 	}
 	horizFSqueezeResRowGo(args)
+}
+
+// idctLeeSplitF32SIMD 按列对齐调用ARM64 NEON或纯Go实现执行单精度Lee偶奇行分解
+// 入参: args 源矩阵指针、偶奇目标指针、半行数与列数参数结构体
+func idctLeeSplitF32SIMD(args *idctLeeSplitF32Args) {
+	if args.half > 0 && args.cols > 0 && (args.cols&3) == 0 {
+		idctLeeSplitF32NEON(args)
+		return
+	}
+	idctLeeSplitF32Go(args)
+}
+
+// idctLeeMergeF32SIMD 按列对齐调用ARM64 NEON或纯Go实现执行单精度Lee蝶形合并
+// 入参: args 偶奇输入指针、目标矩阵指针、余弦倒数表、半行数与列数参数结构体
+func idctLeeMergeF32SIMD(args *idctLeeMergeF32Args) {
+	if args.half > 0 && args.cols > 0 && (args.cols&3) == 0 {
+		idctLeeMergeF32NEON(args)
+		return
+	}
+	idctLeeMergeF32Go(args)
+}
+
+// upsample5x5RowSIMD 调用ARM64 NEON实现执行5x5非可分离上采样内区单源行卷积
+// 入参: args 5源行内区指针、目标指针、展平核表、目标字节跨度、源像素数、上采样倍率与输出行数参数结构体
+func upsample5x5RowSIMD(args *upsample5x5RowArgs) {
+	if args.nSrc <= 0 || args.dstRows <= 0 {
+		return
+	}
+	if args.nSrc >= 4 && (args.factor == 2 || args.factor == 4 || args.factor == 8) {
+		done := upsample5x5RowNEON(args)
+		if done >= args.nSrc {
+			return
+		}
+		tail := *args
+		off := uintptr(done) * 4
+		for dy := range 5 {
+			tail.rows[dy] = (*float32)(unsafe.Add(unsafe.Pointer(args.rows[dy]), off))
+		}
+		tail.dst = (*float32)(unsafe.Add(unsafe.Pointer(args.dst), uintptr(done*args.factor)*4))
+		tail.nSrc = args.nSrc - done
+		upsample5x5RowGo(&tail)
+		return
+	}
+	upsample5x5RowGo(args)
+}
+
+// applyMat3RowSIMD 调用ARM64 NEON实现以双精度执行三通道3x3矩阵乘
+// 入参: args 三通道切片指针、像素数与3x3双精度矩阵参数结构体
+func applyMat3RowSIMD(args *mat3RowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 2 {
+		done := applyMat3RowNEON(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := *args
+		tail.r = (*float32)(unsafe.Add(unsafe.Pointer(args.r), off))
+		tail.g = (*float32)(unsafe.Add(unsafe.Pointer(args.g), off))
+		tail.b = (*float32)(unsafe.Add(unsafe.Pointer(args.b), off))
+		tail.n = args.n - done
+		applyMat3RowGo(&tail)
+		return
+	}
+	applyMat3RowGo(args)
+}
+
+// mergeLinearGrayRowSIMD 调用ARM64 NEON实现以双精度执行线性RGB至灰度合并
+// 入参: args 三通道切片指针与像素数参数结构体
+func mergeLinearGrayRowSIMD(args *mergeLinearGrayArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 2 {
+		done := mergeLinearGrayRowNEON(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := mergeLinearGrayArgs{
+			r: (*float32)(unsafe.Add(unsafe.Pointer(args.r), off)),
+			g: (*float32)(unsafe.Add(unsafe.Pointer(args.g), off)),
+			b: (*float32)(unsafe.Add(unsafe.Pointer(args.b), off)),
+			n: args.n - done,
+		}
+		mergeLinearGrayRowGo(&tail)
+		return
+	}
+	mergeLinearGrayRowGo(args)
+}
+
+// epfSADHorizVert1ChSIMD 调用ARM64 NEON实现执行单通道水平垂直加权SAD计算
+// 入参: args 源行指针、目标H/V行指针、长度与单通道总权重参数结构体
+func epfSADHorizVert1ChSIMD(args *epfSADHV1ChArgs) {
+	epfSADHorizVert1ChNEON(args)
+}
+
+// epfStep0Row1ChSIMD 调用ARM64 NEON实现执行EPF Step0单通道单行滤波
+// 入参: args 7行源指针表、逆强度表、输出行指针、邻域偏移表与像素数参数结构体
+func epfStep0Row1ChSIMD(args *epfStep0Row1ChArgs) {
+	epfStep0Row1ChNEON(args)
+}
+
+// epfStep1Row1ChSIMD 调用ARM64 NEON实现执行EPF Step1单通道单行滤波
+// 入参: args 源行指针、H/V行指针、逆强度表、输出行指针与像素数参数结构体
+func epfStep1Row1ChSIMD(args *epfStep1Row1ChArgs) {
+	epfStep1Row1ChNEON(args)
+}
+
+// epfStep2Row1ChSIMD 调用ARM64 NEON实现执行EPF Step2单通道单行滤波
+// 入参: args 源行指针、逆强度表、输出行指针与像素数参数结构体
+func epfStep2Row1ChSIMD(args *epfStep2Row1ChArgs) {
+	epfStep2Row1ChNEON(args)
 }

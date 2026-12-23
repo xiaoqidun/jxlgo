@@ -18,6 +18,7 @@ import (
 	"math"
 	"math/bits"
 	"sync"
+	"sync/atomic"
 )
 
 // filterPlanePoolMinBits等常量定义滤波器对象池容量范围、行带分块尺寸与行填充边距
@@ -81,14 +82,17 @@ type filterPlan struct {
 	delay     int
 }
 
-// filterRowSource 抽象单行源数据读取视图，支持从主平面与跨轮接缝快照无竞争读取
+// filterRowSource 抽象单行源数据读取视图，支持从主平面与上下边界原图快照无竞争读取
 type filterRowSource struct {
-	planes   [][]float32
-	w        int
-	h        int
-	seam     [][]float32
-	seamY0   int
-	seamRows int
+	planes      [][]float32
+	w           int
+	h           int
+	seam        [][]float32
+	seamY0      int
+	seamRows    int
+	botSeam     [][]float32
+	botSeamY0   int
+	botSeamRows int
 }
 
 // filterPipeState 保存单个列块在融合流水线执行期间的环形行缓冲与阶段推进游标
@@ -518,8 +522,15 @@ func applyRestorationFilters(planes [][]float32, w, h int, rf RestorationFilter,
 		return
 	}
 	if w <= filterWideThresh {
-		runFilterNarrow(&fp, planes, workers)
-		return
+		minStripH := max(16, 2*fp.totalR+2)
+		availW := 1
+		if workers != 1 && w*h >= 4096 {
+			availW = resolveWorkers(workers, max(1, w/filterTileW))
+		}
+		if availW <= 1 || h/minStripH >= availW || w < 2*filterTileW {
+			runFilterNarrow(&fp, planes, workers)
+			return
+		}
 	}
 	runFilterWideTiled(&fp, planes, workers)
 }
@@ -744,7 +755,7 @@ func runFilterNarrow(fp *filterPlan, planes [][]float32, workers int) {
 	}
 }
 
-// runFilterWideTiled 对宽图采用水平大带配合列块双边接缝保护并发执行以将12MP临时内存严格控制在2MB以内
+// runFilterWideTiled 对宽图与宽矮或中宽超高图采用二维分块、固定工作池复用与并行接缝写回执行就地融合滤波
 // 入参: fp 融合流水线执行计划, planes 通道浮点平面切片, workers 并发工作Goroutine数量
 func runFilterWideTiled(fp *filterPlan, planes [][]float32, workers int) {
 	w, h, nCh, r := fp.w, fp.h, fp.nCh, fp.totalR
@@ -757,14 +768,40 @@ func runFilterWideTiled(fp *filterPlan, planes [][]float32, workers int) {
 		colStarts[i] = i * filterTileW
 	}
 	colStarts[numCols] = w
-	nw := 1
-	if workers != 1 && numCols > 1 {
-		nw = resolveWorkers(workers, numCols)
+	availW := 1
+	if workers != 1 && w*h >= 4096 {
+		availW = resolveWorkers(workers, max(numCols, h/max(32, 2*r+2)))
+	}
+	minBandH := max(32, 2*r+2)
+	maxBands := 1
+	superChunkH := filterChunkH
+	if availW > numCols && h >= 2*minBandH {
+		wantBands := (availW + numCols - 1) / numCols
+		byH := h / minBandH
+		maxBands = min(wantBands, byH)
+		haloPerBound := 2 * r * w * nCh
+		if haloPerBound > 0 {
+			byMem := 1 + (384*1024)/haloPerBound
+			if maxBands > byMem {
+				maxBands = max(1, byMem)
+			}
+		}
+		if maxBands > 1 {
+			bandH := min(filterChunkH, max(minBandH, (h+maxBands-1)/maxBands))
+			if numCols > 1 {
+				seamPerRow := 2 * (numCols - 1) * r * nCh
+				maxSuperByMem := (384 * 1024) / max(1, seamPerRow)
+				if maxBands*bandH > maxSuperByMem {
+					bandH = max(minBandH, maxSuperByMem/maxBands)
+				}
+			}
+			superChunkH = maxBands * bandH
+		}
 	}
 	seamRowStride := r * w
 	var prevSeamBuf, nextSeamBuf *float32Buf
 	var prevSeam, nextSeam [][]float32
-	if h > filterChunkH {
+	if h > superChunkH {
 		prevSeamBuf = getFilterBuf(nCh * seamRowStride)
 		nextSeamBuf = getFilterBuf(nCh * seamRowStride)
 		defer putFilterBuf(prevSeamBuf)
@@ -776,88 +813,204 @@ func runFilterWideTiled(fp *filterPlan, planes [][]float32, workers int) {
 			nextSeam[c] = nextSeamBuf.data[c*seamRowStride : (c+1)*seamRowStride]
 		}
 	}
+	if availW <= 1 {
+		colHalo := getFilterBuf(nCh * r * filterChunkH)
+		defer putFilterBuf(colHalo)
+		ps := getFilterPipeState()
+		defer putFilterPipeState(ps)
+		for chunkY0 := 0; chunkY0 < h; chunkY0 += filterChunkH {
+			chunkY1 := min(chunkY0+filterChunkH, h)
+			chunkH := chunkY1 - chunkY0
+			if chunkY1 < h {
+				copyRows := min(r, chunkH)
+				srcY0 := chunkY1 - copyRows
+				for c := range nCh {
+					copy(nextSeam[c][:copyRows*w], planes[c][srcY0*w:chunkY1*w])
+				}
+			}
+			src := filterRowSource{planes: planes, w: w, h: h, seam: prevSeam, seamY0: chunkY0 - r, seamRows: r}
+			if chunkY0 == 0 {
+				src.seam = nil
+				src.seamRows = 0
+			}
+			for ci := range numCols {
+				ps.rebind(fp, &src, colStarts[ci], colStarts[ci+1])
+				ps.runTileInPlace(chunkY0, chunkY1, planes, ci > 0, colHalo.data, chunkH)
+			}
+			prevSeam, nextSeam = nextSeam, prevSeam
+		}
+		return
+	}
 	var colSeamBuf *float32Buf
-	if nw > 1 && numCols > 1 {
-		colSeamBuf = getFilterBuf(2 * (numCols - 1) * r * filterChunkH * nCh)
+	if numCols > 1 {
+		colSeamBuf = getFilterBuf(2 * (numCols - 1) * r * min(h, superChunkH) * nCh)
 		defer putFilterBuf(colSeamBuf)
 	}
-	for chunkY0 := 0; chunkY0 < h; chunkY0 += filterChunkH {
-		chunkY1 := min(chunkY0+filterChunkH, h)
-		chunkH := chunkY1 - chunkY0
-		if chunkY1 < h {
-			copyRows := min(r, chunkH)
-			srcY0 := chunkY1 - copyRows
+	var horizHaloBuf *float32Buf
+	var topHalos, botHalos [][][]float32
+	if maxBands > 1 {
+		horizHaloBuf = getFilterBuf((maxBands - 1) * 2 * nCh * seamRowStride)
+		defer putFilterBuf(horizHaloBuf)
+		topHalos = make([][][]float32, maxBands-1)
+		botHalos = make([][][]float32, maxBands-1)
+		pos := 0
+		for b := range maxBands - 1 {
+			topHalos[b] = make([][]float32, nCh)
+			botHalos[b] = make([][]float32, nCh)
 			for c := range nCh {
-				copy(nextSeam[c][:copyRows*w], planes[c][srcY0*w:chunkY1*w])
+				topHalos[b][c] = horizHaloBuf.data[pos : pos+seamRowStride]
+				pos += seamRowStride
+			}
+			for c := range nCh {
+				botHalos[b][c] = horizHaloBuf.data[pos : pos+seamRowStride]
+				pos += seamRowStride
 			}
 		}
-		src := filterRowSource{
-			planes:   planes,
-			w:        w,
-			h:        h,
-			seam:     prevSeam,
-			seamY0:   chunkY0 - r,
-			seamRows: r,
+	}
+	bandStarts := make([]int, maxBands+1)
+	bandSrcs := make([]filterRowSource, maxBands)
+	bandSeamOff := make([]int, maxBands)
+	numSeams := numCols - 1
+	for superY0 := 0; superY0 < h; superY0 += superChunkH {
+		superY1 := min(superY0+superChunkH, h)
+		superH := superY1 - superY0
+		if superY1 < h {
+			copyRows := min(r, superH)
+			srcY0 := superY1 - copyRows
+			for c := range nCh {
+				copy(nextSeam[c][:copyRows*w], planes[c][srcY0*w:superY1*w])
+			}
 		}
-		if chunkY0 == 0 {
-			src.seam = nil
-			src.seamRows = 0
+		nb := min(maxBands, max(1, superH/minBandH))
+		for b := range nb {
+			bandStarts[b] = superY0 + (superH*b)/nb
 		}
-		if nw <= 1 {
-			colHalo := getFilterBuf(nCh * r * chunkH)
+		bandStarts[nb] = superY1
+		for b := range nb - 1 {
+			by := bandStarts[b+1]
+			for c := range nCh {
+				copy(topHalos[b][c], planes[c][(by-r)*w:by*w])
+				copy(botHalos[b][c], planes[c][by*w:(by+r)*w])
+			}
+		}
+		seamCursor := 0
+		for b := range nb {
+			y0, y1 := bandStarts[b], bandStarts[b+1]
+			bandSeamOff[b] = seamCursor
+			seamCursor += 2 * numSeams * r * (y1 - y0) * nCh
+			s := filterRowSource{planes: planes, w: w, h: h}
+			if b == 0 {
+				if superY0 > 0 {
+					s.seam = prevSeam
+					s.seamY0 = superY0 - r
+					s.seamRows = r
+				}
+			} else {
+				s.seam = topHalos[b-1]
+				s.seamY0 = y0 - r
+				s.seamRows = r
+			}
+			if b < nb-1 {
+				s.botSeam = botHalos[b]
+				s.botSeamY0 = y1
+				s.botSeamRows = r
+			}
+			bandSrcs[b] = s
+		}
+		totalTiles := nb * numCols
+		totalSeams := nb * numSeams
+		nw := min(availW, totalTiles)
+		var nextTile atomic.Int64
+		var nextSeamIdx atomic.Int64
+		var b1, wg sync.WaitGroup
+		b1.Add(nw)
+		wg.Add(nw - 1)
+		workerRun := func() {
 			ps := getFilterPipeState()
-			for ci := range numCols {
-				x0, x1 := colStarts[ci], colStarts[ci+1]
-				ps.init(fp, &src, x0, x1)
-				ps.runTileInPlace(chunkY0, chunkY1, planes, ci > 0, colHalo.data, chunkH)
-				ps.release()
-			}
-			putFilterPipeState(ps)
-			putFilterBuf(colHalo)
-		} else {
-			seamStride := r * chunkH * nCh
-			var wg sync.WaitGroup
-			wg.Add(numCols)
-			sem := make(chan struct{}, nw)
-			for ci := range numCols {
-				sem <- struct{}{}
-				go func(colIdx int) {
-					defer wg.Done()
-					defer func() { <-sem }()
-					x0, x1 := colStarts[colIdx], colStarts[colIdx+1]
-					ps := getFilterPipeState()
-					ps.init(fp, &src, x0, x1)
-					defer putFilterPipeState(ps)
+			defer putFilterPipeState(ps)
+			func() {
+				defer b1.Done()
+				for {
+					idx := int(nextTile.Add(1) - 1)
+					if idx >= totalTiles {
+						return
+					}
+					b := idx / numCols
+					ci := idx % numCols
+					y0, y1 := bandStarts[b], bandStarts[b+1]
+					bh := y1 - y0
+					ps.rebind(fp, &bandSrcs[b], colStarts[ci], colStarts[ci+1])
 					var leftSlice, rightSlice []float32
-					if colIdx > 0 {
-						off := (2*(colIdx-1) + 1) * seamStride
-						leftSlice = colSeamBuf.data[off : off+seamStride]
+					if numSeams > 0 {
+						seamStride := r * bh * nCh
+						base := bandSeamOff[b]
+						if ci > 0 {
+							off := base + (2*(ci-1)+1)*seamStride
+							leftSlice = colSeamBuf.data[off : off+seamStride]
+						}
+						if ci < numCols-1 {
+							off := base + (2*ci)*seamStride
+							rightSlice = colSeamBuf.data[off : off+seamStride]
+						}
 					}
-					if colIdx < numCols-1 {
-						off := (2 * colIdx) * seamStride
-						rightSlice = colSeamBuf.data[off : off+seamStride]
-					}
-					ps.runTileDeferredEdges(chunkY0, chunkY1, planes, leftSlice, rightSlice, chunkH)
-				}(ci)
+					ps.runTileDeferredEdges(y0, y1, planes, leftSlice, rightSlice, bh)
+				}
+			}()
+			b1.Wait()
+			if totalSeams == 0 {
+				return
 			}
-			wg.Wait()
-			for ci := range numCols - 1 {
+			for {
+				sIdx := int(nextSeamIdx.Add(1) - 1)
+				if sIdx >= totalSeams {
+					return
+				}
+				b := sIdx / numSeams
+				ci := sIdx % numSeams
+				y0, y1 := bandStarts[b], bandStarts[b+1]
+				bh := y1 - y0
 				bx := colStarts[ci+1]
-				rOff := (2 * ci) * seamStride
-				lOff := (2*ci + 1) * seamStride
+				seamStride := r * bh * nCh
+				base := bandSeamOff[b]
+				rOff := base + (2*ci)*seamStride
+				lOff := base + (2*ci+1)*seamStride
 				for c := range nCh {
-					for dy := range chunkH {
-						rowBase := (chunkY0 + dy) * w
-						srcR := rOff + (c*chunkH+dy)*r
-						srcL := lOff + (c*chunkH+dy)*r
+					for dy := range bh {
+						rowBase := (y0 + dy) * w
+						srcR := rOff + (c*bh+dy)*r
+						srcL := lOff + (c*bh+dy)*r
 						copy(planes[c][rowBase+bx-r:rowBase+bx], colSeamBuf.data[srcR:srcR+r])
 						copy(planes[c][rowBase+bx:rowBase+bx+r], colSeamBuf.data[srcL:srcL+r])
 					}
 				}
 			}
 		}
+		for range nw - 1 {
+			go func() {
+				defer wg.Done()
+				workerRun()
+			}()
+		}
+		workerRun()
+		wg.Wait()
 		prevSeam, nextSeam = nextSeam, prevSeam
 	}
+}
+
+// readSourceRow 读取指定物理行号的源像素切片，优先命中上下边界原图快照避免读取已覆写行
+// 入参: c 通道索引, y 物理行号（0至h-1）
+// 返回: []float32 对应通道整行切片
+func (src *filterRowSource) readSourceRow(c, y int) []float32 {
+	if src.seam != nil && y >= src.seamY0 && y < src.seamY0+src.seamRows {
+		off := (y - src.seamY0) * src.w
+		return src.seam[c][off : off+src.w]
+	}
+	if src.botSeam != nil && y >= src.botSeamY0 && y < src.botSeamY0+src.botSeamRows {
+		off := (y - src.botSeamY0) * src.w
+		return src.botSeam[c][off : off+src.w]
+	}
+	off := y * src.w
+	return src.planes[c][off : off+src.w]
 }
 
 // init 按指定列区间与执行计划分配并切分环形行缓冲工作区
@@ -957,6 +1110,30 @@ func (ps *filterPipeState) init(fp *filterPlan, src *filterRowSource, x0, x1 int
 	ps.resetForStart(0)
 }
 
+// rebind 在底层环形缓冲尺寸兼容时免分配复用并重绑列区间，否则重新初始化工作区
+// 入参: fp 融合流水线执行计划, src 源行读取视图, x0 输出起始列, x1 输出结束列
+func (ps *filterPipeState) rebind(fp *filterPlan, src *filterRowSource, x0, x1 int) {
+	span := (x1 - x0) + 2*fp.totalR
+	if ps.inBuf == nil || ps.plan != fp || ps.bufSpan != span {
+		ps.release()
+		ps.init(fp, src, x0, x1)
+		return
+	}
+	ps.src = src
+	ps.x0 = x0
+	ps.x1 = x1
+	ps.baseX = x0 - fp.totalR
+	ps.gX0 = max(0, x0-fp.rAfterGab)
+	ps.gX1 = min(fp.w, x1+fp.rAfterGab)
+	ps.e0X0 = max(0, x0-fp.rAfterE0)
+	ps.e0X1 = min(fp.w, x1+fp.rAfterE0)
+	ps.e1X0 = max(0, x0-fp.rAfterE1)
+	ps.e1X1 = min(fp.w, x1+fp.rAfterE1)
+	ps.hvX0 = ps.e1X0 - 1
+	ps.hvX1 = ps.e1X1 + 2
+	ps.resetForStart(0)
+}
+
 // release 将工作区底层环形行缓冲归还对象池
 func (ps *filterPipeState) release() {
 	putFilterBuf(ps.inBuf)
@@ -973,18 +1150,6 @@ func (ps *filterPipeState) resetForStart(yStart int) {
 	ps.e0Done = max(0, yStart-fp.rAfterE0) - 1
 	ps.hvDone = max(0, yStart-fp.rAfterE1-2) - 1
 	ps.e1Done = max(0, yStart-fp.rAfterE1) - 1
-}
-
-// readSourceRow 读取指定物理行号的源像素切片，优先命中接缝快照避免读取已覆写行
-// 入参: c 通道索引, y 物理行号（0至h-1）
-// 返回: []float32 对应通道整行切片
-func (src *filterRowSource) readSourceRow(c, y int) []float32 {
-	if src.seam != nil && y >= src.seamY0 && y < src.seamY0+src.seamRows {
-		off := (y - src.seamY0) * src.w
-		return src.seam[c][off : off+src.w]
-	}
-	off := y * src.w
-	return src.planes[c][off : off+src.w]
 }
 
 // fillRowMirrors 对缓冲区中位于图像左右边缘的有效行补充4像素镜像填充
@@ -1199,11 +1364,15 @@ func (ps *filterPipeState) computeE0Row(y int, dst [3][]float32, dstOff, x0, x1 
 		epfStep0Row3ChSIMD(&args)
 	} else {
 		ps.fillInvSigmaRow(y, 0, x0, x1, fp.sSum)
-		var rows [7][]float32
+		var args epfStep0Row1ChArgs
 		for k := range 7 {
-			rows[k] = ps.getPreE0Row(0, y-3+k)
+			args.p[k] = &ps.getPreE0Row(0, y-3+k)[idx0]
 		}
-		epfStep0Row1Ch(rows, ps.invBuf[:n], dst[0], idx0, dstOff, n)
+		args.inv = &ps.invBuf[0]
+		args.o = &dst[0][dstOff]
+		args.offsets = &epfStep0NeighborOffsets
+		args.n = int64(n)
+		epfStep0Row1ChSIMD(&args)
 	}
 	if mirror {
 		for c := range fp.nCh {
@@ -1299,13 +1468,17 @@ func (ps *filterPipeState) ensureHV(targetY int) {
 			}
 			epfSADHorizVert3ChSIMD(&args)
 		} else {
-			pC := ps.getPreE1Row(0, y)
-			if y > 0 {
-				pM := ps.getPreE1Row(0, y-1)
-				epfSADHorizVert1Ch(pM, pC, hDst, vDst, idx0, n, fp.sSum)
-			} else {
-				epfSADHorizVert1Ch(nil, pC, hDst, nil, idx0, n, fp.sSum)
+			args := epfSADHV1ChArgs{
+				pC:   &ps.getPreE1Row(0, y)[idx0],
+				h:    &hDst[idx0],
+				n:    int64(n),
+				sSum: fp.sSum,
 			}
+			if y > 0 {
+				args.pM = &ps.getPreE1Row(0, y-1)[idx0]
+				args.v = &vDst[idx0]
+			}
+			epfSADHorizVert1ChSIMD(&args)
 		}
 	}
 }
@@ -1366,11 +1539,22 @@ func (ps *filterPipeState) computeE1Row(y int, dst [3][]float32, dstOff, x0, x1 
 		}
 		epfStep1Row3ChSIMD(&args)
 	} else {
-		epfStep1Row1Ch(
-			ps.getPreE1Row(0, y-1), ps.getPreE1Row(0, y), ps.getPreE1Row(0, y+1),
-			hM, hC, hP, vM, vC, vP1, vP2,
-			ps.invBuf[:n], dst[0], idx0, dstOff, n,
-		)
+		args := epfStep1Row1ChArgs{
+			pM:  &ps.getPreE1Row(0, y-1)[idx0],
+			pC:  &ps.getPreE1Row(0, y)[idx0],
+			pP:  &ps.getPreE1Row(0, y+1)[idx0],
+			hM:  &hM[idx0],
+			hC:  &hC[idx0],
+			hP:  &hP[idx0],
+			vM:  &vM[idx0],
+			vC:  &vC[idx0],
+			vP1: &vP1[idx0],
+			vP2: &vP2[idx0],
+			inv: &ps.invBuf[0],
+			o:   &dst[0][dstOff],
+			n:   int64(n),
+		}
+		epfStep1Row1ChSIMD(&args)
 	}
 	if mirror {
 		for c := range fp.nCh {
@@ -1432,7 +1616,15 @@ func (ps *filterPipeState) computeE2Row(y int, dst [3][]float32, dstOff, x0, x1 
 		epfStep2Row3ChSIMD(&args)
 	} else {
 		ps.fillInvSigmaRow(y, 2, x0, x1, fp.sSum)
-		epfStep2Row1Ch(ps.e1Ring[0][yM], ps.e1Ring[0][y0], ps.e1Ring[0][yP], ps.invBuf[:n], dst[0], idx0, dstOff, n)
+		args := epfStep2Row1ChArgs{
+			pM:  &ps.e1Ring[0][yM][idx0],
+			pC:  &ps.e1Ring[0][y0][idx0],
+			pP:  &ps.e1Ring[0][yP][idx0],
+			inv: &ps.invBuf[0],
+			o:   &dst[0][dstOff],
+			n:   int64(n),
+		}
+		epfStep2Row1ChSIMD(&args)
 	}
 }
 
@@ -1638,143 +1830,5 @@ func (ps *filterPipeState) runTileDeferredEdges(y0, y1 int, planes [][]float32, 
 			rows[c] = ps.delayRing[c][wSlot]
 		}
 		writeRow(wy, rows)
-	}
-}
-
-// epfSADHorizVert1Ch 计算单通道单行水平与垂直相邻加权SAD
-// 入参: pM 上一行源切片（可为nil）, pC 当前行源切片, hDst 水平SAD输出行, vDst 垂直SAD输出行, idx0 起始偏移, n 像素数量, sSum 单通道总权重
-func epfSADHorizVert1Ch(pM, pC, hDst, vDst []float32, idx0, n int, sSum float32) {
-	if n <= 0 {
-		return
-	}
-	_ = pC[idx0+n-1]
-	_ = hDst[idx0+n-1]
-	if vDst == nil {
-		for i := idx0; i < idx0+n; i++ {
-			hDst[i] = absf32(pC[i]-pC[i-1]) * sSum
-		}
-		return
-	}
-	_ = pM[idx0+n-1]
-	_ = vDst[idx0+n-1]
-	for i := idx0; i < idx0+n; i++ {
-		c := pC[i]
-		hDst[i] = absf32(c-pC[i-1]) * sSum
-		vDst[i] = absf32(c-pM[i]) * sSum
-	}
-}
-
-// epfStep0Row1Ch 执行单通道EPF Step0单行12邻域5点十字SAD滤波
-// 入参: rows 7行源缓冲数组, inv 逆滤波强度数组, dst 输出行缓冲, idx0 源起始偏移, dstOff 目标起始偏移, n 像素数量
-func epfStep0Row1Ch(rows [7][]float32, inv, dst []float32, idx0, dstOff, n int) {
-	if n <= 0 {
-		return
-	}
-	rM, rC, rP := rows[2], rows[3], rows[4]
-	_ = inv[n-1]
-	_ = dst[dstOff+n-1]
-	for x := range n {
-		iv := inv[x]
-		i := idx0 + x
-		ac := rC[i]
-		if !(iv < float32(math.MaxFloat32)) {
-			dst[dstOff+x] = ac
-			continue
-		}
-		al, ar, au, ad := rC[i-1], rC[i+1], rM[i], rP[i]
-		sumW := float32(1.0)
-		sum0 := ac
-		for k := range 12 {
-			ry := int(epfStep0NeighborOffsets[k][0])
-			dx := int(epfStep0NeighborOffsets[k][1] >> 2)
-			j := i + dx
-			rr := rows[ry]
-			d0 := ((absf32(ac-rr[j]) + absf32(al-rr[j-1])) + (absf32(ar-rr[j+1]) + absf32(au-rows[ry-1][j]))) + absf32(ad-rows[ry+1][j])
-			if wt := 1.0 - d0*iv; wt > 0 {
-				sumW += wt
-				sum0 += rr[j] * wt
-			}
-		}
-		dst[dstOff+x] = sum0 / sumW
-	}
-}
-
-// epfStep1Row1Ch 基于预计算水平与垂直加权SAD执行单通道EPF Step1单行滤波
-// 入参: pM 上一行源切片, pC 当前行源切片, pP 下一行源切片, hM 上行水平SAD, hC 当前行水平SAD, hP 下行水平SAD, vM 上行垂直SAD, vC 当前垂直SAD, vP1 下1行垂直SAD, vP2 下2行垂直SAD, inv 逆滤波强度数组, dst 输出行缓冲, idx0 源起始偏移, dstOff 目标起始偏移, n 像素数量
-func epfStep1Row1Ch(pM, pC, pP, hM, hC, hP, vM, vC, vP1, vP2, inv, dst []float32, idx0, dstOff, n int) {
-	if n <= 0 {
-		return
-	}
-	_ = inv[n-1]
-	_ = dst[dstOff+n-1]
-	for x := range n {
-		iv := inv[x]
-		i := idx0 + x
-		a0 := pC[i]
-		if !(iv < float32(math.MaxFloat32)) {
-			dst[dstOff+x] = a0
-			continue
-		}
-		sumW := float32(1.0)
-		sum0 := a0
-		dL := ((hC[i] + hC[i-1]) + hC[i+1]) + (hM[i] + hP[i])
-		if wt := 1.0 - dL*iv; wt > 0 {
-			sumW += wt
-			sum0 += pC[i-1] * wt
-		}
-		dR := ((hC[i+1] + hC[i]) + hC[i+2]) + (hM[i+1] + hP[i+1])
-		if wt := 1.0 - dR*iv; wt > 0 {
-			sumW += wt
-			sum0 += pC[i+1] * wt
-		}
-		dU := ((vC[i] + vC[i-1]) + vC[i+1]) + (vM[i] + vP1[i])
-		if wt := 1.0 - dU*iv; wt > 0 {
-			sumW += wt
-			sum0 += pM[i] * wt
-		}
-		dD := ((vP1[i] + vP1[i-1]) + vP1[i+1]) + (vC[i] + vP2[i])
-		if wt := 1.0 - dD*iv; wt > 0 {
-			sumW += wt
-			sum0 += pP[i] * wt
-		}
-		dst[dstOff+x] = sum0 / sumW
-	}
-}
-
-// epfStep2Row1Ch 执行单通道EPF Step2单行4点单点SAD滤波
-// 入参: pM 上一行源切片, pC 当前行源切片, pP 下一行源切片, inv 逆滤波强度数组, dst 输出行缓冲, idx0 源起始偏移, dstOff 目标起始偏移, n 像素数量
-func epfStep2Row1Ch(pM, pC, pP, inv, dst []float32, idx0, dstOff, n int) {
-	if n <= 0 {
-		return
-	}
-	_ = inv[n-1]
-	_ = dst[dstOff+n-1]
-	for x := range n {
-		iv := inv[x]
-		i := idx0 + x
-		a0 := pC[i]
-		if !(iv < float32(math.MaxFloat32)) {
-			dst[dstOff+x] = a0
-			continue
-		}
-		sumW := float32(1.0)
-		sum0 := a0
-		if wt := 1.0 - absf32(a0-pC[i-1])*iv; wt > 0 {
-			sumW += wt
-			sum0 += pC[i-1] * wt
-		}
-		if wt := 1.0 - absf32(a0-pC[i+1])*iv; wt > 0 {
-			sumW += wt
-			sum0 += pC[i+1] * wt
-		}
-		if wt := 1.0 - absf32(a0-pM[i])*iv; wt > 0 {
-			sumW += wt
-			sum0 += pM[i] * wt
-		}
-		if wt := 1.0 - absf32(a0-pP[i])*iv; wt > 0 {
-			sumW += wt
-			sum0 += pP[i] * wt
-		}
-		dst[dstOff+x] = sum0 / sumW
 	}
 }

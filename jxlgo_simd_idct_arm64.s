@@ -1476,3 +1476,89 @@ uxyb_neon_loop:
 uxyb_neon_done:
 	MOVD R7, ret+8(FP)
 	RET
+
+TEXT ·idctLeeSplitF32NEON(SB), NOSPLIT, $0-8
+	MOVD args+0(FP), R0
+	MOVD 0(R0), R1
+	MOVD 8(R0), R2
+	MOVD 16(R0), R3
+	MOVD 24(R0), R4
+	MOVD 32(R0), R5
+	CMP $0, R4
+	BLE idct_lee_split_neon_done
+	LSL $2, R5, R6
+	LSL $1, R6, R7
+	MOVD R1, R8
+	ADD R6, R1, R9
+	MOVD R2, R10
+	MOVD R3, R11
+	MOVD R5, R12
+idct_lee_split_neon_r0:
+	VLD1.P 16(R8), [V0.S4]
+	VST1.P [V0.S4], 16(R10)
+	VLD1.P 16(R9), [V1.S4]
+	VST1.P [V1.S4], 16(R11)
+	SUBS $4, R12, R12
+	BGT idct_lee_split_neon_r0
+	SUBS $1, R4, R4
+	BLE idct_lee_split_neon_done
+	ADD R7, R1, R13
+	ADD R6, R1, R14
+	ADD R7, R14, R15
+idct_lee_split_neon_outer:
+	MOVD R13, R8
+	MOVD R14, R9
+	MOVD R15, R0
+	MOVD R5, R12
+idct_lee_split_neon_inner:
+	VLD1.P 16(R8), [V0.S4]
+	VST1.P [V0.S4], 16(R10)
+	VLD1.P 16(R9), [V1.S4]
+	VLD1.P 16(R0), [V2.S4]
+	VFADD V2.S4, V1.S4, V1.S4
+	VST1.P [V1.S4], 16(R11)
+	SUBS $4, R12, R12
+	BGT idct_lee_split_neon_inner
+	ADD R7, R13
+	ADD R7, R14
+	ADD R7, R15
+	SUBS $1, R4, R4
+	BGT idct_lee_split_neon_outer
+idct_lee_split_neon_done:
+	RET
+
+TEXT ·idctLeeMergeF32NEON(SB), NOSPLIT, $0-8
+	MOVD args+0(FP), R0
+	MOVD 0(R0), R1
+	MOVD 8(R0), R2
+	MOVD 16(R0), R3
+	MOVD 24(R0), R4
+	MOVD 32(R0), R5
+	MOVD 40(R0), R6
+	CMP $0, R5
+	BLE idct_lee_merge_neon_done
+	LSL $2, R6, R7
+	LSL $1, R5, R8
+	SUB $1, R8, R8
+	MUL R7, R8, R8
+	ADD R3, R8, R9
+idct_lee_merge_neon_outer:
+	VLD1R (R4), [V4.S4]
+	ADD $4, R4
+	MOVD R9, R10
+	MOVD R6, R11
+idct_lee_merge_neon_inner:
+	VLD1.P 16(R1), [V0.S4]
+	VLD1.P 16(R2), [V1.S4]
+	VFMUL V4.S4, V1.S4, V1.S4
+	VFADD V1.S4, V0.S4, V2.S4
+	VFSUB V1.S4, V0.S4, V3.S4
+	VST1.P [V2.S4], 16(R3)
+	VST1.P [V3.S4], 16(R10)
+	SUBS $4, R11, R11
+	BGT idct_lee_merge_neon_inner
+	SUB R7, R9, R9
+	SUBS $1, R5, R5
+	BGT idct_lee_merge_neon_outer
+idct_lee_merge_neon_done:
+	RET

@@ -1854,3 +1854,96 @@ uxyb_avx2_done:
 	MOVQ AX, ret+8(FP)
 	VZEROUPPER
 	RET
+
+TEXT ·idctLeeSplitF32AVX2(SB), NOSPLIT, $0-8
+	MOVQ args+0(FP), DI
+	MOVQ 0(DI), R8
+	MOVQ 8(DI), R9
+	MOVQ 16(DI), R10
+	MOVQ 24(DI), CX
+	MOVQ 32(DI), R12
+	CMPQ CX, $0
+	JLE idct_lee_split_avx2_done
+	MOVQ R12, R13
+	SHLQ $2, R13
+	MOVQ R13, R14
+	SHLQ $1, R14
+	LEAQ (R8)(R13*1), BX
+	XORQ AX, AX
+idct_lee_split_avx2_r0:
+	VMOVUPS (R8)(AX*1), Y0
+	VMOVUPS Y0, (R9)(AX*1)
+	VMOVUPS (BX)(AX*1), Y1
+	VMOVUPS Y1, (R10)(AX*1)
+	ADDQ $32, AX
+	CMPQ AX, R13
+	JL idct_lee_split_avx2_r0
+	DECQ CX
+	JLE idct_lee_split_avx2_done
+	ADDQ R13, R9
+	ADDQ R13, R10
+	LEAQ (R8)(R14*1), SI
+	LEAQ (BX)(R14*1), DX
+idct_lee_split_avx2_outer:
+	XORQ AX, AX
+idct_lee_split_avx2_inner:
+	VMOVUPS (SI)(AX*1), Y0
+	VMOVUPS Y0, (R9)(AX*1)
+	VMOVUPS (BX)(AX*1), Y1
+	VADDPS (DX)(AX*1), Y1, Y1
+	VMOVUPS Y1, (R10)(AX*1)
+	ADDQ $32, AX
+	CMPQ AX, R13
+	JL idct_lee_split_avx2_inner
+	ADDQ R14, SI
+	ADDQ R14, BX
+	ADDQ R14, DX
+	ADDQ R13, R9
+	ADDQ R13, R10
+	DECQ CX
+	JNZ idct_lee_split_avx2_outer
+idct_lee_split_avx2_done:
+	VZEROUPPER
+	RET
+
+TEXT ·idctLeeMergeF32AVX2(SB), NOSPLIT, $0-8
+	MOVQ args+0(FP), DI
+	MOVQ 0(DI), R8
+	MOVQ 8(DI), R9
+	MOVQ 16(DI), R10
+	MOVQ 24(DI), R11
+	MOVQ 32(DI), CX
+	MOVQ 40(DI), R12
+	CMPQ CX, $0
+	JLE idct_lee_merge_avx2_done
+	MOVQ R12, R13
+	SHLQ $2, R13
+	MOVQ CX, AX
+	SHLQ $1, AX
+	DECQ AX
+	IMULQ R13, AX
+	LEAQ (R10)(AX*1), R14
+idct_lee_merge_avx2_outer:
+	VBROADCASTSS (R11), Y4
+	XORQ AX, AX
+idct_lee_merge_avx2_inner:
+	VMOVUPS (R8)(AX*1), Y0
+	VMOVUPS (R9)(AX*1), Y1
+	VMULPS Y4, Y1, Y1
+	VADDPS Y1, Y0, Y2
+	VSUBPS Y1, Y0, Y3
+	VMOVUPS Y2, (R10)(AX*1)
+	VMOVUPS Y3, (R14)(AX*1)
+	ADDQ $32, AX
+	CMPQ AX, R13
+	JL idct_lee_merge_avx2_inner
+	ADDQ R13, R8
+	ADDQ R13, R9
+	ADDQ R13, R10
+	SUBQ R13, R14
+	ADDQ $4, R11
+	DECQ CX
+	JNZ idct_lee_merge_avx2_outer
+idct_lee_merge_avx2_done:
+	VZEROUPPER
+	RET

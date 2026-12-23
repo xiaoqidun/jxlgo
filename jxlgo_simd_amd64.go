@@ -278,6 +278,63 @@ func horizFSqueezeAvgRowAVX2(args *horizFSqueezeAvgRowArgs) int64
 //go:noescape
 func horizFSqueezeResRowAVX2(args *horizFSqueezeResRowArgs) int64
 
+// idctLeeSplitF32AVX2 使用AVX2指令集8列并行执行单精度大尺寸IDCT的Lee偶奇行分解
+// 入参: args 源矩阵指针、偶奇目标指针、半行数与列数参数结构体
+//
+//go:noescape
+func idctLeeSplitF32AVX2(args *idctLeeSplitF32Args)
+
+// idctLeeMergeF32AVX2 使用AVX2指令集8列并行执行单精度大尺寸IDCT的Lee蝶形合并
+// 入参: args 偶奇输入指针、目标矩阵指针、余弦倒数表、半行数与列数参数结构体
+//
+//go:noescape
+func idctLeeMergeF32AVX2(args *idctLeeMergeF32Args)
+
+// upsample5x5RowAVX2 使用AVX2指令集8源像素并行执行5x5非可分离上采样内区单源行卷积与极值钳位
+// 入参: args 5源行内区指针、目标指针、展平核表、目标字节跨度、源像素数、上采样倍率与输出行数参数结构体
+// 返回: int64 向量主循环已完成处理的源像素数
+//
+//go:noescape
+func upsample5x5RowAVX2(args *upsample5x5RowArgs) int64
+
+// applyMat3RowAVX2 使用AVX2指令集4像素并行以双精度执行三通道3x3广色域矩阵乘
+// 入参: args 三通道切片指针、像素数与3x3双精度矩阵参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func applyMat3RowAVX2(args *mat3RowArgs) int64
+
+// mergeLinearGrayRowAVX2 使用AVX2指令集4像素并行以双精度执行线性RGB至灰度合并
+// 入参: args 三通道切片指针与像素数参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func mergeLinearGrayRowAVX2(args *mergeLinearGrayArgs) int64
+
+// epfSADHorizVert1ChAVX2 使用AVX2指令集计算EPF Step1单通道单行水平与垂直加权SAD
+// 入参: args 源行指针、目标H/V行指针、长度与单通道总权重参数结构体
+//
+//go:noescape
+func epfSADHorizVert1ChAVX2(args *epfSADHV1ChArgs)
+
+// epfStep0Row1ChAVX2 使用AVX2指令集执行EPF Step0单通道单行12邻域滤波
+// 入参: args 7行源指针表、逆强度表、输出行指针、邻域偏移表与像素数参数结构体
+//
+//go:noescape
+func epfStep0Row1ChAVX2(args *epfStep0Row1ChArgs)
+
+// epfStep1Row1ChAVX2 使用AVX2指令集基于预计算H/V执行EPF Step1单通道单行滤波
+// 入参: args 源行指针、H/V行指针、逆强度表、输出行指针与像素数参数结构体
+//
+//go:noescape
+func epfStep1Row1ChAVX2(args *epfStep1Row1ChArgs)
+
+// epfStep2Row1ChAVX2 使用AVX2指令集执行EPF Step2单通道单行4邻域滤波
+// 入参: args 源行指针、逆强度表、输出行指针与像素数参数结构体
+//
+//go:noescape
+func epfStep2Row1ChAVX2(args *epfStep2Row1ChArgs)
+
 // gaborishRowSIMD 按硬件能力分发至AVX2或纯Go实现执行Gaborish单行卷积
 // 入参: args 行指针、长度与卷积权重参数结构体
 func gaborishRowSIMD(args *gaborishRowArgs) {
@@ -959,4 +1016,135 @@ func horizFSqueezeResRowSIMD(args *horizFSqueezeResRowArgs) {
 		return
 	}
 	horizFSqueezeResRowGo(args)
+}
+
+// idctLeeSplitF32SIMD 按硬件能力与列对齐分发至AVX2或纯Go实现执行单精度Lee偶奇行分解
+// 入参: args 源矩阵指针、偶奇目标指针、半行数与列数参数结构体
+func idctLeeSplitF32SIMD(args *idctLeeSplitF32Args) {
+	if simdHasAVX2 && args.half > 0 && args.cols > 0 && (args.cols&7) == 0 {
+		idctLeeSplitF32AVX2(args)
+		return
+	}
+	idctLeeSplitF32Go(args)
+}
+
+// idctLeeMergeF32SIMD 按硬件能力与列对齐分发至AVX2或纯Go实现执行单精度Lee蝶形合并
+// 入参: args 偶奇输入指针、目标矩阵指针、余弦倒数表、半行数与列数参数结构体
+func idctLeeMergeF32SIMD(args *idctLeeMergeF32Args) {
+	if simdHasAVX2 && args.half > 0 && args.cols > 0 && (args.cols&7) == 0 {
+		idctLeeMergeF32AVX2(args)
+		return
+	}
+	idctLeeMergeF32Go(args)
+}
+
+// upsample5x5RowSIMD 按硬件能力分发至AVX2或纯Go实现执行5x5非可分离上采样内区单源行卷积
+// 入参: args 5源行内区指针、目标指针、展平核表、目标字节跨度、源像素数、上采样倍率与输出行数参数结构体
+func upsample5x5RowSIMD(args *upsample5x5RowArgs) {
+	if args.nSrc <= 0 || args.dstRows <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.nSrc >= 8 && (args.factor == 2 || args.factor == 4 || args.factor == 8) {
+		done := upsample5x5RowAVX2(args)
+		if done >= args.nSrc {
+			return
+		}
+		tail := *args
+		off := uintptr(done) * 4
+		for dy := range 5 {
+			tail.rows[dy] = (*float32)(unsafe.Add(unsafe.Pointer(args.rows[dy]), off))
+		}
+		tail.dst = (*float32)(unsafe.Add(unsafe.Pointer(args.dst), uintptr(done*args.factor)*4))
+		tail.nSrc = args.nSrc - done
+		upsample5x5RowGo(&tail)
+		return
+	}
+	upsample5x5RowGo(args)
+}
+
+// applyMat3RowSIMD 按硬件能力分发至AVX2或纯Go实现以双精度执行三通道3x3矩阵乘
+// 入参: args 三通道切片指针、像素数与3x3双精度矩阵参数结构体
+func applyMat3RowSIMD(args *mat3RowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.n >= 4 {
+		done := applyMat3RowAVX2(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := *args
+		tail.r = (*float32)(unsafe.Add(unsafe.Pointer(args.r), off))
+		tail.g = (*float32)(unsafe.Add(unsafe.Pointer(args.g), off))
+		tail.b = (*float32)(unsafe.Add(unsafe.Pointer(args.b), off))
+		tail.n = args.n - done
+		applyMat3RowGo(&tail)
+		return
+	}
+	applyMat3RowGo(args)
+}
+
+// mergeLinearGrayRowSIMD 按硬件能力分发至AVX2或纯Go实现以双精度执行线性RGB至灰度合并
+// 入参: args 三通道切片指针与像素数参数结构体
+func mergeLinearGrayRowSIMD(args *mergeLinearGrayArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.n >= 4 {
+		done := mergeLinearGrayRowAVX2(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 4
+		tail := mergeLinearGrayArgs{
+			r: (*float32)(unsafe.Add(unsafe.Pointer(args.r), off)),
+			g: (*float32)(unsafe.Add(unsafe.Pointer(args.g), off)),
+			b: (*float32)(unsafe.Add(unsafe.Pointer(args.b), off)),
+			n: args.n - done,
+		}
+		mergeLinearGrayRowGo(&tail)
+		return
+	}
+	mergeLinearGrayRowGo(args)
+}
+
+// epfSADHorizVert1ChSIMD 按硬件能力分发至AVX2或纯Go实现执行单通道水平垂直加权SAD计算
+// 入参: args 源行指针、目标H/V行指针、长度与单通道总权重参数结构体
+func epfSADHorizVert1ChSIMD(args *epfSADHV1ChArgs) {
+	if simdHasAVX2 {
+		epfSADHorizVert1ChAVX2(args)
+		return
+	}
+	epfSADHorizVert1ChGo(args)
+}
+
+// epfStep0Row1ChSIMD 按硬件能力分发至AVX2或纯Go实现执行EPF Step0单通道单行滤波
+// 入参: args 7行源指针表、逆强度表、输出行指针、邻域偏移表与像素数参数结构体
+func epfStep0Row1ChSIMD(args *epfStep0Row1ChArgs) {
+	if simdHasAVX2 {
+		epfStep0Row1ChAVX2(args)
+		return
+	}
+	epfStep0Row1ChGo(args)
+}
+
+// epfStep1Row1ChSIMD 按硬件能力分发至AVX2或纯Go实现执行EPF Step1单通道单行滤波
+// 入参: args 源行指针、H/V行指针、逆强度表、输出行指针与像素数参数结构体
+func epfStep1Row1ChSIMD(args *epfStep1Row1ChArgs) {
+	if simdHasAVX2 {
+		epfStep1Row1ChAVX2(args)
+		return
+	}
+	epfStep1Row1ChGo(args)
+}
+
+// epfStep2Row1ChSIMD 按硬件能力分发至AVX2或纯Go实现执行EPF Step2单通道单行滤波
+// 入参: args 源行指针、逆强度表、输出行指针与像素数参数结构体
+func epfStep2Row1ChSIMD(args *epfStep2Row1ChArgs) {
+	if simdHasAVX2 {
+		epfStep2Row1ChAVX2(args)
+		return
+	}
+	epfStep2Row1ChGo(args)
 }

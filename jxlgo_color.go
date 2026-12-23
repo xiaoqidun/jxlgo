@@ -746,33 +746,21 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 		if useAltICC || useAltCICP || useAltLinearSRGB || useAltCE {
 			if !baseInLinearSRGB {
 				if baseMTRC != nil && !baseMTRC.isGray && base.ColorChannels == 3 {
-					for i := range nPix {
-						sr, sg, sb := mat3Vec(baseMTRC.iccToSRGB, float64(r[i]), float64(g[i]), float64(b[i]))
-						r[i], g[i], b[i] = float32(sr), float32(sg), float32(sb)
-					}
+					applyMat3Planes(r[:nPix], g[:nPix], b[:nPix], baseMTRC.iccToSRGB)
 				} else if !workCE.WantICC && base.ColorChannels == 3 {
 					if m, need := linearSRGBToTargetMatrix(workCE); need {
 						if invM, ok := mat3Inv(m); ok {
-							for i := range nPix {
-								sr, sg, sb := mat3Vec(invM, float64(r[i]), float64(g[i]), float64(b[i]))
-								r[i], g[i], b[i] = float32(sr), float32(sg), float32(sb)
-							}
+							applyMat3Planes(r[:nPix], g[:nPix], b[:nPix], invM)
 						}
 					}
 				}
 			}
 			if useAltICC {
-				for i := range nPix {
-					tr, tg, tb := mat3Vec(altInvM, float64(r[i]), float64(g[i]), float64(b[i]))
-					r[i], g[i], b[i] = float32(tr), float32(tg), float32(tb)
-				}
+				applyMat3Planes(r[:nPix], g[:nPix], b[:nPix], altInvM)
 				workCE = linearColorEncodingFromSRGBMatrix(altMTRC.iccToSRGB)
 			} else if useAltCICP {
 				if m, need := linearSRGBToTargetMatrix(altCICPCE); need {
-					for i := range nPix {
-						tr, tg, tb := mat3Vec(m, float64(r[i]), float64(g[i]), float64(b[i]))
-						r[i], g[i], b[i] = float32(tr), float32(tg), float32(tb)
-					}
+					applyMat3Planes(r[:nPix], g[:nPix], b[:nPix], m)
 				}
 				workCE = altCICPCE
 			} else if useAltLinearSRGB {
@@ -781,10 +769,7 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 				workCE = linSRGB
 			} else {
 				if m, need := linearSRGBToTargetMatrix(*altCE); need {
-					for i := range nPix {
-						tr, tg, tb := mat3Vec(m, float64(r[i]), float64(g[i]), float64(b[i]))
-						r[i], g[i], b[i] = float32(tr), float32(tg), float32(tb)
-					}
+					applyMat3Planes(r[:nPix], g[:nPix], b[:nPix], m)
 				}
 				workCE = *altCE
 			}
@@ -1147,10 +1132,7 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 			}
 			if m, need := linearSRGBToTargetMatrix(r.ColorEncoding); need {
 				if invM, ok := mat3Inv(m); ok {
-					for i := range nPix {
-						sr, sg, sb := mat3Vec(invM, float64(p[0][i]), float64(p[1][i]), float64(p[2][i]))
-						p[0][i], p[1][i], p[2][i] = float32(sr), float32(sg), float32(sb)
-					}
+					applyMat3Planes(p[0][:nPix], p[1][:nPix], p[2][:nPix], invM)
 				}
 			}
 		}
@@ -1201,12 +1183,8 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 		needWorkMat = true
 	}
 	if needWorkMat {
-		for i := range nPix {
-			sr, sg, sb := mat3Vec(workMat, float64(sdrLin[0][i]), float64(sdrLin[1][i]), float64(sdrLin[2][i]))
-			sdrLin[0][i], sdrLin[1][i], sdrLin[2][i] = float32(sr), float32(sg), float32(sb)
-			hr, hg, hb := mat3Vec(workMat, float64(hdrLin[0][i]), float64(hdrLin[1][i]), float64(hdrLin[2][i]))
-			hdrLin[0][i], hdrLin[1][i], hdrLin[2][i] = float32(hr), float32(hg), float32(hb)
-		}
+		applyMat3Planes(sdrLin[0][:nPix], sdrLin[1][:nPix], sdrLin[2][:nPix], workMat)
+		applyMat3Planes(hdrLin[0][:nPix], hdrLin[1][:nPix], hdrLin[2][:nPix], workMat)
 	}
 	hdrPeak := 1.0
 	for c := range 3 {
@@ -2158,211 +2136,6 @@ func parseICCCurveTag(tagData []byte) (iccCurve, bool) {
 	}
 }
 
-// toLinear 按ICC曲线执行电光转换将非线性样本映射为线性光值
-// 入参: x 非线性输入样本值
-// 返回: float64 线性光样本值
-func (c *iccCurve) toLinear(x float64) float64 {
-	switch c.kind {
-	case 0:
-		return x
-	case 1:
-		if x < 0 {
-			return -math.Pow(-x, c.gamma)
-		}
-		return math.Pow(x, c.gamma)
-	case 2:
-		n := len(c.lut)
-		if !(x > 0) {
-			return c.lut[0]
-		}
-		if x >= 1 {
-			return c.lut[n-1]
-		}
-		pos := x * float64(n-1)
-		idx := min(int(pos), n-2)
-		frac := pos - float64(idx)
-		return c.lut[idx]*(1.0-frac) + c.lut[idx+1]*frac
-	case 3:
-		g, a, b, cc, d, e, f := c.params[0], c.params[1], c.params[2], c.params[3], c.params[4], c.params[5], c.params[6]
-		switch c.funcType {
-		case 0:
-			if x < 0 {
-				return -math.Pow(-x, g)
-			}
-			return math.Pow(x, g)
-		case 1:
-			v := a*x + b
-			if v <= 0 {
-				return 0
-			}
-			return math.Pow(v, g)
-		case 2:
-			v := a*x + b
-			if v <= 0 {
-				return cc
-			}
-			return math.Pow(v, g) + cc
-		case 3:
-			if x < 0 && (d > 0 || (d == 0 && b == 0)) {
-				return -c.toLinear(-x)
-			}
-			if x < d {
-				return cc * x
-			}
-			v := a*x + b
-			if v <= 0 {
-				return 0
-			}
-			return math.Pow(v, g)
-		case 4:
-			if x < d {
-				return cc*x + f
-			}
-			v := a*x + b
-			if v <= 0 {
-				return e
-			}
-			return math.Pow(v, g) + e
-		}
-	}
-	return x
-}
-
-// fromLinear 按ICC曲线执行逆电光转换将线性光值映射为非线性编码值
-// 入参: y 线性光样本值
-// 返回: float64 非线性编码样本值
-func (c *iccCurve) fromLinear(y float64) float64 {
-	switch c.kind {
-	case 0:
-		return y
-	case 1:
-		invG := 1.0 / c.gamma
-		if y < 0 {
-			return -math.Pow(-y, invG)
-		}
-		return math.Pow(y, invG)
-	case 2:
-		n := len(c.lut)
-		if c.lut[0] > c.lut[n-1] {
-			if y >= c.lut[0] {
-				return 0
-			}
-			if y <= c.lut[n-1] {
-				return 1
-			}
-			lo, hi := 0, n-1
-			for lo+1 < hi {
-				mid := (lo + hi) >> 1
-				if c.lut[mid] >= y {
-					lo = mid
-				} else {
-					hi = mid
-				}
-			}
-			span := c.lut[lo] - c.lut[hi]
-			frac := 0.0
-			if span > 1e-12 {
-				frac = (c.lut[lo] - y) / span
-			}
-			return (float64(lo) + frac) / float64(n-1)
-		}
-		if y <= c.lut[0] {
-			return 0
-		}
-		if y >= c.lut[n-1] {
-			return 1
-		}
-		lo, hi := 0, n-1
-		for lo+1 < hi {
-			mid := (lo + hi) >> 1
-			if c.lut[mid] <= y {
-				lo = mid
-			} else {
-				hi = mid
-			}
-		}
-		span := c.lut[hi] - c.lut[lo]
-		frac := 0.0
-		if span > 1e-12 {
-			frac = (y - c.lut[lo]) / span
-		}
-		return (float64(lo) + frac) / float64(n-1)
-	case 3:
-		g, a, b, cc, d, e, f := c.params[0], c.params[1], c.params[2], c.params[3], c.params[4], c.params[5], c.params[6]
-		invG := 1.0 / g
-		switch c.funcType {
-		case 0:
-			if y < 0 {
-				return -math.Pow(-y, invG)
-			}
-			return math.Pow(y, invG)
-		case 1:
-			if a == 0 {
-				return 0
-			}
-			if y <= 0 {
-				return max(0.0, -b/a)
-			}
-			return max(0.0, (math.Pow(y, invG)-b)/a)
-		case 2:
-			if a == 0 {
-				return 0
-			}
-			if y <= cc {
-				return max(0.0, -b/a)
-			}
-			return max(0.0, (math.Pow(y-cc, invG)-b)/a)
-		case 3:
-			if y < 0 && ((d > 0 && cc > 0) || (d == 0 && b == 0)) {
-				return -c.fromLinear(-y)
-			}
-			yd := cc * d
-			if (cc > 0 && y < yd) || (cc < 0 && y > yd) {
-				return y / cc
-			}
-			if cc == 0 && y <= 0 {
-				return max(0.0, d)
-			}
-			if a == 0 {
-				return d
-			}
-			if y <= 0 {
-				return max(d, -b/a)
-			}
-			x := (math.Pow(y, invG) - b) / a
-			if a > 0 && x < d {
-				return d
-			}
-			return x
-		case 4:
-			yd := cc*d + f
-			asc := cc > 0 || (cc == 0 && a >= 0)
-			if (asc && y < yd) || (!asc && y > yd) {
-				if math.Abs(cc) > 1e-12 {
-					return (y - f) / cc
-				}
-				return d
-			}
-			if a == 0 {
-				return d
-			}
-			v := y - e
-			if v <= 0 {
-				if a > 0 {
-					return max(d, -b/a)
-				}
-				return d
-			}
-			x := (math.Pow(v, invG) - b) / a
-			if a > 0 && x < d {
-				return d
-			}
-			return x
-		}
-	}
-	return y
-}
-
 // parseICCMatrixTRC 解析ICC配置文件中的Matrix-TRC色彩变换参数，非Matrix-TRC配置返回nil
 // 入参: profile 原始ICC配置文件字节
 // 返回: *iccMatrixTRC 解析得到的Matrix-TRC参数指针（不支持或无效时返回nil）
@@ -3086,6 +2859,87 @@ func xybToLinearSRGB(xPlane, yPlane, bPlane []float32, oim OpsinInverseMatrix, i
 	wg.Wait()
 }
 
+// applyMat3Planes 使用多核分片与双精度SIMD就地对三通道浮点平面执行3x3广色域矩阵乘
+// 入参: r 红通道平面, g 绿通道平面, b 蓝通道平面, m 3x3双精度变换矩阵
+func applyMat3Planes(r, g, b []float32, m mat3) {
+	n := len(r)
+	if n == 0 || len(g) < n || len(b) < n {
+		return
+	}
+	base := mat3RowArgs{mat: [9]float64(m)}
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 {
+		base.r = &r[0]
+		base.g = &g[0]
+		base.b = &b[0]
+		base.n = int64(n)
+		applyMat3RowSIMD(&base)
+		return
+	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := (w * n / nw) &^ 7
+		e := ((w + 1) * n / nw) &^ 7
+		if w == nw-1 {
+			e = n
+		}
+		args := base
+		args.r = &r[s]
+		args.g = &g[s]
+		args.b = &b[s]
+		args.n = int64(e - s)
+		go func(a mat3RowArgs) {
+			applyMat3RowSIMD(&a)
+			wg.Done()
+		}(args)
+	}
+	base.r = &r[0]
+	base.g = &g[0]
+	base.b = &b[0]
+	base.n = int64((n / nw) &^ 7)
+	applyMat3RowSIMD(&base)
+	wg.Wait()
+}
+
+// mergeLinearGrayPlanes 使用多核分片与双精度SIMD将线性RGB三通道就地合并至首通道灰度
+// 入参: r 输入红通道及输出灰度平面, g 绿通道平面, b 蓝通道平面
+func mergeLinearGrayPlanes(r, g, b []float32) {
+	n := len(r)
+	if n == 0 || len(g) < n || len(b) < n {
+		return
+	}
+	nw := runtime.GOMAXPROCS(0)
+	if nw <= 1 || n < 65536 {
+		a := mergeLinearGrayArgs{r: &r[0], g: &g[0], b: &b[0], n: int64(n)}
+		mergeLinearGrayRowSIMD(&a)
+		return
+	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	var wg sync.WaitGroup
+	wg.Add(nw - 1)
+	for w := 1; w < nw; w++ {
+		s := (w * n / nw) &^ 7
+		e := ((w + 1) * n / nw) &^ 7
+		if w == nw-1 {
+			e = n
+		}
+		args := mergeLinearGrayArgs{r: &r[s], g: &g[s], b: &b[s], n: int64(e - s)}
+		go func(a mergeLinearGrayArgs) {
+			mergeLinearGrayRowSIMD(&a)
+			wg.Done()
+		}(args)
+	}
+	head := mergeLinearGrayArgs{r: &r[0], g: &g[0], b: &b[0], n: int64((n / nw) &^ 7)}
+	mergeLinearGrayRowSIMD(&head)
+	wg.Wait()
+}
+
 // xybToSRGBRangeFused 在L1缓存窗口内对切片区间单趟融合执行XYB转线性sRGB、可选灰度合并与sRGB光电传递函数
 // 入参: xPlane 输入X及输出R或灰度切片, yPlane 输入Y及输出G切片, bPlane 输入B及输出B切片, toGray 是否合并为灰度, base 预计算的XYB行参数
 func xybToSRGBRangeFused(xPlane, yPlane, bPlane []float32, toGray bool, base xybRowArgs) {
@@ -3100,12 +2954,8 @@ func xybToSRGBRangeFused(xPlane, yPlane, bPlane []float32, toGray bool, base xyb
 		a.n = int64(cnt)
 		xybToLinearSRGBSIMD(&a)
 		if toGray {
-			xs := xPlane[off : off+cnt]
-			ys := yPlane[off : off+cnt]
-			bs := bPlane[off : off+cnt]
-			for i := range cnt {
-				xs[i] = float32(0.21263900587151036*float64(xs[i]) + 0.71516867876775593*float64(ys[i]) + 0.07219231536073371*float64(bs[i]))
-			}
+			ga := mergeLinearGrayArgs{r: &xPlane[off], g: &yPlane[off], b: &bPlane[off], n: int64(cnt)}
+			mergeLinearGrayRowSIMD(&ga)
 			sa := srgbSliceArgs{plane: &xPlane[off], n: int64(cnt)}
 			srgbOETFSliceSIMD(&sa)
 			continue
@@ -3613,12 +3463,7 @@ func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim 
 	if !ce.WantICC && raster.ColorChannels >= 3 {
 		if m, need := linearSRGBToTargetMatrix(ce); need {
 			if invM, ok := mat3Inv(m); ok {
-				for i := range n {
-					lr, lg, lb := mat3Vec(invM, float64(r[i]), float64(g[i]), float64(b[i]))
-					r[i] = float32(lr)
-					g[i] = float32(lg)
-					b[i] = float32(lb)
-				}
+				applyMat3Planes(r, g, b, invM)
 			}
 		}
 	}
@@ -3636,23 +3481,14 @@ func applyXYBToLinearTarget(planes [][]float32, hdr *codestreamHeader) {
 	}
 	xybToLinearSRGB(planes[0], planes[1], planes[2], hdr.opsinMatrix, hdr.toneMapping.IntensityTarget)
 	if ce.ColorSpace == ColorSpaceGray {
-		n := len(planes[0])
-		for i := range n {
-			planes[0][i] = float32(0.21263900587151036*float64(planes[0][i]) + 0.71516867876775593*float64(planes[1][i]) + 0.07219231536073371*float64(planes[2][i]))
-		}
+		mergeLinearGrayPlanes(planes[0], planes[1], planes[2])
 		return
 	}
 	if ce.WantICC {
 		return
 	}
 	if m, need := linearSRGBToTargetMatrix(ce); need {
-		n := len(planes[0])
-		for i := range n {
-			r, g, b := mat3Vec(m, float64(planes[0][i]), float64(planes[1][i]), float64(planes[2][i]))
-			planes[0][i] = float32(r)
-			planes[1][i] = float32(g)
-			planes[2][i] = float32(b)
-		}
+		applyMat3Planes(planes[0], planes[1], planes[2], m)
 	}
 }
 
@@ -4251,10 +4087,7 @@ func convertOutputColorSpace(
 		}
 		if m, need := linearSRGBToTargetMatrix(srcForMat); need {
 			if invM, ok := mat3Inv(m); ok {
-				for i := range n {
-					sr, sg, sb := mat3Vec(invM, float64(r[i]), float64(g[i]), float64(b[i]))
-					r[i], g[i], b[i] = float32(sr), float32(sg), float32(sb)
-				}
+				applyMat3Planes(r[:n], g[:n], b[:n], invM)
 			}
 		}
 	}
@@ -4339,27 +4172,19 @@ func convertOutputColorSpace(
 	needGamutMap := false
 	if targetCE.ColorSpace == ColorSpaceGray {
 		outNumColor = 1
-		for i := range n {
-			r[i] = float32(0.21263900587151036*float64(r[i]) + 0.71516867876775593*float64(g[i]) + 0.07219231536073371*float64(b[i]))
-		}
+		mergeLinearGrayPlanes(r[:n], g[:n], b[:n])
 	} else {
 		gOut, bOut = g, b
 		if targetCE.WantICC {
 			if dstMTRC != nil && !dstMTRC.isGray {
 				if invM, ok := mat3Inv(dstMTRC.iccToSRGB); ok {
-					for i := range n {
-						tr, tg, tb := mat3Vec(invM, float64(r[i]), float64(g[i]), float64(b[i]))
-						r[i], g[i], b[i] = float32(tr), float32(tg), float32(tb)
-					}
+					applyMat3Planes(r[:n], g[:n], b[:n], invM)
 				}
 			}
 		} else {
 			tmCE = targetCE
 			if m, need := linearSRGBToTargetMatrix(targetCE); need {
-				for i := range n {
-					tr, tg, tb := mat3Vec(m, float64(r[i]), float64(g[i]), float64(b[i]))
-					r[i], g[i], b[i] = float32(tr), float32(tg), float32(tb)
-				}
+				applyMat3Planes(r[:n], g[:n], b[:n], m)
 			}
 			if (srcWideGamutICC && targetCE.Primaries == PrimariesSRGB) || (!srcCE.WantICC && srcCE.Primaries != targetCE.Primaries && (targetCE.Primaries == PrimariesSRGB || (srcCE.Primaries == PrimariesBT2100 && targetCE.Primaries == PrimariesP3))) {
 				needGamutMap = true
@@ -4615,4 +4440,209 @@ func applyOrientationPlanePooled(src []float32, w, h int, ori Orientation) ([]fl
 	applyOrientationStrip(src, dst, w, h, dstW, 0, h/nw, ori)
 	wg.Wait()
 	return dst, dstW, dstH, buf
+}
+
+// toLinear 按ICC曲线执行电光转换将非线性样本映射为线性光值
+// 入参: x 非线性输入样本值
+// 返回: float64 线性光样本值
+func (c *iccCurve) toLinear(x float64) float64 {
+	switch c.kind {
+	case 0:
+		return x
+	case 1:
+		if x < 0 {
+			return -math.Pow(-x, c.gamma)
+		}
+		return math.Pow(x, c.gamma)
+	case 2:
+		n := len(c.lut)
+		if !(x > 0) {
+			return c.lut[0]
+		}
+		if x >= 1 {
+			return c.lut[n-1]
+		}
+		pos := x * float64(n-1)
+		idx := min(int(pos), n-2)
+		frac := pos - float64(idx)
+		return c.lut[idx]*(1.0-frac) + c.lut[idx+1]*frac
+	case 3:
+		g, a, b, cc, d, e, f := c.params[0], c.params[1], c.params[2], c.params[3], c.params[4], c.params[5], c.params[6]
+		switch c.funcType {
+		case 0:
+			if x < 0 {
+				return -math.Pow(-x, g)
+			}
+			return math.Pow(x, g)
+		case 1:
+			v := a*x + b
+			if v <= 0 {
+				return 0
+			}
+			return math.Pow(v, g)
+		case 2:
+			v := a*x + b
+			if v <= 0 {
+				return cc
+			}
+			return math.Pow(v, g) + cc
+		case 3:
+			if x < 0 && (d > 0 || (d == 0 && b == 0)) {
+				return -c.toLinear(-x)
+			}
+			if x < d {
+				return cc * x
+			}
+			v := a*x + b
+			if v <= 0 {
+				return 0
+			}
+			return math.Pow(v, g)
+		case 4:
+			if x < d {
+				return cc*x + f
+			}
+			v := a*x + b
+			if v <= 0 {
+				return e
+			}
+			return math.Pow(v, g) + e
+		}
+	}
+	return x
+}
+
+// fromLinear 按ICC曲线执行逆电光转换将线性光值映射为非线性编码值
+// 入参: y 线性光样本值
+// 返回: float64 非线性编码样本值
+func (c *iccCurve) fromLinear(y float64) float64 {
+	switch c.kind {
+	case 0:
+		return y
+	case 1:
+		invG := 1.0 / c.gamma
+		if y < 0 {
+			return -math.Pow(-y, invG)
+		}
+		return math.Pow(y, invG)
+	case 2:
+		n := len(c.lut)
+		if c.lut[0] > c.lut[n-1] {
+			if y >= c.lut[0] {
+				return 0
+			}
+			if y <= c.lut[n-1] {
+				return 1
+			}
+			lo, hi := 0, n-1
+			for lo+1 < hi {
+				mid := (lo + hi) >> 1
+				if c.lut[mid] >= y {
+					lo = mid
+				} else {
+					hi = mid
+				}
+			}
+			span := c.lut[lo] - c.lut[hi]
+			frac := 0.0
+			if span > 1e-12 {
+				frac = (c.lut[lo] - y) / span
+			}
+			return (float64(lo) + frac) / float64(n-1)
+		}
+		if y <= c.lut[0] {
+			return 0
+		}
+		if y >= c.lut[n-1] {
+			return 1
+		}
+		lo, hi := 0, n-1
+		for lo+1 < hi {
+			mid := (lo + hi) >> 1
+			if c.lut[mid] <= y {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		span := c.lut[hi] - c.lut[lo]
+		frac := 0.0
+		if span > 1e-12 {
+			frac = (y - c.lut[lo]) / span
+		}
+		return (float64(lo) + frac) / float64(n-1)
+	case 3:
+		g, a, b, cc, d, e, f := c.params[0], c.params[1], c.params[2], c.params[3], c.params[4], c.params[5], c.params[6]
+		invG := 1.0 / g
+		switch c.funcType {
+		case 0:
+			if y < 0 {
+				return -math.Pow(-y, invG)
+			}
+			return math.Pow(y, invG)
+		case 1:
+			if a == 0 {
+				return 0
+			}
+			if y <= 0 {
+				return max(0.0, -b/a)
+			}
+			return max(0.0, (math.Pow(y, invG)-b)/a)
+		case 2:
+			if a == 0 {
+				return 0
+			}
+			if y <= cc {
+				return max(0.0, -b/a)
+			}
+			return max(0.0, (math.Pow(y-cc, invG)-b)/a)
+		case 3:
+			if y < 0 && ((d > 0 && cc > 0) || (d == 0 && b == 0)) {
+				return -c.fromLinear(-y)
+			}
+			yd := cc * d
+			if (cc > 0 && y < yd) || (cc < 0 && y > yd) {
+				return y / cc
+			}
+			if cc == 0 && y <= 0 {
+				return max(0.0, d)
+			}
+			if a == 0 {
+				return d
+			}
+			if y <= 0 {
+				return max(d, -b/a)
+			}
+			x := (math.Pow(y, invG) - b) / a
+			if a > 0 && x < d {
+				return d
+			}
+			return x
+		case 4:
+			yd := cc*d + f
+			asc := cc > 0 || (cc == 0 && a >= 0)
+			if (asc && y < yd) || (!asc && y > yd) {
+				if math.Abs(cc) > 1e-12 {
+					return (y - f) / cc
+				}
+				return d
+			}
+			if a == 0 {
+				return d
+			}
+			v := y - e
+			if v <= 0 {
+				if a > 0 {
+					return max(d, -b/a)
+				}
+				return d
+			}
+			x := (math.Pow(v, invG) - b) / a
+			if a > 0 && x < d {
+				return d
+			}
+			return x
+		}
+	}
+	return y
 }

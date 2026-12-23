@@ -1266,7 +1266,7 @@ func buildPrevRefPlans(mi *modularImage, chIdx int, nodes []maNode) []prevRefPla
 // 返回: error 熵解码错误
 func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w, h int, ln maNode) error {
 	var fr entropyFastReader
-	if err := fr.init(ed, br); err != nil {
+	if err := fr.initWithHint(ed, br, w*h); err != nil {
 		return err
 	}
 	defer fr.sync()
@@ -1329,12 +1329,23 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 			}
 			fr.state, fr.buf, fr.bits = state, buf, nbits
 		case 1:
-			for i := range n {
+			var batch [64]uint32
+			for i := 0; i < n; {
+				if fr.lzNumToCopy >= 8 {
+					cnt := fr.copyLZ77Batch(batch[:min(len(batch), n-i)])
+					dst := data[i : i+cnt]
+					for k := range cnt {
+						dst[k] = int32(int64(unpackSigned(batch[k]))*mul + off)
+					}
+					i += cnt
+					continue
+				}
 				u, err := fr.readUintANSLZ(ctx)
 				if err != nil {
 					return err
 				}
 				data[i] = int32(int64(unpackSigned(u))*mul + off)
+				i++
 			}
 		case 2:
 			cl := fr.clusters[ctx]
@@ -1389,12 +1400,23 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 			}
 			fr.buf, fr.bits = buf, nbits
 		default:
-			for i := range n {
+			var batch [64]uint32
+			for i := 0; i < n; {
+				if fr.lzNumToCopy >= 8 {
+					cnt := fr.copyLZ77Batch(batch[:min(len(batch), n-i)])
+					dst := data[i : i+cnt]
+					for k := range cnt {
+						dst[k] = int32(int64(unpackSigned(batch[k]))*mul + off)
+					}
+					i += cnt
+					continue
+				}
 				u, err := fr.readUintPrefixLZ(ctx)
 				if err != nil {
 					return err
 				}
 				data[i] = int32(int64(unpackSigned(u))*mul + off)
+				i++
 			}
 		}
 		return nil
@@ -1409,6 +1431,8 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 		readU = fr.readUintPrefixLZ
 	}
 	if pred == 1 {
+		var batch [64]uint32
+		hasLZ := (mode & 1) != 0
 		for y := range h {
 			rowOff := y * w
 			curRow := data[rowOff : rowOff+w]
@@ -1416,7 +1440,18 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 			if y > 0 {
 				wv = int64(data[rowOff-w])
 			}
-			for x := range w {
+			for x := 0; x < w; {
+				if hasLZ && fr.lzNumToCopy >= 8 {
+					cnt := fr.copyLZ77Batch(batch[:min(len(batch), w-x)])
+					dst := curRow[x : x+cnt]
+					for k := range cnt {
+						v := int32(int64(unpackSigned(batch[k]))*mul + off + wv)
+						dst[k] = v
+						wv = int64(v)
+					}
+					x += cnt
+					continue
+				}
 				u, err := readU(ctx)
 				if err != nil {
 					return err
@@ -1424,6 +1459,7 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 				v := int32(int64(unpackSigned(u))*mul + off + wv)
 				curRow[x] = v
 				wv = int64(v)
+				x++
 			}
 		}
 		return nil
@@ -2797,7 +2833,7 @@ func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTr
 		defer putWPState(wst)
 	}
 	var fr entropyFastReader
-	if err := fr.init(ed, br); err != nil {
+	if err := fr.initWithHint(ed, br, w*h); err != nil {
 		return err
 	}
 	defer fr.sync()
@@ -2999,6 +3035,19 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 			return formatErr("modular", "use_global_tree without global tree")
 		}
 		ed := tree.ed.cloneForStream(maxW)
+		defer ed.releaseWindow()
+		if ed.lz77.enabled {
+			var totalSyms uint64
+			for _, i := range toDecode {
+				ch := &mi.channels[i]
+				totalSyms += uint64(ch.w) * uint64(ch.h)
+			}
+			if totalSyms > uint64(lz77WinSize) {
+				ed.ensureLZ77Capacity(lz77WinSize)
+			} else if totalSyms > 0 {
+				ed.ensureLZ77Capacity(int(totalSyms))
+			}
+		}
 		localTree := &maTree{
 			nodes:             tree.nodes,
 			ed:                ed,
@@ -4304,34 +4353,6 @@ func floatToModularInt(v float32, bd BitDepth) int32 {
 		}
 	}
 	return int32((sign << (bps - 1)) | (uint32(e) << mantBits) | m)
-}
-
-// rctForwardPixel 按指定类型与通道置换索引对单个像素三通道执行可逆颜色正变换
-// 入参: r 首个通道值, g 第二通道值, b 第三通道值, typ RCT子类型（0至6）, i0 首置换索引, i1 次置换索引, i2 末置换索引
-// 返回: int64 变换后的第0分量, int64 变换后的第1分量, int64 变换后的第2分量
-func rctForwardPixel(r, g, b int64, typ, i0, i1, i2 int) (int64, int64, int64) {
-	v := [3]int64{r, g, b}
-	d, e, f := v[i0], v[i1], v[i2]
-	if typ == 6 {
-		bv := d - f
-		tmp := f + (bv >> 1)
-		c := e - tmp
-		a := tmp + (c >> 1)
-		return a, bv, c
-	}
-	c := f
-	if typ&1 != 0 {
-		c = f - d
-	}
-	bv := e
-	switch typ >> 1 {
-	case 1:
-		bv = e - d
-	case 2:
-		avg := (d + f) >> 1
-		bv = e - avg
-	}
-	return d, bv, c
 }
 
 // forwardRCT 对三通道执行指定编号的JXL可逆颜色正变换（0至41）
@@ -6040,13 +6061,6 @@ func collectModularTokensInto(mi *modularImage, numCh int, nodes []maNode, strea
 		}
 	}
 	return tokens, maxW
-}
-
-// collectModularTokens 使用给定MA决策树对前numCh个通道执行逐像素预测与量化并收集有序熵令牌，支持Property16及以上跨通道属性
-// 入参: mi 待编码的Modular图像, numCh 需编码的通道数, nodes 层序MA决策树节点列表, streamIdx 当前子流索引
-// 返回: []entropyToken 收集得到的熵令牌切片, uint32 参与编码通道的最大宽度
-func collectModularTokens(mi *modularImage, numCh int, nodes []maNode, streamIdx int) ([]entropyToken, uint32) {
-	return collectModularTokensInto(mi, numCh, nodes, streamIdx, nil, 0)
 }
 
 // writeModularTransform 将单个RCT、Palette或Squeeze变换头按JXL语法写入位写入器

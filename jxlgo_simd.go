@@ -26,10 +26,11 @@ var (
 		{2, 4}, {4, 4}, {4, -4}, {2, -4},
 		{3, -8}, {3, 8}, {5, 0}, {1, 0},
 	}
-	idctSIMDConstF64 = buildIDCTConstF64()
-	idctSIMDConstF32 = buildIDCTConstF32(&idctSIMDConstF64)
-	fdctSIMDConstF64 = buildFDCTConstF64(&idctSIMDConstF64)
-	ycbcrSIMDConsts  = [5]float32{
+	idctSIMDConstF64      = buildIDCTConstF64()
+	idctSIMDConstF32      = buildIDCTConstF32(&idctSIMDConstF64)
+	idctSIMDConstLargeF32 = buildIDCTLeeLargeConstF32()
+	fdctSIMDConstF64      = buildFDCTConstF64(&idctSIMDConstF64)
+	ycbcrSIMDConsts       = [5]float32{
 		float32(128.0 / 255.0),
 		float32(1.402),
 		float32(0.34413628620102214),
@@ -103,7 +104,12 @@ var (
 		invScaledXYBMulY,
 		invScaledXYBMulB,
 	}
-	upsample2xConsts = [2]float32{0.25, 0.75}
+	upsample2xConsts     = [2]float32{0.25, 0.75}
+	linearGraySIMDConsts = [3]float64{
+		0.21263900587151036,
+		0.71516867876775593,
+		0.07219231536073371,
+	}
 )
 
 // gaborishRowArgs 封装Gaborish单行SIMD计算所需的行指针、长度与卷积权重
@@ -433,6 +439,109 @@ type horizISqueezeRowsArgs struct {
 	ro *int32
 	w1 int64
 	w2 int64
+}
+
+// idctLeeLargeConstF32 保存64、128与256点单精度Lee分解IDCT所需的静态余弦倒数常量表
+type idctLeeLargeConstF32 struct {
+	sec64    [32]float32
+	s2Sec64  [32]float32
+	sec128   [64]float32
+	s2Sec128 [64]float32
+	sec256   [128]float32
+	s2Sec256 [128]float32
+}
+
+// idctLeeSplitF32Args 封装单精度大尺寸IDCT的Lee偶奇行分解SIMD参数
+type idctLeeSplitF32Args struct {
+	src  *float32
+	ev   *float32
+	od   *float32
+	half int64
+	cols int64
+}
+
+// idctLeeMergeF32Args 封装单精度大尺寸IDCT的Lee蝶形合并SIMD参数
+type idctLeeMergeF32Args struct {
+	ev   *float32
+	od   *float32
+	dst  *float32
+	sec  *float32
+	half int64
+	cols int64
+}
+
+// upsample5x5RowArgs 封装5x5非可分离上采样内区单源行SIMD卷积参数
+type upsample5x5RowArgs struct {
+	rows      [5]*float32
+	dst       *float32
+	kern      *float32
+	dstStride int64
+	nSrc      int64
+	factor    int64
+	dstRows   int64
+}
+
+// mat3RowArgs 封装三通道浮点平面3x3广色域双精度矩阵乘SIMD参数
+type mat3RowArgs struct {
+	r   *float32
+	g   *float32
+	b   *float32
+	n   int64
+	mat [9]float64
+}
+
+// mergeLinearGrayArgs 封装线性RGB三通道双精度加权合并为单通道灰度的SIMD参数
+type mergeLinearGrayArgs struct {
+	r *float32
+	g *float32
+	b *float32
+	n int64
+}
+
+// epfSADHV1ChArgs 封装EPF Step1单通道单行水平与垂直加权SAD计算参数
+type epfSADHV1ChArgs struct {
+	pM   *float32
+	pC   *float32
+	h    *float32
+	v    *float32
+	n    int64
+	sSum float32
+}
+
+// epfStep0Row1ChArgs 封装EPF Step0单通道单行12邻域滤波参数
+type epfStep0Row1ChArgs struct {
+	p       [7]*float32
+	inv     *float32
+	o       *float32
+	offsets *[12][2]int64
+	n       int64
+}
+
+// epfStep1Row1ChArgs 封装EPF Step1单通道单行基于预计算H/V的滤波参数
+type epfStep1Row1ChArgs struct {
+	pM  *float32
+	pC  *float32
+	pP  *float32
+	hM  *float32
+	hC  *float32
+	hP  *float32
+	vM  *float32
+	vC  *float32
+	vP1 *float32
+	vP2 *float32
+	inv *float32
+	o   *float32
+	n   int64
+}
+
+// epfStep2Row1ChArgs 封装EPF Step2单通道单行4邻域滤波参数
+type epfStep2Row1ChArgs struct {
+	pM  *float32
+	pC  *float32
+	pP  *float32
+	inv *float32
+	o   *float32
+	n   int64
 }
 
 // buildIDCTConstF64 静态构建双精度SIMD IDCT旋转与Lee余弦倒数常量表
@@ -2043,5 +2152,350 @@ func vertISqueezeRowGo(args *vertISqueezeRowArgs) {
 		first := avg + diff/2
 		ro0[x] = int32(first)
 		ro1[x] = int32(first - diff)
+	}
+}
+
+// buildIDCTLeeLargeConstF32 静态构建64、128与256点单精度Lee分解IDCT旋转常量表
+// 返回: idctLeeLargeConstF32 填充完成的大尺寸单精度常量表结构
+func buildIDCTLeeLargeConstF32() idctLeeLargeConstF32 {
+	var c idctLeeLargeConstF32
+	for k := range 32 {
+		v := 0.5 / math.Cos(math.Pi*(float64(k)+0.5)/64.0)
+		c.sec64[k] = float32(v)
+		c.s2Sec64[k] = float32(math.Sqrt2 * v)
+	}
+	for k := range 64 {
+		v := 0.5 / math.Cos(math.Pi*(float64(k)+0.5)/128.0)
+		c.sec128[k] = float32(v)
+		c.s2Sec128[k] = float32(math.Sqrt2 * v)
+	}
+	for k := range 128 {
+		v := 0.5 / math.Cos(math.Pi*(float64(k)+0.5)/256.0)
+		c.sec256[k] = float32(v)
+		c.s2Sec256[k] = float32(math.Sqrt2 * v)
+	}
+	return c
+}
+
+// idctLeeSplitF32Go 纯Go参考实现，对单精度2*half行矩阵按列执行Lee偶奇行分解
+// 入参: args 源矩阵指针、偶奇目标指针、半行数与列数参数结构体
+func idctLeeSplitF32Go(args *idctLeeSplitF32Args) {
+	half := int(args.half)
+	cols := int(args.cols)
+	if half <= 0 || cols <= 0 {
+		return
+	}
+	src := unsafe.Slice(args.src, 2*half*cols)
+	ev := unsafe.Slice(args.ev, half*cols)
+	od := unsafe.Slice(args.od, half*cols)
+	copy(ev[:cols], src[:cols])
+	copy(od[:cols], src[cols:2*cols])
+	for r := 1; r < half; r++ {
+		copy(ev[r*cols:(r+1)*cols], src[2*r*cols:(2*r+1)*cols])
+		sPrev := src[(2*r-1)*cols : 2*r*cols]
+		sNext := src[(2*r+1)*cols : (2*r+2)*cols]
+		dRow := od[r*cols : (r+1)*cols]
+		_ = sPrev[cols-1]
+		_ = sNext[cols-1]
+		_ = dRow[cols-1]
+		for c := range cols {
+			dRow[c] = sPrev[c] + sNext[c]
+		}
+	}
+}
+
+// idctLeeMergeF32Go 纯Go参考实现，对单精度偶奇半矩阵按列执行Lee蝶形合并
+// 入参: args 偶奇输入指针、目标矩阵指针、余弦倒数表、半行数与列数参数结构体
+func idctLeeMergeF32Go(args *idctLeeMergeF32Args) {
+	half := int(args.half)
+	cols := int(args.cols)
+	if half <= 0 || cols <= 0 {
+		return
+	}
+	ev := unsafe.Slice(args.ev, half*cols)
+	od := unsafe.Slice(args.od, half*cols)
+	dst := unsafe.Slice(args.dst, 2*half*cols)
+	sec := unsafe.Slice(args.sec, half)
+	for r := range half {
+		s := sec[r]
+		eRow := ev[r*cols : (r+1)*cols]
+		oRow := od[r*cols : (r+1)*cols]
+		dTop := dst[r*cols : (r+1)*cols]
+		dBot := dst[(2*half-1-r)*cols : (2*half-r)*cols]
+		_ = eRow[cols-1]
+		_ = oRow[cols-1]
+		_ = dTop[cols-1]
+		_ = dBot[cols-1]
+		for c := range cols {
+			u := eRow[c]
+			v := oRow[c] * s
+			dTop[c] = u + v
+			dBot[c] = u - v
+		}
+	}
+}
+
+// upsample5x5RowGo 纯Go参考实现，对单源行内区连续源像素执行5x5单精度非可分离卷积与局部极值钳位
+// 入参: args 5源行内区指针、目标指针、展平核表、目标字节跨度、源像素数、上采样倍率与输出行数参数结构体
+func upsample5x5RowGo(args *upsample5x5RowArgs) {
+	nSrc := int(args.nSrc)
+	k := int(args.factor)
+	dstRows := int(args.dstRows)
+	if nSrc <= 0 || dstRows <= 0 || (k != 2 && k != 4 && k != 8) {
+		return
+	}
+	dstStride := int(args.dstStride >> 2)
+	var sRows [5][]float32
+	for dy := range 5 {
+		base := unsafe.Add(unsafe.Pointer(args.rows[dy]), -8)
+		sRows[dy] = unsafe.Slice((*float32)(base), nSrc+4)
+	}
+	kern := unsafe.Slice(args.kern, dstRows*25*k)
+	dst := unsafe.Slice(args.dst, (dstRows-1)*dstStride+nSrc*k)
+	var win [25]float32
+	for i := range nSrc {
+		minV := sRows[0][i]
+		maxV := minV
+		for dy := range 5 {
+			r := sRows[dy][i : i+5]
+			base := dy * 5
+			for dx := range 5 {
+				v := r[dx]
+				win[base+dx] = v
+				if v < minV {
+					minV = v
+				}
+				if v > maxV {
+					maxV = v
+				}
+			}
+		}
+		baseX := i * k
+		for ky := range dstRows {
+			kRow := kern[ky*25*k:]
+			dRow := dst[ky*dstStride+baseX:]
+			for kx := range k {
+				var sum float32
+				for m := range 25 {
+					sum += win[m] * kRow[m*k+kx]
+				}
+				if sum < minV {
+					sum = minV
+				} else if sum > maxV {
+					sum = maxV
+				}
+				dRow[kx] = sum
+			}
+		}
+	}
+}
+
+// applyMat3RowGo 纯Go参考实现，以双精度计算就地对三通道浮点切片执行3x3矩阵乘
+// 入参: args 三通道切片指针、像素数与3x3双精度矩阵参数结构体
+func applyMat3RowGo(args *mat3RowArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	r := unsafe.Slice(args.r, n)
+	g := unsafe.Slice(args.g, n)
+	b := unsafe.Slice(args.b, n)
+	m := args.mat
+	_ = r[n-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	for i := range n {
+		rv := float64(r[i])
+		gv := float64(g[i])
+		bv := float64(b[i])
+		r[i] = float32(m[0]*rv + m[1]*gv + m[2]*bv)
+		g[i] = float32(m[3]*rv + m[4]*gv + m[5]*bv)
+		b[i] = float32(m[6]*rv + m[7]*gv + m[8]*bv)
+	}
+}
+
+// mergeLinearGrayRowGo 纯Go参考实现，以双精度加权将线性RGB三通道就地合并至首通道灰度
+// 入参: args 三通道切片指针与像素数参数结构体
+func mergeLinearGrayRowGo(args *mergeLinearGrayArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	r := unsafe.Slice(args.r, n)
+	g := unsafe.Slice(args.g, n)
+	b := unsafe.Slice(args.b, n)
+	_ = r[n-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	for i := range n {
+		r[i] = float32(linearGraySIMDConsts[0]*float64(r[i]) + linearGraySIMDConsts[1]*float64(g[i]) + linearGraySIMDConsts[2]*float64(b[i]))
+	}
+}
+
+// epfSADHorizVert1ChGo 纯Go参考实现，计算单通道单行水平与垂直相邻加权SAD
+// 入参: args 源行指针、目标H/V行指针、长度与单通道总权重参数结构体
+func epfSADHorizVert1ChGo(args *epfSADHV1ChArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	pC := unsafe.Slice((*float32)(unsafe.Add(unsafe.Pointer(args.pC), -4)), n+1)
+	h := unsafe.Slice(args.h, n)
+	sSum := args.sSum
+	_ = pC[n]
+	_ = h[n-1]
+	if args.v == nil {
+		for x := range n {
+			h[x] = absf32(pC[x+1]-pC[x]) * sSum
+		}
+		return
+	}
+	pM := unsafe.Slice(args.pM, n)
+	v := unsafe.Slice(args.v, n)
+	_ = pM[n-1]
+	_ = v[n-1]
+	for x := range n {
+		c := pC[x+1]
+		h[x] = absf32(c-pC[x]) * sSum
+		v[x] = absf32(c-pM[x]) * sSum
+	}
+}
+
+// epfStep0Row1ChGo 纯Go参考实现，执行单通道EPF Step0单行12邻域5点十字SAD滤波
+// 入参: args 7行源指针表、逆强度表、输出行指针、邻域偏移表与像素数参数结构体
+func epfStep0Row1ChGo(args *epfStep0Row1ChArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	var rows [7][]float32
+	for k := range 7 {
+		rows[k] = unsafe.Slice((*float32)(unsafe.Add(unsafe.Pointer(args.p[k]), -12)), n+6)
+	}
+	inv := unsafe.Slice(args.inv, n)
+	dst := unsafe.Slice(args.o, n)
+	rM, rC, rP := rows[2], rows[3], rows[4]
+	_ = inv[n-1]
+	_ = dst[n-1]
+	for x := range n {
+		iv := inv[x]
+		i := x + 3
+		ac := rC[i]
+		if !(iv < float32(math.MaxFloat32)) {
+			dst[x] = ac
+			continue
+		}
+		al, ar, au, ad := rC[i-1], rC[i+1], rM[i], rP[i]
+		sumW := float32(1.0)
+		sum0 := ac
+		for k := range 12 {
+			ry := int(args.offsets[k][0])
+			dx := int(args.offsets[k][1] >> 2)
+			j := i + dx
+			rr := rows[ry]
+			d0 := ((absf32(ac-rr[j]) + absf32(al-rr[j-1])) + (absf32(ar-rr[j+1]) + absf32(au-rows[ry-1][j]))) + absf32(ad-rows[ry+1][j])
+			if wt := 1.0 - d0*iv; wt > 0 {
+				sumW += wt
+				sum0 += rr[j] * wt
+			}
+		}
+		dst[x] = sum0 / sumW
+	}
+}
+
+// epfStep1Row1ChGo 纯Go参考实现，基于预计算水平与垂直加权SAD执行单通道EPF Step1单行滤波
+// 入参: args 源行指针、H/V行指针、逆强度表、输出行指针与像素数参数结构体
+func epfStep1Row1ChGo(args *epfStep1Row1ChArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	pM := unsafe.Slice(args.pM, n)
+	pC := unsafe.Slice((*float32)(unsafe.Add(unsafe.Pointer(args.pC), -4)), n+2)
+	pP := unsafe.Slice(args.pP, n)
+	hM := unsafe.Slice(args.hM, n+1)
+	hC := unsafe.Slice((*float32)(unsafe.Add(unsafe.Pointer(args.hC), -4)), n+3)
+	hP := unsafe.Slice(args.hP, n+1)
+	vM := unsafe.Slice(args.vM, n)
+	vC := unsafe.Slice((*float32)(unsafe.Add(unsafe.Pointer(args.vC), -4)), n+2)
+	vP1 := unsafe.Slice((*float32)(unsafe.Add(unsafe.Pointer(args.vP1), -4)), n+2)
+	vP2 := unsafe.Slice(args.vP2, n)
+	inv := unsafe.Slice(args.inv, n)
+	dst := unsafe.Slice(args.o, n)
+	_ = inv[n-1]
+	_ = dst[n-1]
+	for x := range n {
+		iv := inv[x]
+		a0 := pC[x+1]
+		if !(iv < float32(math.MaxFloat32)) {
+			dst[x] = a0
+			continue
+		}
+		sumW := float32(1.0)
+		sum0 := a0
+		dL := ((hC[x+1] + hC[x]) + hC[x+2]) + (hM[x] + hP[x])
+		if wt := 1.0 - dL*iv; wt > 0 {
+			sumW += wt
+			sum0 += pC[x] * wt
+		}
+		dR := ((hC[x+2] + hC[x+1]) + hC[x+3]) + (hM[x+1] + hP[x+1])
+		if wt := 1.0 - dR*iv; wt > 0 {
+			sumW += wt
+			sum0 += pC[x+2] * wt
+		}
+		dU := ((vC[x+1] + vC[x]) + vC[x+2]) + (vM[x] + vP1[x+1])
+		if wt := 1.0 - dU*iv; wt > 0 {
+			sumW += wt
+			sum0 += pM[x] * wt
+		}
+		dD := ((vP1[x+1] + vP1[x]) + vP1[x+2]) + (vC[x+1] + vP2[x])
+		if wt := 1.0 - dD*iv; wt > 0 {
+			sumW += wt
+			sum0 += pP[x] * wt
+		}
+		dst[x] = sum0 / sumW
+	}
+}
+
+// epfStep2Row1ChGo 纯Go参考实现，执行单通道EPF Step2单行4点单点SAD滤波
+// 入参: args 源行指针、逆强度表、输出行指针与像素数参数结构体
+func epfStep2Row1ChGo(args *epfStep2Row1ChArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	pM := unsafe.Slice(args.pM, n)
+	pC := unsafe.Slice((*float32)(unsafe.Add(unsafe.Pointer(args.pC), -4)), n+2)
+	pP := unsafe.Slice(args.pP, n)
+	inv := unsafe.Slice(args.inv, n)
+	dst := unsafe.Slice(args.o, n)
+	_ = inv[n-1]
+	_ = dst[n-1]
+	for x := range n {
+		iv := inv[x]
+		a0 := pC[x+1]
+		if !(iv < float32(math.MaxFloat32)) {
+			dst[x] = a0
+			continue
+		}
+		sumW := float32(1.0)
+		sum0 := a0
+		if wt := 1.0 - absf32(a0-pC[x])*iv; wt > 0 {
+			sumW += wt
+			sum0 += pC[x] * wt
+		}
+		if wt := 1.0 - absf32(a0-pC[x+2])*iv; wt > 0 {
+			sumW += wt
+			sum0 += pC[x+2] * wt
+		}
+		if wt := 1.0 - absf32(a0-pM[x])*iv; wt > 0 {
+			sumW += wt
+			sum0 += pM[x] * wt
+		}
+		if wt := 1.0 - absf32(a0-pP[x])*iv; wt > 0 {
+			sumW += wt
+			sum0 += pP[x] * wt
+		}
+		dst[x] = sum0 / sumW
 	}
 }

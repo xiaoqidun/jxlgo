@@ -164,10 +164,8 @@ var (
 	}
 )
 
-// dctCosTableOnce、dctCosTableCache、leeInv2CosOnce、leeInv2CosCache与leeS2Inv2CosCache按长度指数细粒度懒初始化并缓存一维DCT余弦核与Lee蝶形旋转因子表
+// leeInv2CosOnce、leeInv2CosCache与leeS2Inv2CosCache按长度指数细粒度懒初始化并缓存Lee蝶形旋转因子表
 var (
-	dctCosTableOnce   [9]sync.Once
-	dctCosTableCache  [9][]float64
 	leeInv2CosOnce    [9]sync.Once
 	leeInv2CosCache   [9][]float64
 	leeS2Inv2CosCache [9][]float64
@@ -276,24 +274,6 @@ func naturalCoeffOrder(id int) []uint32 {
 		naturalCoeffOrderCache[id] = out
 	})
 	return naturalCoeffOrderCache[id]
-}
-
-// getDCTCosTable 按2的幂指数懒初始化并返回对应长度的一维DCT余弦核查找表
-// 入参: p 变换长度对应的二进制指数（0至8）
-// 返回: []float64 行主序余弦核查找表
-func getDCTCosTable(p int) []float64 {
-	dctCosTableOnce[p].Do(func() {
-		n := 1 << p
-		t := make([]float64, n*n)
-		invN := 1.0 / float64(n)
-		for k := range n {
-			for i := range n {
-				t[k*n+i] = math.Cos(math.Pi * float64(k) * (float64(i) + 0.5) * invN)
-			}
-		}
-		dctCosTableCache[p] = t
-	})
-	return dctCosTableCache[p]
 }
 
 // getLeeInv2Cos 按2的幂指数懒初始化并返回Lee分治DCT/IDCT使用的预计算1/(2*cos)与sqrt2/(2*cos)旋转因子表
@@ -948,55 +928,6 @@ func columnIDCTTranspose(src, dst []float64, rows, cols int) {
 	}
 }
 
-// idct2D8x8 执行特化展开的8x8二维逆向IDCT变换，消除转置缓冲拷贝并跳过稀疏零列
-// 入参: coeffs 长度为64的输入二维频率系数切片, out 长度为64的输出空间样本切片
-func idct2D8x8(coeffs, out []float64) {
-	var tmp [64]float64
-	var col [8]float64
-	for c := range 8 {
-		x0 := coeffs[c]
-		x1 := coeffs[8+c]
-		x2 := coeffs[16+c]
-		x3 := coeffs[24+c]
-		x4 := coeffs[32+c]
-		x5 := coeffs[40+c]
-		x6 := coeffs[48+c]
-		x7 := coeffs[56+c]
-		dRow := tmp[c*8 : c*8+8]
-		if x1 == 0 && x2 == 0 && x3 == 0 && x4 == 0 && x5 == 0 && x6 == 0 && x7 == 0 {
-			dRow[0], dRow[1], dRow[2], dRow[3], dRow[4], dRow[5], dRow[6], dRow[7] = x0, x0, x0, x0, x0, x0, x0, x0
-			continue
-		}
-		col[0], col[1], col[2], col[3], col[4], col[5], col[6], col[7] = x0, x1, x2, x3, x4, x5, x6, x7
-		idct1D8(col[:], dRow)
-	}
-	var outCol [8]float64
-	for c := range 8 {
-		x0 := tmp[c]
-		x1 := tmp[8+c]
-		x2 := tmp[16+c]
-		x3 := tmp[24+c]
-		x4 := tmp[32+c]
-		x5 := tmp[40+c]
-		x6 := tmp[48+c]
-		x7 := tmp[56+c]
-		if x1 == 0 && x2 == 0 && x3 == 0 && x4 == 0 && x5 == 0 && x6 == 0 && x7 == 0 {
-			out[c], out[8+c], out[16+c], out[24+c], out[32+c], out[40+c], out[48+c], out[56+c] = x0, x0, x0, x0, x0, x0, x0, x0
-			continue
-		}
-		col[0], col[1], col[2], col[3], col[4], col[5], col[6], col[7] = x0, x1, x2, x3, x4, x5, x6, x7
-		idct1D8(col[:], outCol[:])
-		out[c] = outCol[0]
-		out[8+c] = outCol[1]
-		out[16+c] = outCol[2]
-		out[24+c] = outCol[3]
-		out[32+c] = outCol[4]
-		out[40+c] = outCol[5]
-		out[48+c] = outCol[6]
-		out[56+c] = outCol[7]
-	}
-}
-
 // dct2DInto 按JXL约定方向对二维样本块执行可分离二维正向DCT变换并写入目标切片
 // 入参: samples 行主序输入样本块, out 输出系数切片, rows 块行数, cols 块列数, scratch 可选复用的临时工作缓冲
 func dct2DInto(samples, out []float64, rows, cols int, scratch []float64) {
@@ -1266,22 +1197,95 @@ func transposeRectF32(src, dst []float32, rows, cols int) {
 	}
 }
 
-// idctColDispatchF32 按1D变换长度分发至对应4、8、16或32点单精度SIMD列IDCT内核
-// 入参: n 1D列变换点数, args 列变换参数结构体指针
-func idctColDispatchF32(n int, args *idctColF32Args) {
+// idctCol64F32 基于32点单精度SIMD列IDCT与一级Lee分解执行64行逐列IDCT
+// 入参: src 64xcols源单精度矩阵, dst 64xcols目标单精度矩阵（允许与src相同）, work 长度至少为64*cols的临时缓冲, cols 列数, unscaled 为真时执行未归一化版本
+func idctCol64F32(src, dst, work []float32, cols int, unscaled bool) {
+	half := 32 * cols
+	ev := work[:half]
+	od := work[half : 2*half]
+	splitArgs := idctLeeSplitF32Args{src: &src[0], ev: &ev[0], od: &od[0], half: 32, cols: int64(cols)}
+	idctLeeSplitF32SIMD(&splitArgs)
+	strideBytes := int64(cols) * 4
+	var uFlag int64
+	if unscaled {
+		uFlag = 1
+	}
+	evArgs := idctColF32Args{src: &ev[0], dst: &ev[0], c: &idctSIMDConstF32, strideBytes: strideBytes, cols: int64(cols), unscaled: uFlag}
+	odArgs := idctColF32Args{src: &od[0], dst: &od[0], c: &idctSIMDConstF32, strideBytes: strideBytes, cols: int64(cols), unscaled: 1}
+	idctCol32F32SIMD(&evArgs)
+	idctCol32F32SIMD(&odArgs)
+	sec := &idctSIMDConstLargeF32.s2Sec64[0]
+	if unscaled {
+		sec = &idctSIMDConstLargeF32.sec64[0]
+	}
+	mergeArgs := idctLeeMergeF32Args{ev: &ev[0], od: &od[0], dst: &dst[0], sec: sec, half: 32, cols: int64(cols)}
+	idctLeeMergeF32SIMD(&mergeArgs)
+}
+
+// idctCol128F32 基于64点单精度列IDCT与一级Lee分解执行128行逐列IDCT
+// 入参: src 128xcols源单精度矩阵, dst 128xcols目标单精度矩阵（允许与src相同）, work 长度至少为192*cols的临时缓冲, cols 列数, unscaled 为真时执行未归一化版本
+func idctCol128F32(src, dst, work []float32, cols int, unscaled bool) {
+	half := 64 * cols
+	ev := work[:half]
+	od := work[half : 2*half]
+	subWork := work[2*half : 3*half]
+	splitArgs := idctLeeSplitF32Args{src: &src[0], ev: &ev[0], od: &od[0], half: 64, cols: int64(cols)}
+	idctLeeSplitF32SIMD(&splitArgs)
+	idctCol64F32(ev, ev, subWork, cols, unscaled)
+	idctCol64F32(od, od, subWork, cols, true)
+	sec := &idctSIMDConstLargeF32.s2Sec128[0]
+	if unscaled {
+		sec = &idctSIMDConstLargeF32.sec128[0]
+	}
+	mergeArgs := idctLeeMergeF32Args{ev: &ev[0], od: &od[0], dst: &dst[0], sec: sec, half: 64, cols: int64(cols)}
+	idctLeeMergeF32SIMD(&mergeArgs)
+}
+
+// idctCol256F32 基于128点单精度列IDCT与一级Lee分解执行256行逐列IDCT
+// 入参: src 256xcols源单精度矩阵, dst 256xcols目标单精度矩阵（允许与src相同）, work 长度至少为448*cols的临时缓冲, cols 列数, unscaled 为真时执行未归一化版本
+func idctCol256F32(src, dst, work []float32, cols int, unscaled bool) {
+	half := 128 * cols
+	ev := work[:half]
+	od := work[half : 2*half]
+	subWork := work[2*half : 2*half+192*cols]
+	splitArgs := idctLeeSplitF32Args{src: &src[0], ev: &ev[0], od: &od[0], half: 128, cols: int64(cols)}
+	idctLeeSplitF32SIMD(&splitArgs)
+	idctCol128F32(ev, ev, subWork, cols, unscaled)
+	idctCol128F32(od, od, subWork, cols, true)
+	sec := &idctSIMDConstLargeF32.s2Sec256[0]
+	if unscaled {
+		sec = &idctSIMDConstLargeF32.sec256[0]
+	}
+	mergeArgs := idctLeeMergeF32Args{ev: &ev[0], od: &od[0], dst: &dst[0], sec: sec, half: 128, cols: int64(cols)}
+	idctLeeMergeF32SIMD(&mergeArgs)
+}
+
+// idctColDispatchF32 按1D变换长度分发至4至256点单精度SIMD列IDCT内核
+// 入参: n 1D列变换点数, src 源单精度矩阵, dst 目标单精度矩阵, work 64点及以上使用的临时工作缓冲, cols 列数
+func idctColDispatchF32(n int, src, dst, work []float32, cols int) {
 	switch n {
 	case 4:
-		idctCol4F32SIMD(args)
+		args := idctColF32Args{src: &src[0], dst: &dst[0], c: &idctSIMDConstF32, strideBytes: int64(cols) * 4, cols: int64(cols)}
+		idctCol4F32SIMD(&args)
 	case 8:
-		idctCol8F32SIMD(args)
+		args := idctColF32Args{src: &src[0], dst: &dst[0], c: &idctSIMDConstF32, strideBytes: int64(cols) * 4, cols: int64(cols)}
+		idctCol8F32SIMD(&args)
 	case 16:
-		idctCol16F32SIMD(args)
+		args := idctColF32Args{src: &src[0], dst: &dst[0], c: &idctSIMDConstF32, strideBytes: int64(cols) * 4, cols: int64(cols)}
+		idctCol16F32SIMD(&args)
 	case 32:
-		idctCol32F32SIMD(args)
+		args := idctColF32Args{src: &src[0], dst: &dst[0], c: &idctSIMDConstF32, strideBytes: int64(cols) * 4, cols: int64(cols)}
+		idctCol32F32SIMD(&args)
+	case 64:
+		idctCol64F32(src, dst, work, cols, false)
+	case 128:
+		idctCol128F32(src, dst, work, cols, false)
+	case 256:
+		idctCol256F32(src, dst, work, cols, false)
 	}
 }
 
-// idct2DIntoF32 使用SIMD单精度内核将8x8、16x16、32x32及混合维度矩形频率系数块逆变换为单精度空间样本
+// idct2DIntoF32 使用SIMD单精度内核将8x8至256x256方阵及全部混合维度矩形频率系数块逆变换为单精度空间样本
 // 入参: coeffs 输入单精度二维频率系数, out 输出单精度空间样本切片, rows 目标样本行数, cols 目标样本列数, scratch 可选复用的单精度临时缓冲
 func idct2DIntoF32(coeffs, out []float32, rows, cols int, scratch []float32) {
 	if rows == 8 && cols == 8 {
@@ -1314,7 +1318,42 @@ func idct2DIntoF32(coeffs, out []float32, rows, cols int, scratch []float32) {
 		idctCol32F32SIMD(&a2)
 		return
 	}
+	if rows == 64 && cols == 64 {
+		var buf []float32
+		if len(scratch) >= 8192 {
+			buf = scratch[:8192]
+		} else {
+			buf = make([]float32, 8192)
+		}
+		tmp1 := buf[:4096]
+		tmp2 := buf[4096:8192]
+		idctCol64F32(coeffs, tmp1, tmp2, 64, false)
+		transposeSquareF32(tmp1, tmp2, 64)
+		idctCol64F32(tmp2, out, tmp1, 64, false)
+		return
+	}
 	n := rows * cols
+	if max(rows, cols) >= 128 {
+		var buf []float32
+		if len(scratch) >= 3*n {
+			buf = scratch[:3*n]
+		} else {
+			buf = make([]float32, 3*n)
+		}
+		tmp1 := buf[:n]
+		work := buf[n : 3*n]
+		if rows >= cols {
+			idctColDispatchF32(cols, coeffs, tmp1, work, rows)
+			transposeRectF32(tmp1, out, cols, rows)
+			idctColDispatchF32(rows, out, out, work, cols)
+			return
+		}
+		transposeRectF32(coeffs, tmp1, rows, cols)
+		idctColDispatchF32(cols, tmp1, tmp1, work, rows)
+		transposeRectF32(tmp1, out, cols, rows)
+		idctColDispatchF32(rows, out, out, work, cols)
+		return
+	}
 	var stk [512]float32
 	var tmp1, tmp2 []float32
 	if n <= 256 {
@@ -1329,19 +1368,15 @@ func idct2DIntoF32(coeffs, out []float32, rows, cols int, scratch []float32) {
 		tmp2 = buf[n : 2*n]
 	}
 	if rows >= cols {
-		a1 := idctColF32Args{src: &coeffs[0], dst: &tmp1[0], c: &idctSIMDConstF32, strideBytes: int64(rows) * 4, cols: int64(rows)}
-		idctColDispatchF32(cols, &a1)
+		idctColDispatchF32(cols, coeffs, tmp1, tmp2, rows)
 		transposeRectF32(tmp1, tmp2, cols, rows)
-		a2 := idctColF32Args{src: &tmp2[0], dst: &out[0], c: &idctSIMDConstF32, strideBytes: int64(cols) * 4, cols: int64(cols)}
-		idctColDispatchF32(rows, &a2)
+		idctColDispatchF32(rows, tmp2, out, tmp1, cols)
 		return
 	}
 	transposeRectF32(coeffs, tmp1, rows, cols)
-	a1 := idctColF32Args{src: &tmp1[0], dst: &tmp2[0], c: &idctSIMDConstF32, strideBytes: int64(rows) * 4, cols: int64(rows)}
-	idctColDispatchF32(cols, &a1)
-	transposeRectF32(tmp2, tmp1, cols, rows)
-	a2 := idctColF32Args{src: &tmp1[0], dst: &out[0], c: &idctSIMDConstF32, strideBytes: int64(cols) * 4, cols: int64(cols)}
-	idctColDispatchF32(rows, &a2)
+	idctColDispatchF32(cols, tmp1, tmp1, tmp2, rows)
+	transposeRectF32(tmp1, tmp2, cols, rows)
+	idctColDispatchF32(rows, tmp2, out, tmp1, cols)
 }
 
 // auxIDCT2x2F32 对单精度8x8块左上角s*s子区域原地执行一轮2x2子块逆变换

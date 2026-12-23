@@ -3523,6 +3523,7 @@ func decodeSingleFrameCore(
 		if rerr != nil {
 			return nil, rerr
 		}
+		vd.releaseCoeffs()
 		for c := range 3 {
 			planes[c] = vp[c]
 			ws[c] = vws[c]
@@ -3669,6 +3670,10 @@ func decodeSingleFrameCore(
 			}
 		}
 	}
+	if !preserveInt {
+		gmod.releasePoolBufs()
+		gmod.channels = nil
+	}
 	if fh.doYCbCr {
 		upBufs := applyJPEGUpsamplingPooled(planes, ws, hs, fh.jpegUpsampling, workW, workH, allTempColor)
 		for c := range 3 {
@@ -3708,6 +3713,9 @@ func decodeSingleFrameCore(
 				applyRestorationFilters(planes[:numColor], workW, workH, fh.restoration, false, nil, 0, opts.Workers)
 			}
 		}
+	}
+	if vd != nil {
+		vd.sigmaMap = nil
 	}
 	if fh.lfLevel > 0 {
 		poolCnt = 0
@@ -5445,6 +5453,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 			if rerr != nil {
 				return nil, false, rerr
 			}
+			vd.releaseCoeffs()
 			if fh.doYCbCr {
 				applyJPEGUpsampling(vp, vws, vhs, fh.jpegUpsampling, codedW, codedH)
 			}
@@ -5454,6 +5463,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 					applyEPF(vp[:3], codedW, codedH, fh.restoration, true, vd.sigmaMap, vd.blocksW, opts.Workers)
 				}
 			}
+			vd.sigmaMap = nil
 			colorPlanes = vp
 			dw, dh = codedW, codedH
 		} else {
@@ -5461,6 +5471,7 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 			if rerr != nil {
 				return nil, false, rerr
 			}
+			vd.release()
 			colorPlanes = vp
 			dw, dh = rw, rh
 		}
@@ -5490,6 +5501,8 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 				}
 				allPlanes[3+e] = ep
 			}
+			gmod.releasePoolBufs()
+			gmod.channels = nil
 		}
 		r, ferr := finalizeReducedPlanes(ctx, allPlanes, dw, dh, 3, fh.doYCbCr, hdr, opts)
 		if ferr != nil {
@@ -5690,6 +5703,8 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 		}
 		allPlanes[numColor+e] = p
 	}
+	gmod.releasePoolBufs()
+	gmod.channels = nil
 	r, ferr := finalizeReducedPlanes(ctx, allPlanes, dw, dh, numColor, fh.doYCbCr, hdr, opts)
 	if ferr != nil {
 		return nil, false, ferr

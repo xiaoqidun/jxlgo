@@ -256,3 +256,57 @@ func horizFSqueezeAvgRowSIMD(args *horizFSqueezeAvgRowArgs) {
 func horizFSqueezeResRowSIMD(args *horizFSqueezeResRowArgs) {
 	horizFSqueezeResRowGo(args)
 }
+
+// idctLeeSplitF32SIMD 回退至纯Go标量单精度Lee偶奇行分解实现
+// 入参: args 源矩阵指针、偶奇目标指针、半行数与列数参数结构体
+func idctLeeSplitF32SIMD(args *idctLeeSplitF32Args) {
+	idctLeeSplitF32Go(args)
+}
+
+// idctLeeMergeF32SIMD 回退至纯Go标量单精度Lee蝶形合并实现
+// 入参: args 偶奇输入指针、目标矩阵指针、余弦倒数表、半行数与列数参数结构体
+func idctLeeMergeF32SIMD(args *idctLeeMergeF32Args) {
+	idctLeeMergeF32Go(args)
+}
+
+// upsample5x5RowSIMD 回退至纯Go标量5x5非可分离上采样内区单源行卷积实现
+// 入参: args 5源行内区指针、目标指针、展平核表、目标字节跨度、源像素数、上采样倍率与输出行数参数结构体
+func upsample5x5RowSIMD(args *upsample5x5RowArgs) {
+	upsample5x5RowGo(args)
+}
+
+// applyMat3RowSIMD 回退至纯Go标量三通道3x3双精度矩阵乘实现
+// 入参: args 三通道切片指针、像素数与3x3双精度矩阵参数结构体
+func applyMat3RowSIMD(args *mat3RowArgs) {
+	applyMat3RowGo(args)
+}
+
+// mergeLinearGrayRowSIMD 回退至纯Go标量线性RGB至灰度双精度合并实现
+// 入参: args 三通道切片指针与像素数参数结构体
+func mergeLinearGrayRowSIMD(args *mergeLinearGrayArgs) {
+	mergeLinearGrayRowGo(args)
+}
+
+// epfSADHorizVert1ChSIMD 回退至纯Go标量单通道水平垂直加权SAD实现
+// 入参: args 源行指针、目标H/V行指针、长度与单通道总权重参数结构体
+func epfSADHorizVert1ChSIMD(args *epfSADHV1ChArgs) {
+	epfSADHorizVert1ChGo(args)
+}
+
+// epfStep0Row1ChSIMD 回退至纯Go标量EPF Step0单通道单行滤波实现
+// 入参: args 7行源指针表、逆强度表、输出行指针、邻域偏移表与像素数参数结构体
+func epfStep0Row1ChSIMD(args *epfStep0Row1ChArgs) {
+	epfStep0Row1ChGo(args)
+}
+
+// epfStep1Row1ChSIMD 回退至纯Go标量EPF Step1单通道单行滤波实现
+// 入参: args 源行指针、H/V行指针、逆强度表、输出行指针与像素数参数结构体
+func epfStep1Row1ChSIMD(args *epfStep1Row1ChArgs) {
+	epfStep1Row1ChGo(args)
+}
+
+// epfStep2Row1ChSIMD 回退至纯Go标量EPF Step2单通道单行滤波实现
+// 入参: args 源行指针、逆强度表、输出行指针与像素数参数结构体
+func epfStep2Row1ChSIMD(args *epfStep2Row1ChArgs) {
+	epfStep2Row1ChGo(args)
+}

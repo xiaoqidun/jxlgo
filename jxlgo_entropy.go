@@ -40,13 +40,17 @@ const (
 	ansBitChunkMaxCap = 1 << ansEncPoolMaxBits
 	lz77HashBits      = 15
 	lz77HashSize      = 1 << lz77HashBits
+	lz77PoolMinBits   = 10
+	lz77PoolMaxBits   = 20
+	lz77PoolBuckets   = lz77PoolMaxBits - lz77PoolMinBits + 1
 )
 
-// ansTablePools、ansBitChunkPools、lz77HashPool与rawEncSymPools复用扁平ANS表、分桶编码位段栈及LZ77匹配工作区
+// ansTablePools、ansBitChunkPools、lz77HashPool、lz77WinPools与rawEncSymPools复用扁平ANS表、分桶编码位段栈及LZ77工作区
 var (
 	ansTablePools    [9]sync.Pool
 	ansBitChunkPools [ansEncPoolBuckets]sync.Pool
 	lz77HashPool     sync.Pool
+	lz77WinPools     [lz77PoolBuckets]sync.Pool
 	rawEncSymPools   [ansEncPoolBuckets]sync.Pool
 )
 
@@ -105,6 +109,11 @@ type ansTableBuf struct {
 	data []uint32
 }
 
+// lz77WinBuf 封装可分桶池化复用的LZ77解码滑动窗口切片缓冲
+type lz77WinBuf struct {
+	data []uint32
+}
+
 // hybridUintConfig 表示JXL混合无符号整数编解码配置参数
 type hybridUintConfig struct {
 	splitExponent uint32
@@ -152,27 +161,34 @@ type entropyDecoder struct {
 	state           uint32
 	stateInited     bool
 	window          []uint32
+	winBuf          *lz77WinBuf
 	numToCopy       uint32
 	copyPos         uint64
 	numDecoded      uint64
 	distMultiplier  uint32
 }
 
-// entropyFastReader 在解码热循环内寄存器化位流与rANS状态以消除重复结构体访存与分发分支
+// entropyFastReader 在解码热循环内寄存器化位流、rANS与LZ77滑动窗口状态以消除重复结构体访存与每符号长度判断
 type entropyFastReader struct {
-	ed       *entropyDecoder
-	br       *bitReader
-	data     []byte
-	dataLen  int
-	bytePos  int
-	overrun  int
-	buf      uint64
-	bits     int
-	state    uint32
-	clusters []uint8
-	configs  []hybridUintConfig
-	ansTable []uint32
-	huff     []huffTable
+	ed           *entropyDecoder
+	br           *bitReader
+	data         []byte
+	dataLen      int
+	bytePos      int
+	overrun      int
+	buf          uint64
+	bits         int
+	state        uint32
+	clusters     []uint8
+	configs      []hybridUintConfig
+	ansTable     []uint32
+	huff         []huffTable
+	lzWindow     []uint32
+	lzWinMask    uint64
+	lzNumToCopy  uint32
+	lzMinSymbol  uint32
+	lzCopyPos    uint64
+	lzNumDecoded uint64
 }
 
 // entropyToken 表示待熵编码的上下文编号与无符号整数值对
@@ -434,24 +450,6 @@ func buildHuffTable(lengths []uint8, singleSym int) (huffTable, error) {
 		}
 	}
 	return ht, nil
-}
-
-// decode 使用两级哈夫曼查找表从位读取器解码单个前缀码符号
-// 入参: br 源位读取器
-// 返回: uint16 解码得到的符号值
-func (ht *huffTable) decode(br *bitReader) uint16 {
-	v := uint32(br.peekBits(huffRootBits))
-	e := ht.root[v]
-	if e.bits != 0xff {
-		br.consumeBits(int(e.bits))
-		return e.sym
-	}
-	br.consumeBits(huffRootBits)
-	sb := ht.subBits[v]
-	sv := uint32(br.peekBits(int(sb)))
-	se := ht.sub[ht.subOff[v]+sv]
-	br.consumeBits(int(se.bits))
-	return se.sym
 }
 
 // readPrefixCode 从位读取器解析简单或复杂前缀码定义并构建哈夫曼解码表
@@ -1102,9 +1100,92 @@ func getANSTableBuf(numClusters int) *ansTableBuf {
 	return &ansTableBuf{data: make([]uint32, need)}
 }
 
-// release 将当前熵解码器独占的扁平ANS查找表缓冲归还对象池复用
+// getLZ77WinBuf 从分桶对象池获取或分配不少于minLen且为2的幂长度的LZ77滑动窗口缓冲
+// 入参: minLen 所需最小窗口元素数量
+// 返回: *lz77WinBuf 可用的LZ77窗口缓冲指针
+func getLZ77WinBuf(minLen int) *lz77WinBuf {
+	b := lz77PoolMinBits
+	if minLen > 1<<lz77PoolMinBits {
+		b = bits.Len(uint(minLen - 1))
+		if b > lz77PoolMaxBits {
+			b = lz77PoolMaxBits
+		}
+	}
+	idx := b - lz77PoolMinBits
+	capLen := 1 << b
+	if wb, ok := lz77WinPools[idx].Get().(*lz77WinBuf); ok {
+		wb.data = wb.data[:capLen]
+		return wb
+	}
+	return &lz77WinBuf{data: make([]uint32, capLen)}
+}
+
+// putLZ77WinBuf 将LZ77滑动窗口缓冲按容量分桶归还对象池复用
+// 入参: b 待归还的LZ77窗口缓冲指针
+func putLZ77WinBuf(b *lz77WinBuf) {
+	if b == nil {
+		return
+	}
+	c := cap(b.data)
+	if c < 1<<lz77PoolMinBits || c > 1<<lz77PoolMaxBits || c&(c-1) != 0 {
+		return
+	}
+	idx := bits.TrailingZeros(uint(c)) - lz77PoolMinBits
+	b.data = b.data[:c]
+	lz77WinPools[idx].Put(b)
+}
+
+// readHybridUintValue 结合符号令牌与位流中的额外尾数位还原混合无符号整数
+// 入参: br 源位读取器, cfg 混合无符号整数配置, token 已解码的符号令牌
+// 返回: uint32 还原得到的32位无符号整数, error 读取或溢出错误
+func readHybridUintValue(br *bitReader, cfg hybridUintConfig, token uint32) (uint32, error) {
+	if token < cfg.split {
+		return token, nil
+	}
+	n := cfg.splitExponent - cfg.msbInToken - cfg.lsbInToken + ((token - cfg.split) >> (cfg.msbInToken + cfg.lsbInToken))
+	if n >= 32 {
+		return 0, formatErr("entropy", "hybrid uint bit width >= 32")
+	}
+	low := token & ((1 << cfg.lsbInToken) - 1)
+	t := token >> cfg.lsbInToken
+	t &= (1 << cfg.msbInToken) - 1
+	t |= 1 << cfg.msbInToken
+	extra, err := br.readBits(int(n))
+	if err != nil {
+		return 0, err
+	}
+	res := ((uint64(t)<<n | extra) << cfg.lsbInToken) | uint64(low)
+	if res >= (uint64(1) << 32) {
+		return 0, formatErr("entropy", "hybrid uint overflow 32-bit")
+	}
+	return uint32(res), nil
+}
+
+// decode 使用两级哈夫曼查找表从位读取器解码单个前缀码符号
+// 入参: br 源位读取器
+// 返回: uint16 解码得到的符号值
+func (ht *huffTable) decode(br *bitReader) uint16 {
+	v := uint32(br.peekBits(huffRootBits))
+	e := ht.root[v]
+	if e.bits != 0xff {
+		br.consumeBits(int(e.bits))
+		return e.sym
+	}
+	br.consumeBits(huffRootBits)
+	sb := ht.subBits[v]
+	sv := uint32(br.peekBits(int(sb)))
+	se := ht.sub[ht.subOff[v]+sv]
+	br.consumeBits(int(se.bits))
+	return se.sym
+}
+
+// release 将当前熵解码器独占的扁平ANS查找表与LZ77窗口缓冲归还对象池复用
 func (ed *entropyDecoder) release() {
-	if ed == nil || ed.ansBuf == nil {
+	if ed == nil {
+		return
+	}
+	ed.releaseWindow()
+	if ed.ansBuf == nil {
 		return
 	}
 	b := ed.ansBuf
@@ -1116,6 +1197,16 @@ func (ed *entropyDecoder) release() {
 		b.data = b.data[:capCl*ansTabSize]
 		ansTablePools[idx].Put(b)
 	}
+}
+
+// releaseWindow 将当前熵解码器持有的池化LZ77滑动窗口缓冲归还对象池复用
+func (ed *entropyDecoder) releaseWindow() {
+	if ed == nil || ed.winBuf == nil {
+		return
+	}
+	putLZ77WinBuf(ed.winBuf)
+	ed.winBuf = nil
+	ed.window = nil
 }
 
 // cloneForStream 共享只读码表并克隆独立解码状态以供单个子流使用
@@ -1174,39 +1265,16 @@ func (ed *entropyDecoder) readSymbol(br *bitReader, cluster uint8) (uint32, erro
 	return sym, nil
 }
 
-// readHybridUintValue 结合符号令牌与位流中的额外尾数位还原混合无符号整数
-// 入参: br 源位读取器, cfg 混合无符号整数配置, token 已解码的符号令牌
-// 返回: uint32 还原得到的32位无符号整数, error 读取或溢出错误
-func readHybridUintValue(br *bitReader, cfg hybridUintConfig, token uint32) (uint32, error) {
-	if token < cfg.split {
-		return token, nil
-	}
-	n := cfg.splitExponent - cfg.msbInToken - cfg.lsbInToken + ((token - cfg.split) >> (cfg.msbInToken + cfg.lsbInToken))
-	if n >= 32 {
-		return 0, formatErr("entropy", "hybrid uint bit width >= 32")
-	}
-	low := token & ((1 << cfg.lsbInToken) - 1)
-	t := token >> cfg.lsbInToken
-	t &= (1 << cfg.msbInToken) - 1
-	t |= 1 << cfg.msbInToken
-	extra, err := br.readBits(int(n))
-	if err != nil {
-		return 0, err
-	}
-	res := ((uint64(t)<<n | extra) << cfg.lsbInToken) | uint64(low)
-	if res >= (uint64(1) << 32) {
-		return 0, formatErr("entropy", "hybrid uint overflow 32-bit")
-	}
-	return uint32(res), nil
-}
-
 // readUint 按给定上下文解码下一个无符号整数并处理LZ77历史窗口回溯复制
 // 入参: br 源位读取器, ctx 上下文索引
 // 返回: uint32 解码得到的无符号整数, error 读取或上下文越界错误
 func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 	if ed.numToCopy > 0 {
 		ed.lz77Ensure()
-		r := ed.window[ed.copyPos&lz77WinMask]
+		var r uint32
+		if ed.copyPos < ed.numDecoded {
+			r = ed.window[ed.copyPos&lz77WinMask]
+		}
 		ed.copyPos++
 		ed.numToCopy--
 		ed.window[ed.numDecoded&lz77WinMask] = r
@@ -1251,11 +1319,18 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 		} else {
 			d64 = int64(dist) - 119
 		}
+		ed.lz77Ensure()
+		if ed.numDecoded == 0 {
+			ed.window[0] = 0
+			ed.copyPos = 0
+			ed.numDecoded = 1
+			ed.numToCopy--
+			return 0, nil
+		}
 		maxDist := int64(min(ed.numDecoded, uint64(lz77WinSize)))
 		if d64 > maxDist {
 			d64 = maxDist
 		}
-		ed.lz77Ensure()
 		ed.copyPos = ed.numDecoded - uint64(d64)
 		r := ed.window[ed.copyPos&lz77WinMask]
 		ed.copyPos++
@@ -1276,18 +1351,41 @@ func (ed *entropyDecoder) readUint(br *bitReader, ctx int) (uint32, error) {
 	return r, nil
 }
 
+// ensureLZ77Capacity 按需从分桶池一次性分配或扩展LZ77滑动窗口至不小于need的2的幂容量（上限1M符号）
+// 入参: need 预期历史窗口容量需求
+func (ed *entropyDecoder) ensureLZ77Capacity(need int) {
+	if need < 1<<lz77PoolMinBits {
+		need = 1 << lz77PoolMinBits
+	}
+	if need > lz77WinSize {
+		need = lz77WinSize
+	}
+	target := 1 << bits.Len(uint(need-1))
+	if len(ed.window) >= target {
+		return
+	}
+	nb := getLZ77WinBuf(target)
+	if ed.numDecoded > 0 && len(ed.window) > 0 {
+		valid := int(min(ed.numDecoded, uint64(len(ed.window))))
+		copy(nb.data[:valid], ed.window[:valid])
+	}
+	if ed.winBuf != nil {
+		putLZ77WinBuf(ed.winBuf)
+	}
+	ed.winBuf = nb
+	ed.window = nb.data
+}
+
 // lz77Ensure 按需惰性分配并翻倍扩展LZ77历史滑动窗口直至规范上限1M符号
 func (ed *entropyDecoder) lz77Ensure() {
 	if ed.window == nil {
-		ed.window = make([]uint32, 1024)
+		ed.ensureLZ77Capacity(1 << lz77PoolMinBits)
 		return
 	}
 	if ed.numDecoded < uint64(len(ed.window)) || len(ed.window) >= lz77WinSize {
 		return
 	}
-	next := make([]uint32, min(len(ed.window)<<1, lz77WinSize))
-	copy(next, ed.window)
-	ed.window = next
+	ed.ensureLZ77Capacity(len(ed.window) << 1)
 }
 
 // finish 在必要时初始化0符号rANS流的32位状态并校验终态签名
@@ -1344,6 +1442,13 @@ func (ed *entropyDecoder) singleSymbol(ctx int) (uint32, bool) {
 // 入参: ed 目标熵解码器, br 源位读取器
 // 返回: error 初始rANS状态读取或校验错误
 func (fr *entropyFastReader) init(ed *entropyDecoder, br *bitReader) error {
+	return fr.initWithHint(ed, br, 0)
+}
+
+// initWithHint 按预期符号数上界一次性预配LZ77滑动窗口并加载全部热状态至栈上寄存器化读取器
+// 入参: ed 目标熵解码器, br 源位读取器, expectedSyms 本次热循环预期最大解码符号数（<=0时按完整窗口分配）
+// 返回: error 初始rANS状态读取或校验错误
+func (fr *entropyFastReader) initWithHint(ed *entropyDecoder, br *bitReader, expectedSyms int) error {
 	if !ed.usePrefix && !ed.stateInited {
 		s, err := br.readBits(32)
 		if err != nil {
@@ -1368,16 +1473,37 @@ func (fr *entropyFastReader) init(ed *entropyDecoder, br *bitReader) error {
 	fr.configs = ed.configs
 	fr.ansTable = ed.ansTable
 	fr.huff = ed.huff
+	if ed.lz77.enabled {
+		need := lz77WinSize
+		if expectedSyms > 0 {
+			n64 := ed.numDecoded + uint64(expectedSyms)
+			if n64 < uint64(lz77WinSize) {
+				need = int(n64)
+			}
+		}
+		ed.ensureLZ77Capacity(need)
+		fr.lzWindow = ed.window
+		fr.lzWinMask = uint64(len(ed.window) - 1)
+		fr.lzNumToCopy = ed.numToCopy
+		fr.lzMinSymbol = ed.lz77.minSymbol
+		fr.lzCopyPos = ed.copyPos
+		fr.lzNumDecoded = ed.numDecoded
+	}
 	return nil
 }
 
-// sync 将寄存器化位流与rANS状态同步写回底层bitReader与entropyDecoder
+// sync 将寄存器化位流、rANS与LZ77状态同步写回底层bitReader与entropyDecoder
 func (fr *entropyFastReader) sync() {
 	fr.br.bytePos = fr.bytePos
 	fr.br.overrun = fr.overrun
 	fr.br.buf = fr.buf
 	fr.br.bits = fr.bits
 	fr.ed.state = fr.state
+	if fr.ed.lz77.enabled {
+		fr.ed.numToCopy = fr.lzNumToCopy
+		fr.ed.copyPos = fr.lzCopyPos
+		fr.ed.numDecoded = fr.lzNumDecoded
+	}
 }
 
 // refill 向寄存器化位缓存补充至少57位有效比特或读取至码流末尾
@@ -1543,7 +1669,7 @@ func (fr *entropyFastReader) readUintPrefixNoLZ(ctx int) (uint32, error) {
 // 返回: uint32 回溯复制的首个无符号整数, error 读取或溢出错误
 func (fr *entropyFastReader) startLZ77Copy(tok uint32, usePrefix bool) (uint32, error) {
 	ed := fr.ed
-	nCopy, err := fr.readHybridFast(ed.lzLenConf, tok-ed.lz77.minSymbol)
+	nCopy, err := fr.readHybridFast(ed.lzLenConf, tok-fr.lzMinSymbol)
 	if err != nil {
 		return 0, err
 	}
@@ -1551,7 +1677,7 @@ func (fr *entropyFastReader) startLZ77Copy(tok uint32, usePrefix bool) (uint32, 
 		fr.sync()
 		return 0, formatErr("entropy", "LZ77 copy length overflow")
 	}
-	ed.numToCopy = nCopy + ed.lz77.minLength
+	fr.lzNumToCopy = nCopy + ed.lz77.minLength
 	distCluster := fr.clusters[ed.lzDistCtx]
 	var distTok uint32
 	if usePrefix {
@@ -1607,34 +1733,240 @@ func (fr *entropyFastReader) startLZ77Copy(tok uint32, usePrefix bool) (uint32, 
 	} else {
 		d64 = int64(dist) - 119
 	}
-	maxDist := int64(min(ed.numDecoded, uint64(lz77WinSize)))
+	if fr.lzNumDecoded == 0 {
+		fr.lzWindow[0] = 0
+		fr.lzCopyPos = 0
+		fr.lzNumDecoded = 1
+		fr.lzNumToCopy--
+		return 0, nil
+	}
+	maxDist := int64(min(fr.lzNumDecoded, uint64(len(fr.lzWindow))))
 	if d64 > maxDist {
 		d64 = maxDist
 	}
-	ed.lz77Ensure()
-	ed.copyPos = ed.numDecoded - uint64(d64)
-	r := ed.window[ed.copyPos&lz77WinMask]
-	ed.copyPos++
-	ed.numToCopy--
-	ed.window[ed.numDecoded&lz77WinMask] = r
-	ed.numDecoded++
+	fr.lzCopyPos = fr.lzNumDecoded - uint64(d64)
+	win := fr.lzWindow
+	mask := fr.lzWinMask
+	r := win[fr.lzCopyPos&mask]
+	fr.lzCopyPos++
+	fr.lzNumToCopy--
+	win[fr.lzNumDecoded&mask] = r
+	fr.lzNumDecoded++
 	return r, nil
 }
 
-// readUintANSLZ 在启用LZ77的rANS模式下以寄存器化状态解码下一个无符号整数
+// writeLZ77WindowSlice 将src切片批量环形写入LZ77滑动窗口并推进已解码游标
+// 入参: src 待写入滑动窗口的无符号整数切片
+func (fr *entropyFastReader) writeLZ77WindowSlice(src []uint32) {
+	win := fr.lzWindow
+	winLen := len(win)
+	mask := fr.lzWinMask
+	dstPos := fr.lzNumDecoded
+	rem := len(src)
+	off := 0
+	for rem > 0 {
+		di := int(dstPos & mask)
+		step := min(rem, winLen-di)
+		copy(win[di:di+step], src[off:off+step])
+		dstPos += uint64(step)
+		off += step
+		rem -= step
+	}
+}
+
+// copyLZ77Batch 从当前LZ77待复制队列批量拷贝符号至dst并同步环形写入窗口
+// 入参: dst 目标符号缓冲切片
+// 返回: int 实际批量拷贝的符号数量
+func (fr *entropyFastReader) copyLZ77Batch(dst []uint32) int {
+	cnt := min(len(dst), int(fr.lzNumToCopy))
+	if cnt <= 0 {
+		return 0
+	}
+	win := fr.lzWindow
+	winLen := len(win)
+	mask := fr.lzWinMask
+	if fr.lzCopyPos >= fr.lzNumDecoded {
+		clear(dst[:cnt])
+		dstPos := fr.lzNumDecoded
+		for rem := cnt; rem > 0; {
+			di := int(dstPos & mask)
+			step := min(rem, winLen-di)
+			clear(win[di : di+step])
+			dstPos += uint64(step)
+			rem -= step
+		}
+		fr.lzCopyPos += uint64(cnt)
+		fr.lzNumDecoded += uint64(cnt)
+		fr.lzNumToCopy -= uint32(cnt)
+		return cnt
+	}
+	dist := fr.lzNumDecoded - fr.lzCopyPos
+	if dist == 1 {
+		v := win[fr.lzCopyPos&mask]
+		out := dst[:cnt]
+		for i := range out {
+			out[i] = v
+		}
+		dstPos := fr.lzNumDecoded
+		rem := cnt
+		for rem > 0 {
+			di := int(dstPos & mask)
+			step := min(rem, winLen-di)
+			seg := win[di : di+step]
+			for i := range seg {
+				seg[i] = v
+			}
+			dstPos += uint64(step)
+			rem -= step
+		}
+		fr.lzCopyPos += uint64(cnt)
+		fr.lzNumDecoded += uint64(cnt)
+		fr.lzNumToCopy -= uint32(cnt)
+		return cnt
+	}
+	if dist >= uint64(cnt) {
+		srcPos := fr.lzCopyPos
+		dstPos := fr.lzNumDecoded
+		rem := cnt
+		off := 0
+		for rem > 0 {
+			si := int(srcPos & mask)
+			di := int(dstPos & mask)
+			step := min(rem, min(winLen-si, winLen-di))
+			copy(dst[off:off+step], win[si:si+step])
+			copy(win[di:di+step], dst[off:off+step])
+			srcPos += uint64(step)
+			dstPos += uint64(step)
+			off += step
+			rem -= step
+		}
+		fr.lzCopyPos = srcPos
+		fr.lzNumDecoded = dstPos
+		fr.lzNumToCopy -= uint32(cnt)
+		return cnt
+	}
+	period := int(dist)
+	srcPos := fr.lzCopyPos
+	off := 0
+	for rem := period; rem > 0; {
+		si := int(srcPos & mask)
+		step := min(rem, winLen-si)
+		copy(dst[off:off+step], win[si:si+step])
+		srcPos += uint64(step)
+		off += step
+		rem -= step
+	}
+	for filled := period; filled < cnt; {
+		step := min(filled, cnt-filled)
+		copy(dst[filled:filled+step], dst[:step])
+		filled += step
+	}
+	fr.writeLZ77WindowSlice(dst[:cnt])
+	fr.lzCopyPos += uint64(cnt)
+	fr.lzNumDecoded += uint64(cnt)
+	fr.lzNumToCopy -= uint32(cnt)
+	return cnt
+}
+
+// skipLZ77Zeros 批量跳过当前LZ77待复制队列开头的连续零符号并同步清零滑动窗口对应段
+// 入参: maxCnt 允许跳过的最大连续零数量
+// 返回: int 实际跳过的连续零符号数量
+func (fr *entropyFastReader) skipLZ77Zeros(maxCnt int) int {
+	cnt := min(maxCnt, int(fr.lzNumToCopy))
+	if cnt <= 0 {
+		return 0
+	}
+	win := fr.lzWindow
+	winLen := len(win)
+	mask := fr.lzWinMask
+	if fr.lzCopyPos >= fr.lzNumDecoded {
+		dstPos := fr.lzNumDecoded
+		for rem := cnt; rem > 0; {
+			di := int(dstPos & mask)
+			step := min(rem, winLen-di)
+			clear(win[di : di+step])
+			dstPos += uint64(step)
+			rem -= step
+		}
+		fr.lzCopyPos += uint64(cnt)
+		fr.lzNumDecoded += uint64(cnt)
+		fr.lzNumToCopy -= uint32(cnt)
+		return cnt
+	}
+	dist := fr.lzNumDecoded - fr.lzCopyPos
+	if dist == 1 {
+		if win[fr.lzCopyPos&mask] != 0 {
+			return 0
+		}
+		dstPos := fr.lzNumDecoded
+		for rem := cnt; rem > 0; {
+			di := int(dstPos & mask)
+			step := min(rem, winLen-di)
+			clear(win[di : di+step])
+			dstPos += uint64(step)
+			rem -= step
+		}
+		fr.lzCopyPos += uint64(cnt)
+		fr.lzNumDecoded += uint64(cnt)
+		fr.lzNumToCopy -= uint32(cnt)
+		return cnt
+	}
+	scanLim := int(min(uint64(cnt), dist))
+	zeros := 0
+	srcPos := fr.lzCopyPos
+	for zeros < scanLim {
+		si := int(srcPos & mask)
+		step := min(scanLim-zeros, winLen-si)
+		seg := win[si : si+step]
+		hit := -1
+		for i, v := range seg {
+			if v != 0 {
+				hit = i
+				break
+			}
+		}
+		if hit >= 0 {
+			zeros += hit
+			break
+		}
+		zeros += step
+		srcPos += uint64(step)
+	}
+	if zeros == 0 {
+		return 0
+	}
+	if uint64(zeros) == dist {
+		zeros = cnt
+	}
+	dstPos := fr.lzNumDecoded
+	for rem := zeros; rem > 0; {
+		di := int(dstPos & mask)
+		step := min(rem, winLen-di)
+		clear(win[di : di+step])
+		dstPos += uint64(step)
+		rem -= step
+	}
+	fr.lzCopyPos += uint64(zeros)
+	fr.lzNumDecoded += uint64(zeros)
+	fr.lzNumToCopy -= uint32(zeros)
+	return zeros
+}
+
+// readUintANSLZ 在启用LZ77的rANS模式下以寄存器化状态免长度检查解码下一个无符号整数
 // 入参: ctx 上下文索引
 // 返回: uint32 解码结果, error 读取或越界错误
 func (fr *entropyFastReader) readUintANSLZ(ctx int) (uint32, error) {
-	ed := fr.ed
-	if ed.numToCopy > 0 {
-		if ed.numDecoded >= uint64(len(ed.window)) && len(ed.window) < lz77WinSize {
-			ed.lz77Ensure()
+	if fr.lzNumToCopy > 0 {
+		win := fr.lzWindow
+		mask := fr.lzWinMask
+		var r uint32
+		if fr.lzCopyPos < fr.lzNumDecoded {
+			r = win[fr.lzCopyPos&mask]
 		}
-		r := ed.window[ed.copyPos&lz77WinMask]
-		ed.copyPos++
-		ed.numToCopy--
-		ed.window[ed.numDecoded&lz77WinMask] = r
-		ed.numDecoded++
+		fr.lzCopyPos++
+		fr.lzNumToCopy--
+		win[fr.lzNumDecoded&mask] = r
+		fr.lzNumDecoded++
 		return r, nil
 	}
 	cluster := fr.clusters[ctx]
@@ -1652,7 +1984,7 @@ func (fr *entropyFastReader) readUintANSLZ(ctx int) (uint32, error) {
 		fr.buf >>= 16
 		fr.bits -= 16
 	}
-	if tok >= ed.lz77.minSymbol {
+	if tok >= fr.lzMinSymbol {
 		return fr.startLZ77Copy(tok, false)
 	}
 	cfg := fr.configs[cluster]
@@ -1666,28 +1998,26 @@ func (fr *entropyFastReader) readUintANSLZ(ctx int) (uint32, error) {
 			return 0, err
 		}
 	}
-	if ed.numDecoded >= uint64(len(ed.window)) && len(ed.window) < lz77WinSize {
-		ed.lz77Ensure()
-	}
-	ed.window[ed.numDecoded&lz77WinMask] = r
-	ed.numDecoded++
+	fr.lzWindow[fr.lzNumDecoded&fr.lzWinMask] = r
+	fr.lzNumDecoded++
 	return r, nil
 }
 
-// readUintPrefixLZ 在启用LZ77的哈夫曼前缀码模式下以寄存器化状态解码下一个无符号整数
+// readUintPrefixLZ 在启用LZ77的哈夫曼前缀码模式下以寄存器化状态免长度检查解码下一个无符号整数
 // 入参: ctx 上下文索引
 // 返回: uint32 解码结果, error 读取或越界错误
 func (fr *entropyFastReader) readUintPrefixLZ(ctx int) (uint32, error) {
-	ed := fr.ed
-	if ed.numToCopy > 0 {
-		if ed.numDecoded >= uint64(len(ed.window)) && len(ed.window) < lz77WinSize {
-			ed.lz77Ensure()
+	if fr.lzNumToCopy > 0 {
+		win := fr.lzWindow
+		mask := fr.lzWinMask
+		var r uint32
+		if fr.lzCopyPos < fr.lzNumDecoded {
+			r = win[fr.lzCopyPos&mask]
 		}
-		r := ed.window[ed.copyPos&lz77WinMask]
-		ed.copyPos++
-		ed.numToCopy--
-		ed.window[ed.numDecoded&lz77WinMask] = r
-		ed.numDecoded++
+		fr.lzCopyPos++
+		fr.lzNumToCopy--
+		win[fr.lzNumDecoded&mask] = r
+		fr.lzNumDecoded++
 		return r, nil
 	}
 	cluster := fr.clusters[ctx]
@@ -1713,7 +2043,7 @@ func (fr *entropyFastReader) readUintPrefixLZ(ctx int) (uint32, error) {
 			return 0, err
 		}
 	}
-	if tok >= ed.lz77.minSymbol {
+	if tok >= fr.lzMinSymbol {
 		return fr.startLZ77Copy(tok, true)
 	}
 	cfg := fr.configs[cluster]
@@ -1727,11 +2057,8 @@ func (fr *entropyFastReader) readUintPrefixLZ(ctx int) (uint32, error) {
 			return 0, err
 		}
 	}
-	if ed.numDecoded >= uint64(len(ed.window)) && len(ed.window) < lz77WinSize {
-		ed.lz77Ensure()
-	}
-	ed.window[ed.numDecoded&lz77WinMask] = r
-	ed.numDecoded++
+	fr.lzWindow[fr.lzNumDecoded&fr.lzWinMask] = r
+	fr.lzNumDecoded++
 	return r, nil
 }
 
@@ -2381,14 +2708,6 @@ func normalizeANSCountsInto(freqs []uint64, counts []uint32, maxAlpha int) int {
 		sum++
 	}
 	return alphabetSize
-}
-
-// normalizeANSCounts 将原始符号频次按比例归一化为总和恰好为4096的ANS频次表
-// 入参: freqs 各符号原始出现频次, maxAlpha 允许的最大字母表容量
-// 返回: []uint32 归一化后的ANS频次切片, int 有效字母表大小
-func normalizeANSCounts(freqs []uint64, maxAlpha int) ([]uint32, int) {
-	counts := make([]uint32, maxAlpha)
-	return counts, normalizeANSCountsInto(freqs, counts, maxAlpha)
 }
 
 // buildFlatANSEncoderTables 写入全部聚类的ANS概率分布并构建扁平化定点逆元与逆别名查找表

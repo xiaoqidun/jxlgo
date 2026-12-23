@@ -116,12 +116,16 @@ func upsamplePlaneWithHeader(src []float32, w, h, factor, dstW, dstH int, hdr *c
 // 入参: src 源通道平面, w 源平面宽度, h 源平面高度, factor 上采样倍率（2、4或8）, dstW 目标宽度, dstH 目标高度, weights 对称核权重表
 // 返回: []float32 上采样后的浮点平面
 func upsampleNonSeparable(src []float32, w, h, factor, dstW, dstH int, weights []float32) []float32 {
+	dst := make([]float32, dstW*dstH)
+	if w <= 0 || h <= 0 || dstW <= 0 || dstH <= 0 {
+		return dst
+	}
 	k := factor
 	half := k / 2
-	kernels := make([][25]float64, k*k)
+	kernFlat := make([]float32, k*25*k)
 	for ky := range k {
+		kOff := ky * 25 * k
 		for kx := range k {
-			kern := &kernels[ky*k+kx]
 			for iy := range 5 {
 				var j int
 				if ky < half {
@@ -139,44 +143,49 @@ func upsampleNonSeparable(src []float32, w, h, factor, dstW, dstH int, weights [
 					yMin := min(i, j)
 					xMax := max(i, j)
 					idx := 5*k*yMin/2 - yMin*(yMin-1)/2 + xMax - yMin
-					kern[iy*5+ix] = float64(weights[idx])
+					kernFlat[kOff+(iy*5+ix)*k+kx] = weights[idx]
 				}
 			}
 		}
 	}
-	dst := make([]float32, dstW*dstH)
-	for sy := range h {
-		var rows [5][]float32
-		for dy := range 5 {
-			ry := mirrorCoord(sy+dy-2, h)
-			rows[dy] = src[ry*w : (ry+1)*w]
-		}
-		for sx := range w {
-			var win [25]float64
-			minV := math.Inf(1)
-			maxV := math.Inf(-1)
-			if sx >= 2 && sx < w-2 {
-				for dy := range 5 {
-					r := rows[dy][sx-2 : sx+3]
-					base := dy * 5
-					for dx := range 5 {
-						v := float64(r[dx])
-						win[base+dx] = v
-						if v < minV {
-							minV = v
-						}
-						if v > maxV {
-							maxV = v
-						}
+	sxInStart := 2
+	sxInEnd := min(w-2, dstW/k)
+	if sxInEnd < sxInStart {
+		sxInEnd = sxInStart
+	}
+	leftEnd := min(w, sxInStart)
+	strideBytes := int64(dstW) * 4
+	evalBorder := func(rows [5][]float32, sy, sx, dstRows int) {
+		var win [25]float32
+		var minV, maxV float32
+		if sx >= 2 && sx < w-2 {
+			minV = rows[0][sx-2]
+			maxV = minV
+			for dy := range 5 {
+				r := rows[dy][sx-2 : sx+3]
+				base := dy * 5
+				for dx := range 5 {
+					v := r[dx]
+					win[base+dx] = v
+					if v < minV {
+						minV = v
+					}
+					if v > maxV {
+						maxV = v
 					}
 				}
-			} else {
-				for dy := range 5 {
-					r := rows[dy]
-					base := dy * 5
-					for dx := range 5 {
-						v := float64(r[mirrorCoord(sx+dx-2, w)])
-						win[base+dx] = v
+			}
+		} else {
+			first := true
+			for dy := range 5 {
+				r := rows[dy]
+				base := dy * 5
+				for dx := range 5 {
+					v := r[mirrorCoord(sx+dx-2, w)]
+					win[base+dx] = v
+					if first {
+						minV, maxV, first = v, v, false
+					} else {
 						if v < minV {
 							minV = v
 						}
@@ -186,34 +195,63 @@ func upsampleNonSeparable(src []float32, w, h, factor, dstW, dstH int, weights [
 					}
 				}
 			}
-			baseY := sy * k
-			baseX := sx * k
-			for ky := range k {
-				ty := baseY + ky
-				if ty >= dstH {
+		}
+		baseY := sy * k
+		baseX := sx * k
+		for ky := range dstRows {
+			dRow := dst[(baseY+ky)*dstW:]
+			kRow := kernFlat[ky*25*k:]
+			for kx := range k {
+				tx := baseX + kx
+				if tx >= dstW {
 					break
 				}
-				dRow := dst[ty*dstW:]
-				for kx := range k {
-					tx := baseX + kx
-					if tx >= dstW {
-						break
-					}
-					kern := &kernels[ky*k+kx]
-					var sum float64
-					for m := range 25 {
-						sum += win[m] * kern[m]
-					}
-					if sum < minV {
-						sum = minV
-					} else if sum > maxV {
-						sum = maxV
-					}
-					dRow[tx] = float32(sum)
+				var sum float32
+				for m := range 25 {
+					sum += win[m] * kRow[m*k+kx]
 				}
+				if sum < minV {
+					sum = minV
+				} else if sum > maxV {
+					sum = maxV
+				}
+				dRow[tx] = sum
 			}
 		}
 	}
+	parallelRows(dstW*k, h, func(sy0, sy1 int) {
+		for sy := sy0; sy < sy1; sy++ {
+			baseY := sy * k
+			if baseY >= dstH {
+				break
+			}
+			dstRows := min(k, dstH-baseY)
+			var rows [5][]float32
+			for dy := range 5 {
+				ry := mirrorCoord(sy+dy-2, h)
+				rows[dy] = src[ry*w : (ry+1)*w]
+			}
+			for sx := range leftEnd {
+				evalBorder(rows, sy, sx, dstRows)
+			}
+			if sxInEnd > sxInStart {
+				var a upsample5x5RowArgs
+				for dy := range 5 {
+					a.rows[dy] = &rows[dy][sxInStart]
+				}
+				a.dst = &dst[baseY*dstW+sxInStart*k]
+				a.kern = &kernFlat[0]
+				a.dstStride = strideBytes
+				a.nSrc = int64(sxInEnd - sxInStart)
+				a.factor = int64(k)
+				a.dstRows = int64(dstRows)
+				upsample5x5RowSIMD(&a)
+			}
+			for sx := sxInEnd; sx < w; sx++ {
+				evalBorder(rows, sy, sx, dstRows)
+			}
+		}
+	})
 	return dst
 }
 

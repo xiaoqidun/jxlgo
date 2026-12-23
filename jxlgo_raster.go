@@ -404,9 +404,8 @@ func packFusedSRGBChunk(cfg *fusedSRGBConfig, baseXYB xybRowArgs, dstPix []byte,
 		xybToLinearSRGBSIMD(&xa)
 	}
 	if cfg.dstGray {
-		for i := range cnt {
-			workR[i] = float32(0.21263900587151036*float64(workR[i]) + 0.71516867876775593*float64(workG[i]) + 0.07219231536073371*float64(workB[i]))
-		}
+		ga := mergeLinearGrayArgs{r: &workR[0], g: &workG[0], b: &workB[0], n: int64(cnt)}
+		mergeLinearGrayRowSIMD(&ga)
 		if cfg.srcMode != fusedSrcSRGB {
 			sa := srgbSliceArgs{plane: &workR[0], n: int64(cnt)}
 			srgbOETFSliceSIMD(&sa)
