@@ -310,3 +310,33 @@ func epfStep1Row1ChSIMD(args *epfStep1Row1ChArgs) {
 func epfStep2Row1ChSIMD(args *epfStep2Row1ChArgs) {
 	epfStep2Row1ChGo(args)
 }
+
+// mat3F64InPlaceSIMD 回退至纯Go标量双精度三通道原地3x3矩阵乘实现
+// 入参: args 双精度三通道指针、像素数与3x3双精度矩阵参数结构体
+func mat3F64InPlaceSIMD(args *mat3F64Args) {
+	mat3F64InPlaceGo(args)
+}
+
+// mat3F32ToF64SIMD 回退至纯Go标量单精度至双精度三通道3x3矩阵乘实现
+// 入参: args 单精度源通道、双精度目标通道、像素数与3x3双精度矩阵参数结构体
+func mat3F32ToF64SIMD(args *mat3F32ToF64Args) {
+	mat3F32ToF64Go(args)
+}
+
+// mat3F64ToF32SIMD 回退至纯Go标量双精度至单精度三通道3x3矩阵乘实现
+// 入参: args 双精度源通道、单精度目标通道、像素数与3x3双精度矩阵参数结构体
+func mat3F64ToF32SIMD(args *mat3F64ToF32Args) {
+	mat3F64ToF32Go(args)
+}
+
+// clut3DTetraF64SIMD 回退至纯Go标量三维ICC查找表批量四面体插值实现
+// 入参: args 输入输出通道指针、CLUT表指针、网格尺寸与步长参数结构体
+func clut3DTetraF64SIMD(args *clut3DF64Args) {
+	clut3DTetraF64Go(args)
+}
+
+// clut4DF64SIMD 回退至纯Go标量四维ICC查找表批量四线性张量积插值实现
+// 入参: args 四输入三或四输出通道指针、CLUT表指针、网格尺寸与步长参数结构体
+func clut4DF64SIMD(args *clut4DF64Args) {
+	clut4DF64Go(args)
+}

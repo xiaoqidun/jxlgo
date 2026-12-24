@@ -17,7 +17,9 @@ package jxlgo
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
+	"sync/atomic"
 )
 
 // iccPCSXYZ与iccPCSLab定义ICC配置文件连接空间类型
@@ -34,8 +36,11 @@ const (
 	iccLUTMBA  = uint8(4)
 )
 
-// iccD50WhiteXYZ 保存ICC标准D50白点CIE XYZ参考坐标
-var iccD50WhiteXYZ = [3]float64{0.96420288, 1.0, 0.82490540}
+// iccD50WhiteXYZ与errCMSChunkUnsupported定义ICC标准D50白点坐标及CMS分块不支持内部哨兵错误
+var (
+	iccD50WhiteXYZ         = [3]float64{0.96420288, 1.0, 0.82490540}
+	errCMSChunkUnsupported = errors.New("cms chunk unsupported")
+)
 
 // builtinCMS 实现支持ICC v2/v4四面体CLUT、Matrix-TRC与可选黑点补偿的内置色彩管理系统
 type builtinCMS struct {
@@ -262,29 +267,108 @@ func (b builtinCMS) transformWithProfilesCtx(ctx context.Context, srcCE ColorEnc
 		for c := range lut.outCh {
 			outColor[c] = make([]float32, n)
 		}
-		for i := range n {
-			if i&4095 == 0 {
+		const dlChunkSize = 4096
+		canBatch := lut.canEvalBatch()
+		runLinkChunk := func(start, end int, inBuf, outBuf *[4][]float64) {
+			cnt := end - start
+			if canBatch {
+				if linkProf.colorSpace == "CMYK" {
+					for c := range 4 {
+						src := planes[c][start:end]
+						dst := inBuf[c][:cnt]
+						for i := range cnt {
+							dst[i] = 1.0 - clamp01(float64(src[i]))
+						}
+					}
+				} else {
+					for c := range lut.inCh {
+						src := planes[min(c, numColor-1)][start:end]
+						dst := inBuf[c][:cnt]
+						for i := range cnt {
+							dst[i] = clamp01(float64(src[i]))
+						}
+					}
+				}
+				lut.evalBatch(*inBuf, *outBuf, cnt)
+				for c := range lut.outCh {
+					src := outBuf[c][:cnt]
+					dst := outColor[c][start:end]
+					if linkProf.dstSpace == "CMYK" && lut.outCh == 4 {
+						for i := range cnt {
+							dst[i] = float32(1.0 - clamp01(src[i]))
+						}
+					} else {
+						for i := range cnt {
+							dst[i] = float32(src[i])
+						}
+					}
+				}
+				return
+			}
+			for i := start; i < end; i++ {
+				var in [4]float64
+				if linkProf.colorSpace == "CMYK" {
+					for c := range 4 {
+						in[c] = 1.0 - clamp01(float64(planes[c][i]))
+					}
+				} else {
+					for c := range lut.inCh {
+						in[c] = clamp01(float64(planes[min(c, numColor-1)][i]))
+					}
+				}
+				res := lut.eval(in)
+				for c := range lut.outCh {
+					if linkProf.dstSpace == "CMYK" && lut.outCh == 4 {
+						outColor[c][i] = float32(1.0 - clamp01(res[c]))
+					} else {
+						outColor[c][i] = float32(res[c])
+					}
+				}
+			}
+		}
+		chunks := (n + dlChunkSize - 1) / dlChunkSize
+		nw := resolveWorkers(0, chunks)
+		if nw <= 1 {
+			var inBuf, outBuf [4][]float64
+			if canBatch {
+				bLen := min(n, dlChunkSize)
+				slab := make([]float64, bLen*8)
+				for c := range 4 {
+					inBuf[c] = slab[c*bLen : (c+1)*bLen]
+					outBuf[c] = slab[(c+4)*bLen : (c+5)*bLen]
+				}
+			}
+			for start := 0; start < n; start += dlChunkSize {
 				if err := ctx.Err(); err != nil {
 					return nil, false, err
 				}
+				runLinkChunk(start, min(start+dlChunkSize, n), &inBuf, &outBuf)
 			}
-			var in [4]float64
-			if linkProf.colorSpace == "CMYK" {
-				for c := range 4 {
-					in[c] = 1.0 - clamp01(float64(planes[c][i]))
+		} else {
+			var next atomic.Int64
+			err := runWorkers(ctx, nw, nw, func(runCtx context.Context, _ int) error {
+				var inBuf, outBuf [4][]float64
+				if canBatch {
+					slab := make([]float64, dlChunkSize*8)
+					for c := range 4 {
+						inBuf[c] = slab[c*dlChunkSize : (c+1)*dlChunkSize]
+						outBuf[c] = slab[(c+4)*dlChunkSize : (c+5)*dlChunkSize]
+					}
 				}
-			} else {
-				for c := range lut.inCh {
-					in[c] = clamp01(float64(planes[min(c, numColor-1)][i]))
+				for {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					ci := int(next.Add(1) - 1)
+					if ci >= chunks {
+						return nil
+					}
+					start := ci * dlChunkSize
+					runLinkChunk(start, min(start+dlChunkSize, n), &inBuf, &outBuf)
 				}
-			}
-			res := lut.eval(in)
-			for c := range lut.outCh {
-				if linkProf.dstSpace == "CMYK" && lut.outCh == 4 {
-					outColor[c][i] = float32(1.0 - clamp01(res[c]))
-				} else {
-					outColor[c][i] = float32(res[c])
-				}
+			})
+			if err != nil {
+				return nil, false, err
 			}
 		}
 		extraStart := numColor
@@ -353,87 +437,171 @@ func (b builtinCMS) transformWithProfilesCtx(ctx context.Context, srcCE ColorEnc
 	}
 	const chunkSize = 4096
 	bufLen := min(n, chunkSize)
-	xyzX := make([]float64, bufLen)
-	xyzY := make([]float64, bufLen)
-	xyzZ := make([]float64, bufLen)
 	inChCount := numColor
 	if isCMYKInput && inChCount < 4 {
 		inChCount = 4
 	}
-	chunkIn := make([][]float32, inChCount)
-	var tmpBuf [3][]float32
-	if srcProf == nil || srcProf.hasCICP {
-		for c := range 3 {
-			tmpBuf[c] = make([]float32, bufLen)
+	needTmp := srcProf == nil || srcProf.hasCICP
+	needCLUTWork := (srcProf != nil && pickICCLUT(srcProf.a2b, intent) != nil) || (dstProf != nil && pickICCLUT(dstProf.b2a, intent) != nil)
+	allocWorkerBufs := func(sz int) ([]float64, []float64, []float64, [3][]float32, *[8][]float64, [][]float32) {
+		xyzSlab := make([]float64, sz*3)
+		var tb [3][]float32
+		if needTmp {
+			tSlab := make([]float32, sz*3)
+			tb[0], tb[1], tb[2] = tSlab[:sz], tSlab[sz:sz*2], tSlab[sz*2:sz*3]
 		}
+		var cw *[8][]float64
+		if needCLUTWork {
+			cSlab := make([]float64, sz*8)
+			var w [8][]float64
+			for c := range 8 {
+				w[c] = cSlab[c*sz : (c+1)*sz]
+			}
+			cw = &w
+		}
+		return xyzSlab[:sz], xyzSlab[sz : sz*2], xyzSlab[sz*2 : sz*3], tb, cw, make([][]float32, inChCount)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 	var srcMatCache *mat3
 	var dstMatCache *mat3
-	var outColor [][]float32
-	var chunkOutBuf [][]float32
-	for start := 0; start < n; start += chunkSize {
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
-		}
-		end := min(start+chunkSize, n)
-		cnt := end - start
-		for c := range inChCount {
-			chunkIn[c] = planes[c][start:end]
-		}
-		cx, cy, cz := xyzX[:cnt], xyzY[:cnt], xyzZ[:cnt]
-		if srcProf != nil {
-			if !srcProf.toXYZD50WithNitsBuf(chunkIn, numColor, intent, srcNits, cx, cy, cz, &tmpBuf, &srcMatCache) {
-				return nil, false, nil
-			}
-		} else {
-			if !enumPlanesToXYZD50Buf(srcCE, chunkIn, numColor, intent, srcNits, oim, cx, cy, cz, &tmpBuf, &srcMatCache) {
-				return nil, false, nil
-			}
-		}
-		if scaleNits != 1.0 {
-			if useBPC && srcBP > 0 {
-				applyBPCXYZD50(cx, cy, cz, srcBP, 0)
-			}
-			for i := range cnt {
-				cx[i] *= scaleNits
-				cy[i] *= scaleNits
-				cz[i] *= scaleNits
-			}
-			if useBPC && dstBP > 0 {
-				applyBPCXYZD50(cx, cy, cz, 0, dstBP)
-			}
-		} else if useBPC {
-			applyBPCXYZD50(cx, cy, cz, srcBP, dstBP)
-		}
-		var dstSlices [][]float32
-		if outColor != nil {
-			for c := range outColor {
-				chunkOutBuf[c] = outColor[c][start:end]
-			}
-			dstSlices = chunkOutBuf
-		}
-		var chunkOut [][]float32
-		var ok bool
-		if dstProf != nil {
-			chunkOut, ok = dstProf.fromXYZD50WithNitsBuf(cx, cy, cz, intent, dstNits, dstSlices, &dstMatCache)
-		} else {
-			chunkOut, ok = enumPlanesFromXYZD50Buf(dstCE, intent, dstNits, oim, cx, cy, cz, dstSlices, &dstMatCache)
-		}
-		if !ok {
+	xyzX, xyzY, xyzZ, tmpBuf, clutWork, chunkIn := allocWorkerBufs(bufLen)
+	firstEnd := bufLen
+	for c := range inChCount {
+		chunkIn[c] = planes[c][:firstEnd]
+	}
+	cx0, cy0, cz0 := xyzX[:firstEnd], xyzY[:firstEnd], xyzZ[:firstEnd]
+	if srcProf != nil {
+		if !srcProf.toXYZD50WithNitsBuf(chunkIn, numColor, intent, srcNits, cx0, cy0, cz0, &tmpBuf, &srcMatCache, clutWork) {
 			return nil, false, nil
 		}
-		if start == 0 && end == n {
-			outColor = chunkOut
-		} else if outColor == nil {
-			outColor = make([][]float32, len(chunkOut))
-			chunkOutBuf = make([][]float32, len(chunkOut))
-			for c := range chunkOut {
-				outColor[c] = make([]float32, n)
-				copy(outColor[c][start:end], chunkOut[c])
+	} else {
+		if !enumPlanesToXYZD50Buf(srcCE, chunkIn, numColor, intent, srcNits, oim, cx0, cy0, cz0, &tmpBuf, &srcMatCache) {
+			return nil, false, nil
+		}
+	}
+	if scaleNits != 1.0 {
+		if useBPC && srcBP > 0 {
+			applyBPCXYZD50(cx0, cy0, cz0, srcBP, 0)
+		}
+		for i := range firstEnd {
+			cx0[i] *= scaleNits
+			cy0[i] *= scaleNits
+			cz0[i] *= scaleNits
+		}
+		if useBPC && dstBP > 0 {
+			applyBPCXYZD50(cx0, cy0, cz0, 0, dstBP)
+		}
+	} else if useBPC {
+		applyBPCXYZD50(cx0, cy0, cz0, srcBP, dstBP)
+	}
+	var firstOut [][]float32
+	var ok bool
+	if dstProf != nil {
+		firstOut, ok = dstProf.fromXYZD50WithNitsBuf(cx0, cy0, cz0, intent, dstNits, nil, &dstMatCache, clutWork)
+	} else {
+		firstOut, ok = enumPlanesFromXYZD50Buf(dstCE, intent, dstNits, oim, cx0, cy0, cz0, nil, &dstMatCache)
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	var outColor [][]float32
+	if firstEnd == n {
+		outColor = firstOut
+	} else {
+		outColor = make([][]float32, len(firstOut))
+		for c := range firstOut {
+			outColor[c] = make([]float32, n)
+			copy(outColor[c][:firstEnd], firstOut[c])
+		}
+		remChunks := (n - firstEnd + chunkSize - 1) / chunkSize
+		nw := resolveWorkers(0, remChunks)
+		runChunk := func(start, end int, wx, wy, wz []float64, wt *[3][]float32, wc *[8][]float64, wIn, wOut [][]float32, sm, dm *mat3) bool {
+			cnt := end - start
+			for c := range inChCount {
+				wIn[c] = planes[c][start:end]
 			}
-		} else if len(dstSlices) != len(chunkOut) || &chunkOut[0][0] != &dstSlices[0][0] {
-			for c := range chunkOut {
-				copy(outColor[c][start:end], chunkOut[c])
+			cx, cy, cz := wx[:cnt], wy[:cnt], wz[:cnt]
+			smPtr, dmPtr := sm, dm
+			if srcProf != nil {
+				if !srcProf.toXYZD50WithNitsBuf(wIn, numColor, intent, srcNits, cx, cy, cz, wt, &smPtr, wc) {
+					return false
+				}
+			} else {
+				if !enumPlanesToXYZD50Buf(srcCE, wIn, numColor, intent, srcNits, oim, cx, cy, cz, wt, &smPtr) {
+					return false
+				}
+			}
+			if scaleNits != 1.0 {
+				if useBPC && srcBP > 0 {
+					applyBPCXYZD50(cx, cy, cz, srcBP, 0)
+				}
+				for i := range cnt {
+					cx[i] *= scaleNits
+					cy[i] *= scaleNits
+					cz[i] *= scaleNits
+				}
+				if useBPC && dstBP > 0 {
+					applyBPCXYZD50(cx, cy, cz, 0, dstBP)
+				}
+			} else if useBPC {
+				applyBPCXYZD50(cx, cy, cz, srcBP, dstBP)
+			}
+			for c := range outColor {
+				wOut[c] = outColor[c][start:end]
+			}
+			var chunkOut [][]float32
+			var cok bool
+			if dstProf != nil {
+				chunkOut, cok = dstProf.fromXYZD50WithNitsBuf(cx, cy, cz, intent, dstNits, wOut, &dmPtr, wc)
+			} else {
+				chunkOut, cok = enumPlanesFromXYZD50Buf(dstCE, intent, dstNits, oim, cx, cy, cz, wOut, &dmPtr)
+			}
+			if !cok {
+				return false
+			}
+			if len(wOut) != len(chunkOut) || &chunkOut[0][0] != &wOut[0][0] {
+				for c := range chunkOut {
+					copy(outColor[c][start:end], chunkOut[c])
+				}
+			}
+			return true
+		}
+		if nw <= 1 {
+			chunkOutBuf := make([][]float32, len(outColor))
+			for start := firstEnd; start < n; start += chunkSize {
+				if err := ctx.Err(); err != nil {
+					return nil, false, err
+				}
+				if !runChunk(start, min(start+chunkSize, n), xyzX, xyzY, xyzZ, &tmpBuf, clutWork, chunkIn, chunkOutBuf, srcMatCache, dstMatCache) {
+					return nil, false, nil
+				}
+			}
+		} else {
+			var next atomic.Int64
+			err := runWorkers(ctx, nw, nw, func(runCtx context.Context, _ int) error {
+				wx, wy, wz, wt, wc, wIn := allocWorkerBufs(chunkSize)
+				wOut := make([][]float32, len(outColor))
+				for {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
+					ci := int(next.Add(1) - 1)
+					if ci >= remChunks {
+						return nil
+					}
+					start := firstEnd + ci*chunkSize
+					if !runChunk(start, min(start+chunkSize, n), wx, wy, wz, &wt, wc, wIn, wOut, srcMatCache, dstMatCache) {
+						return errCMSChunkUnsupported
+					}
+				}
+			})
+			if err != nil {
+				if errors.Is(err, errCMSChunkUnsupported) {
+					return nil, false, nil
+				}
+				return nil, false, err
 			}
 		}
 	}
@@ -754,7 +922,7 @@ func parseICCMft(data []byte, is16 bool, pcs uint8, inputSpace string, isAToB bo
 		}
 		inCurves[c] = iccCurve{kind: 2, lut: lut}
 	}
-	clut := make([]float64, clutSamples)
+	clut := make([]float64, clutSamples, clutSamples+1)
 	for i := range clut {
 		if is16 {
 			clut[i] = float64(binary.BigEndian.Uint16(data[off:off+2])) / 65535.0
@@ -908,7 +1076,7 @@ func parseICCMAB(data []byte, isAToB bool, pcs uint8) *iccLUTPipeline {
 		if samples > 1<<24 || dataLen-(offCLUT+20) < samples*uint64(prec) {
 			return nil
 		}
-		clut = make([]float64, samples)
+		clut = make([]float64, samples, samples+1)
 		pos := oc + 20
 		for i := range clut {
 			if prec == 2 {
@@ -1136,6 +1304,302 @@ func (p *iccLUTPipeline) eval(in [4]float64) [4]float64 {
 	return v
 }
 
+// canEvalBatch 判断当前CLUT管线是否满足3D或4D批量SIMD插值路径条件
+// 返回: bool 可执行批量SIMD求值时返回true
+func (p *iccLUTPipeline) canEvalBatch() bool {
+	if (p.inCh != 3 && p.inCh != 4) || (p.outCh != 3 && p.outCh != 4) {
+		return false
+	}
+	if len(p.clutData) > 0 && p.outCh == 3 && cap(p.clutData) <= len(p.clutData) {
+		return false
+	}
+	return true
+}
+
+// evalCLUTBatch 按通道平面批量调用3D四面体或4D张量积SIMD核执行CLUT插值
+// 入参: in 归一化输入通道切片组, out 目标输出通道切片组, n 像素数量
+func (p *iccLUTPipeline) evalCLUTBatch(in, out [4][]float64, n int) {
+	if n <= 0 {
+		return
+	}
+	if p.inCh == 3 {
+		s2 := p.outCh
+		s1 := p.grid[2] * s2
+		s0 := p.grid[1] * s1
+		var out3 *float64
+		if p.outCh == 4 {
+			out3 = &out[3][0]
+		}
+		args := clut3DF64Args{
+			in0:   &in[0][0],
+			in1:   &in[1][0],
+			in2:   &in[2][0],
+			out0:  &out[0][0],
+			out1:  &out[1][0],
+			out2:  &out[2][0],
+			out3:  out3,
+			clut:  &p.clutData[0],
+			n:     int64(n),
+			g0:    int64(p.grid[0]),
+			g1:    int64(p.grid[1]),
+			g2:    int64(p.grid[2]),
+			s0:    int64(s0),
+			s1:    int64(s1),
+			s2:    int64(s2),
+			outCh: int64(p.outCh),
+		}
+		clut3DTetraF64SIMD(&args)
+		return
+	}
+	s3 := p.outCh
+	s2 := p.grid[3] * s3
+	s1 := p.grid[2] * s2
+	s0 := p.grid[1] * s1
+	var out3 *float64
+	if p.outCh == 4 {
+		out3 = &out[3][0]
+	}
+	args := clut4DF64Args{
+		in0:   &in[0][0],
+		in1:   &in[1][0],
+		in2:   &in[2][0],
+		in3:   &in[3][0],
+		out0:  &out[0][0],
+		out1:  &out[1][0],
+		out2:  &out[2][0],
+		out3:  out3,
+		clut:  &p.clutData[0],
+		n:     int64(n),
+		g0:    int64(p.grid[0]),
+		g1:    int64(p.grid[1]),
+		g2:    int64(p.grid[2]),
+		g3:    int64(p.grid[3]),
+		s0:    int64(s0),
+		s1:    int64(s1),
+		s2:    int64(s2),
+		s3:    int64(s3),
+		outCh: int64(p.outCh),
+	}
+	clut4DF64SIMD(&args)
+}
+
+// applyICCCurveToLinearF64 原地批量对双精度切片应用ICC电光曲线变换
+// 入参: c ICC曲线指针, vals 待原地变换双精度切片, clampIn 是否在求值前钳位输入至单位区间
+func applyICCCurveToLinearF64(c *iccCurve, vals []float64, clampIn bool) {
+	n := len(vals)
+	if n == 0 {
+		return
+	}
+	_ = vals[n-1]
+	switch c.kind {
+	case 0:
+		if clampIn {
+			for i := range n {
+				vals[i] = clamp01(vals[i])
+			}
+		}
+	case 2:
+		lut := c.lut
+		ln := len(lut)
+		if ln == 2 && lut[0] == 0 && lut[1] == 1 {
+			for i := range n {
+				vals[i] = clamp01(vals[i])
+			}
+			return
+		}
+		scale := float64(ln - 1)
+		maxIdx := ln - 2
+		loVal, hiVal := lut[0], lut[ln-1]
+		for i := range n {
+			x := vals[i]
+			if !(x > 0) {
+				vals[i] = loVal
+				continue
+			}
+			if x >= 1 {
+				vals[i] = hiVal
+				continue
+			}
+			pos := x * scale
+			idx := min(int(pos), maxIdx)
+			frac := pos - float64(idx)
+			vals[i] = lut[idx]*(1.0-frac) + lut[idx+1]*frac
+		}
+	default:
+		if clampIn {
+			for i := range n {
+				vals[i] = c.toLinear(clamp01(vals[i]))
+			}
+			return
+		}
+		for i := range n {
+			vals[i] = c.toLinear(vals[i])
+		}
+	}
+}
+
+// applyICCCurveToLinearF32ToF64 批量将单精度输入切片经ICC电光曲线写入双精度输出切片
+// 入参: c ICC曲线指针, src 单精度源切片, dst 双精度目标切片
+func applyICCCurveToLinearF32ToF64(c *iccCurve, src []float32, dst []float64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = dst[n-1]
+	switch c.kind {
+	case 0:
+		for i := range n {
+			dst[i] = float64(src[i])
+		}
+	case 2:
+		lut := c.lut
+		ln := len(lut)
+		scale := float64(ln - 1)
+		maxIdx := ln - 2
+		loVal, hiVal := lut[0], lut[ln-1]
+		for i := range n {
+			x := float64(src[i])
+			if !(x > 0) {
+				dst[i] = loVal
+				continue
+			}
+			if x >= 1 {
+				dst[i] = hiVal
+				continue
+			}
+			pos := x * scale
+			idx := min(int(pos), maxIdx)
+			frac := pos - float64(idx)
+			dst[i] = lut[idx]*(1.0-frac) + lut[idx+1]*frac
+		}
+	default:
+		for i := range n {
+			dst[i] = c.toLinear(float64(src[i]))
+		}
+	}
+}
+
+// applyICCCurveFromLinearF64ToF32 批量将双精度线性输入切片经ICC逆电光曲线写入单精度输出切片
+// 入参: c ICC曲线指针, src 双精度源切片, dst 单精度目标切片
+func applyICCCurveFromLinearF64ToF32(c *iccCurve, src []float64, dst []float32) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = dst[n-1]
+	if c.kind == 0 {
+		for i := range n {
+			dst[i] = float32(src[i])
+		}
+		return
+	}
+	for i := range n {
+		dst[i] = float32(c.fromLinear(src[i]))
+	}
+}
+
+// evalBatch 按通道平面批量执行完整的ICC CLUT查找表管线变换
+// 入参: in 归一化输入通道切片组（原地可用作工作缓冲）, out 目标输出通道切片组, n 像素数量
+func (p *iccLUTPipeline) evalBatch(in, out [4][]float64, n int) {
+	if n <= 0 {
+		return
+	}
+	switch p.kind {
+	case iccLUTMft1, iccLUTMft2:
+		if p.hasMat {
+			ma := mat3F64Args{x: &in[0][0], y: &in[1][0], z: &in[2][0], n: int64(n), mat: [9]float64(p.mat)}
+			mat3F64InPlaceSIMD(&ma)
+			for c := range 3 {
+				s := in[c][:n]
+				for i := range n {
+					s[i] = clamp01(s[i])
+				}
+			}
+		}
+		for c := range p.inCh {
+			applyICCCurveToLinearF64(&p.inCurves[c], in[c][:n], false)
+		}
+		p.evalCLUTBatch(in, out, n)
+		for c := range p.outCh {
+			applyICCCurveToLinearF64(&p.outCurves[c], out[c][:n], false)
+		}
+	case iccLUTMAB:
+		if len(p.inCurves) == p.inCh {
+			for c := range p.inCh {
+				applyICCCurveToLinearF64(&p.inCurves[c], in[c][:n], true)
+			}
+		}
+		if len(p.clutData) > 0 {
+			p.evalCLUTBatch(in, out, n)
+		} else {
+			copyCh := min(p.inCh, p.outCh)
+			for c := range copyCh {
+				copy(out[c][:n], in[c][:n])
+			}
+			for c := copyCh; c < p.outCh; c++ {
+				clear(out[c][:n])
+			}
+		}
+		if len(p.mCurves) == p.outCh {
+			for c := range p.outCh {
+				applyICCCurveToLinearF64(&p.mCurves[c], out[c][:n], true)
+			}
+		}
+		if p.hasMat {
+			ma := mat3F64Args{x: &out[0][0], y: &out[1][0], z: &out[2][0], n: int64(n), mat: [9]float64(p.mat)}
+			mat3F64InPlaceSIMD(&ma)
+			for c := range 3 {
+				s := out[c][:n]
+				off := p.matOff[c]
+				for i := range n {
+					s[i] = clamp01(s[i] + off)
+				}
+			}
+		}
+		for c := range p.outCh {
+			applyICCCurveToLinearF64(&p.outCurves[c], out[c][:n], true)
+		}
+	case iccLUTMBA:
+		for c := range p.inCh {
+			applyICCCurveToLinearF64(&p.inCurves[c], in[c][:n], true)
+		}
+		if p.hasMat {
+			ma := mat3F64Args{x: &in[0][0], y: &in[1][0], z: &in[2][0], n: int64(n), mat: [9]float64(p.mat)}
+			mat3F64InPlaceSIMD(&ma)
+			for c := range 3 {
+				s := in[c][:n]
+				off := p.matOff[c]
+				for i := range n {
+					s[i] = clamp01(s[i] + off)
+				}
+			}
+		}
+		if len(p.mCurves) == p.inCh {
+			for c := range p.inCh {
+				applyICCCurveToLinearF64(&p.mCurves[c], in[c][:n], true)
+			}
+		}
+		if len(p.clutData) > 0 {
+			p.evalCLUTBatch(in, out, n)
+		} else {
+			copyCh := min(p.inCh, p.outCh)
+			for c := range copyCh {
+				copy(out[c][:n], in[c][:n])
+			}
+			for c := copyCh; c < p.outCh; c++ {
+				clear(out[c][:n])
+			}
+		}
+		if len(p.outCurves) == p.outCh {
+			for c := range p.outCh {
+				applyICCCurveToLinearF64(&p.outCurves[c], out[c][:n], true)
+			}
+		}
+	}
+}
+
 // pickICCLUT 按渲染意图从3槽LUT表中选择最匹配管线并在缺失时依次回退至可用槽表
 // 入参: tbls 感知、相对色度与饱和度3个槽位的LUT管线数组, intent 目标渲染意图
 // 返回: *iccLUTPipeline 选中的LUT管线，全部为空时返回nil
@@ -1276,29 +1740,36 @@ func (p *iccProfileParsed) blackPointYForDir(intent RenderingIntent, isDst bool)
 }
 
 // toXYZD50WithNitsBuf 将源ICC设备像素平面转换至CIE XYZ D50连接空间，复用外部缓冲与矩阵缓存以减少分块堆分配
-// 入参: planes 输入通道平面切片, numColor 源主色通道数, intent 渲染意图, srcNits 源峰值亮度, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量, tmp 可选复用的三通道临时缓冲, matCache 可选枚举源矩阵缓存指针
+// 入参: planes 输入通道平面切片, numColor 源主色通道数, intent 渲染意图, srcNits 源峰值亮度, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量, tmp 可选复用的三通道临时缓冲, matCache 可选枚举源矩阵缓存指针, clutWork 可选复用的CLUT工作缓冲
 // 返回: bool 是否成功完成转换
-func (p *iccProfileParsed) toXYZD50WithNitsBuf(planes [][]float32, numColor int, intent RenderingIntent, srcNits float32, xyzX, xyzY, xyzZ []float64, tmp *[3][]float32, matCache **mat3) bool {
+func (p *iccProfileParsed) toXYZD50WithNitsBuf(planes [][]float32, numColor int, intent RenderingIntent, srcNits float32, xyzX, xyzY, xyzZ []float64, tmp *[3][]float32, matCache **mat3, clutWork *[8][]float64) bool {
 	if p.hasCICP && (numColor == 3 || numColor == 1) && (isHDRTransfer(p.cicpCE) || (p.mtrc == nil && pickICCLUT(p.a2b, intent) == nil)) {
 		return enumPlanesToXYZD50Buf(p.cicpCE, planes, numColor, intent, srcNits, defaultOpsinInverseMatrix, xyzX, xyzY, xyzZ, tmp, matCache)
 	}
-	return p.toXYZD50(planes, numColor, intent, xyzX, xyzY, xyzZ)
+	return p.toXYZD50Work(planes, numColor, intent, xyzX, xyzY, xyzZ, clutWork)
 }
 
 // fromXYZD50WithNitsBuf 将CIE XYZ D50连接空间像素转换至目标ICC设备色彩空间平面，优先原地写入dst并复用矩阵缓存
-// 入参: xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量, intent 渲染意图, dstNits 目标峰值亮度, dst 可选目标输出切片, matCache 可选枚举目标矩阵缓存指针
+// 入参: xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量, intent 渲染意图, dstNits 目标峰值亮度, dst 可选目标输出切片, matCache 可选枚举目标矩阵缓存指针, clutWork 可选复用的CLUT工作缓冲
 // 返回: [][]float32 目标设备色彩通道平面, bool 是否成功完成转换
-func (p *iccProfileParsed) fromXYZD50WithNitsBuf(xyzX, xyzY, xyzZ []float64, intent RenderingIntent, dstNits float32, dst [][]float32, matCache **mat3) ([][]float32, bool) {
+func (p *iccProfileParsed) fromXYZD50WithNitsBuf(xyzX, xyzY, xyzZ []float64, intent RenderingIntent, dstNits float32, dst [][]float32, matCache **mat3, clutWork *[8][]float64) ([][]float32, bool) {
 	if p.hasCICP && (isHDRTransfer(p.cicpCE) || (p.mtrc == nil && pickICCLUT(p.b2a, intent) == nil)) {
 		return enumPlanesFromXYZD50Buf(p.cicpCE, intent, dstNits, defaultOpsinInverseMatrix, xyzX, xyzY, xyzZ, dst, matCache)
 	}
-	return p.fromXYZD50Buf(xyzX, xyzY, xyzZ, intent, dst)
+	return p.fromXYZD50Work(xyzX, xyzY, xyzZ, intent, dst, clutWork)
 }
 
 // toXYZD50 将源ICC设备像素平面转换至CIE XYZ D50连接空间
 // 入参: planes 输入通道平面切片, numColor 源主色通道数, intent 渲染意图, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量
 // 返回: bool 是否成功完成转换
 func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent RenderingIntent, xyzX, xyzY, xyzZ []float64) bool {
+	return p.toXYZD50Work(planes, numColor, intent, xyzX, xyzY, xyzZ, nil)
+}
+
+// toXYZD50Work 使用可选复用的CLUT工作缓冲与SIMD核将源ICC设备像素平面转换至CIE XYZ D50连接空间
+// 入参: planes 输入通道平面切片, numColor 源主色通道数, intent 渲染意图, xyzX 输出X分量, xyzY 输出Y分量, xyzZ 输出Z分量, clutWork 可选复用的8通道CLUT工作缓冲
+// 返回: bool 是否成功完成转换
+func (p *iccProfileParsed) toXYZD50Work(planes [][]float32, numColor int, intent RenderingIntent, xyzX, xyzY, xyzZ []float64, clutWork *[8][]float64) bool {
 	n := len(xyzX)
 	lut := pickICCLUT(p.a2b, intent)
 	if (intent == IntentRelative || intent == IntentAbsolute) && p.a2b[1] == nil && p.mtrc != nil {
@@ -1308,20 +1779,42 @@ func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent Ren
 		if lut.outCh != 3 {
 			return false
 		}
+		getWork := func() ([4][]float64, [4][]float64) {
+			if clutWork != nil && len(clutWork[0]) >= n {
+				return [4][]float64{clutWork[0][:n], clutWork[1][:n], clutWork[2][:n], clutWork[3][:n]},
+					[4][]float64{clutWork[4][:n], clutWork[5][:n], clutWork[6][:n], clutWork[7][:n]}
+			}
+			slab := make([]float64, n*8)
+			return [4][]float64{slab[:n], slab[n : n*2], slab[n*2 : n*3], slab[n*3 : n*4]},
+				[4][]float64{slab[n*4 : n*5], slab[n*5 : n*6], slab[n*6 : n*7], slab[n*7 : n*8]}
+		}
 		switch p.colorSpace {
 		case "CMYK":
 			if len(planes) < 4 || lut.inCh != 4 {
 				return false
 			}
-			for i := range n {
-				in := [4]float64{
-					1.0 - clamp01(float64(planes[0][i])),
-					1.0 - clamp01(float64(planes[1][i])),
-					1.0 - clamp01(float64(planes[2][i])),
-					1.0 - clamp01(float64(planes[3][i])),
+			if n > 0 && lut.canEvalBatch() {
+				inBuf, outBuf := getWork()
+				for c := range 4 {
+					src := planes[c][:n]
+					dst := inBuf[c]
+					for i := range n {
+						dst[i] = 1.0 - clamp01(float64(src[i]))
+					}
 				}
-				out := lut.eval(in)
-				xyzX[i], xyzY[i], xyzZ[i] = iccPCSToXYZD50(out, lut.pcs, lut.kind)
+				lut.evalBatch(inBuf, outBuf, n)
+				iccPCSBatchToXYZD50(outBuf[0], outBuf[1], outBuf[2], xyzX, xyzY, xyzZ, lut.pcs, lut.kind)
+			} else {
+				for i := range n {
+					in := [4]float64{
+						1.0 - clamp01(float64(planes[0][i])),
+						1.0 - clamp01(float64(planes[1][i])),
+						1.0 - clamp01(float64(planes[2][i])),
+						1.0 - clamp01(float64(planes[3][i])),
+					}
+					out := lut.eval(in)
+					xyzX[i], xyzY[i], xyzZ[i] = iccPCSToXYZD50(out, lut.pcs, lut.kind)
+				}
 			}
 		case "GRAY":
 			if lut.inCh != 1 || numColor < 1 {
@@ -1336,14 +1829,27 @@ func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent Ren
 			if lut.inCh != 3 || numColor < 1 {
 				return false
 			}
-			for i := range n {
-				var in [4]float64
+			if n > 0 && lut.canEvalBatch() {
+				inBuf, outBuf := getWork()
 				for c := range 3 {
-					srcC := min(c, numColor-1)
-					in[c] = clamp01(float64(planes[srcC][i]))
+					src := planes[min(c, numColor-1)][:n]
+					dst := inBuf[c]
+					for i := range n {
+						dst[i] = clamp01(float64(src[i]))
+					}
 				}
-				out := lut.eval(in)
-				xyzX[i], xyzY[i], xyzZ[i] = iccPCSToXYZD50(out, lut.pcs, lut.kind)
+				lut.evalBatch(inBuf, outBuf, n)
+				iccPCSBatchToXYZD50(outBuf[0], outBuf[1], outBuf[2], xyzX, xyzY, xyzZ, lut.pcs, lut.kind)
+			} else {
+				for i := range n {
+					var in [4]float64
+					for c := range 3 {
+						srcC := min(c, numColor-1)
+						in[c] = clamp01(float64(planes[srcC][i]))
+					}
+					out := lut.eval(in)
+					xyzX[i], xyzY[i], xyzZ[i] = iccPCSToXYZD50(out, lut.pcs, lut.kind)
+				}
 			}
 		default:
 			return false
@@ -1364,14 +1870,15 @@ func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent Ren
 		p.applyAbsIntentSrc(intent, xyzX, xyzY, xyzZ)
 		return true
 	}
-	p0 := planes[0]
-	p1 := planes[min(1, numColor-1)]
-	p2 := planes[min(2, numColor-1)]
-	for i := range n {
-		lr := p.mtrc.trc[0].toLinear(float64(p0[i]))
-		lg := p.mtrc.trc[1].toLinear(float64(p1[i]))
-		lb := p.mtrc.trc[2].toLinear(float64(p2[i]))
-		xyzX[i], xyzY[i], xyzZ[i] = mat3Vec(p.rgbToXYZD50, lr, lg, lb)
+	if n > 0 {
+		p0 := planes[0][:n]
+		p1 := planes[min(1, numColor-1)][:n]
+		p2 := planes[min(2, numColor-1)][:n]
+		applyICCCurveToLinearF32ToF64(&p.mtrc.trc[0], p0, xyzX)
+		applyICCCurveToLinearF32ToF64(&p.mtrc.trc[1], p1, xyzY)
+		applyICCCurveToLinearF32ToF64(&p.mtrc.trc[2], p2, xyzZ)
+		ma := mat3F64Args{x: &xyzX[0], y: &xyzY[0], z: &xyzZ[0], n: int64(n), mat: [9]float64(p.rgbToXYZD50)}
+		mat3F64InPlaceSIMD(&ma)
 	}
 	p.applyAbsIntentSrc(intent, xyzX, xyzY, xyzZ)
 	return true
@@ -1381,6 +1888,13 @@ func (p *iccProfileParsed) toXYZD50(planes [][]float32, numColor int, intent Ren
 // 入参: xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量, intent 渲染意图, dst 可选目标输出切片
 // 返回: [][]float32 目标设备色彩通道平面, bool 是否成功完成转换
 func (p *iccProfileParsed) fromXYZD50Buf(xyzX, xyzY, xyzZ []float64, intent RenderingIntent, dst [][]float32) ([][]float32, bool) {
+	return p.fromXYZD50Work(xyzX, xyzY, xyzZ, intent, dst, nil)
+}
+
+// fromXYZD50Work 使用可选复用的CLUT工作缓冲与SIMD核将CIE XYZ D50连接空间像素转换至目标ICC设备色彩空间平面
+// 入参: xyzX 输入X分量, xyzY 输入Y分量, xyzZ 输入Z分量, intent 渲染意图, dst 可选目标输出切片, clutWork 可选复用的8通道CLUT工作缓冲
+// 返回: [][]float32 目标设备色彩通道平面, bool 是否成功完成转换
+func (p *iccProfileParsed) fromXYZD50Work(xyzX, xyzY, xyzZ []float64, intent RenderingIntent, dst [][]float32, clutWork *[8][]float64) ([][]float32, bool) {
 	n := len(xyzX)
 	p.applyAbsIntentDst(intent, xyzX, xyzY, xyzZ)
 	lut := pickICCLUT(p.b2a, intent)
@@ -1389,24 +1903,59 @@ func (p *iccProfileParsed) fromXYZD50Buf(xyzX, xyzY, xyzZ []float64, intent Rend
 	}
 	if lut != nil && lut.inCh == 3 {
 		outCh := lut.outCh
+		getWork := func() ([4][]float64, [4][]float64) {
+			if clutWork != nil && len(clutWork[0]) >= n {
+				return [4][]float64{clutWork[0][:n], clutWork[1][:n], clutWork[2][:n], clutWork[3][:n]},
+					[4][]float64{clutWork[4][:n], clutWork[5][:n], clutWork[6][:n], clutWork[7][:n]}
+			}
+			slab := make([]float64, n*8)
+			return [4][]float64{slab[:n], slab[n : n*2], slab[n*2 : n*3], slab[n*3 : n*4]},
+				[4][]float64{slab[n*4 : n*5], slab[n*5 : n*6], slab[n*6 : n*7], slab[n*7 : n*8]}
+		}
 		if p.colorSpace == "CMYK" && outCh == 4 {
 			out := allocCMSOutPlanes(dst, 4, n)
-			for i := range n {
-				in := xyzD50ToICCPCS(xyzX[i], xyzY[i], xyzZ[i], lut.pcs, lut.kind)
-				res := lut.eval(in)
+			if n > 0 && lut.canEvalBatch() {
+				inBuf, outBuf := getWork()
+				xyzD50BatchToICCPCS(xyzX, xyzY, xyzZ, inBuf[0], inBuf[1], inBuf[2], lut.pcs, lut.kind)
+				lut.evalBatch(inBuf, outBuf, n)
 				for c := range 4 {
-					out[c][i] = float32(1.0 - clamp01(res[c]))
+					src := outBuf[c]
+					dstC := out[c]
+					for i := range n {
+						dstC[i] = float32(1.0 - clamp01(src[i]))
+					}
+				}
+			} else {
+				for i := range n {
+					in := xyzD50ToICCPCS(xyzX[i], xyzY[i], xyzZ[i], lut.pcs, lut.kind)
+					res := lut.eval(in)
+					for c := range 4 {
+						out[c][i] = float32(1.0 - clamp01(res[c]))
+					}
 				}
 			}
 			return out, true
 		}
 		if (p.colorSpace == "GRAY" && outCh == 1) || (p.colorSpace == "RGB " && outCh == 3) {
 			out := allocCMSOutPlanes(dst, outCh, n)
-			for i := range n {
-				in := xyzD50ToICCPCS(xyzX[i], xyzY[i], xyzZ[i], lut.pcs, lut.kind)
-				res := lut.eval(in)
-				for c := range outCh {
-					out[c][i] = float32(res[c])
+			if n > 0 && outCh == 3 && lut.canEvalBatch() {
+				inBuf, outBuf := getWork()
+				xyzD50BatchToICCPCS(xyzX, xyzY, xyzZ, inBuf[0], inBuf[1], inBuf[2], lut.pcs, lut.kind)
+				lut.evalBatch(inBuf, outBuf, n)
+				for c := range 3 {
+					src := outBuf[c]
+					dstC := out[c]
+					for i := range n {
+						dstC[i] = float32(src[i])
+					}
+				}
+			} else {
+				for i := range n {
+					in := xyzD50ToICCPCS(xyzX[i], xyzY[i], xyzZ[i], lut.pcs, lut.kind)
+					res := lut.eval(in)
+					for c := range outCh {
+						out[c][i] = float32(res[c])
+					}
 				}
 			}
 			return out, true
@@ -1427,15 +1976,90 @@ func (p *iccProfileParsed) fromXYZD50Buf(xyzX, xyzY, xyzZ []float64, intent Rend
 		return nil, false
 	}
 	out := allocCMSOutPlanes(dst, 3, n)
-	r, g, b := out[0], out[1], out[2]
-	fromXYZD50Mat := p.xyzD50ToRGB
-	for i := range n {
-		lr, lg, lb := mat3Vec(fromXYZD50Mat, xyzX[i], xyzY[i], xyzZ[i])
-		r[i] = float32(p.mtrc.trc[0].fromLinear(lr))
-		g[i] = float32(p.mtrc.trc[1].fromLinear(lg))
-		b[i] = float32(p.mtrc.trc[2].fromLinear(lb))
+	if n > 0 {
+		ma := mat3F64Args{x: &xyzX[0], y: &xyzY[0], z: &xyzZ[0], n: int64(n), mat: [9]float64(p.xyzD50ToRGB)}
+		mat3F64InPlaceSIMD(&ma)
+		applyICCCurveFromLinearF64ToF32(&p.mtrc.trc[0], xyzX, out[0])
+		applyICCCurveFromLinearF64ToF32(&p.mtrc.trc[1], xyzY, out[1])
+		applyICCCurveFromLinearF64ToF32(&p.mtrc.trc[2], xyzZ, out[2])
 	}
 	return out, true
+}
+
+// iccPCSBatchToXYZD50 批量将归一化ICC PCS通道切片解码为CIE XYZ D50坐标
+// 入参: p0, p1, p2 归一化PCS三通道输入, xyzX, xyzY, xyzZ 目标XYZ D50三通道输出, pcs PCS类型, kind LUT标签类型
+func iccPCSBatchToXYZD50(p0, p1, p2, xyzX, xyzY, xyzZ []float64, pcs, kind uint8) {
+	n := len(xyzX)
+	if n == 0 {
+		return
+	}
+	_ = p0[n-1]
+	_ = p1[n-1]
+	_ = p2[n-1]
+	_ = xyzX[n-1]
+	_ = xyzY[n-1]
+	_ = xyzZ[n-1]
+	if pcs == iccPCSXYZ {
+		const xyzScale = 65535.0 / 32768.0
+		for i := range n {
+			xyzX[i] = p0[i] * xyzScale
+			xyzY[i] = p1[i] * xyzScale
+			xyzZ[i] = p2[i] * xyzScale
+		}
+		return
+	}
+	if kind == iccLUTMft2 {
+		const lScale = 65535.0 * 100.0 / 65280.0
+		const abScale = 65535.0 / 256.0
+		for i := range n {
+			xyzX[i], xyzY[i], xyzZ[i] = cieLabToXYZD50(p0[i]*lScale, p1[i]*abScale-128.0, p2[i]*abScale-128.0)
+		}
+		return
+	}
+	for i := range n {
+		xyzX[i], xyzY[i], xyzZ[i] = cieLabToXYZD50(p0[i]*100.0, p1[i]*255.0-128.0, p2[i]*255.0-128.0)
+	}
+}
+
+// xyzD50BatchToICCPCS 批量将CIE XYZ D50三通道编码为归一化ICC PCS三通道切片
+// 入参: xyzX, xyzY, xyzZ 输入XYZ D50三通道, p0, p1, p2 目标归一化PCS三通道, pcs PCS类型, kind LUT标签类型
+func xyzD50BatchToICCPCS(xyzX, xyzY, xyzZ, p0, p1, p2 []float64, pcs, kind uint8) {
+	n := len(xyzX)
+	if n == 0 {
+		return
+	}
+	_ = xyzX[n-1]
+	_ = xyzY[n-1]
+	_ = xyzZ[n-1]
+	_ = p0[n-1]
+	_ = p1[n-1]
+	_ = p2[n-1]
+	if pcs == iccPCSXYZ {
+		const invScale = 32768.0 / 65535.0
+		for i := range n {
+			p0[i] = clamp01(xyzX[i] * invScale)
+			p1[i] = clamp01(xyzY[i] * invScale)
+			p2[i] = clamp01(xyzZ[i] * invScale)
+		}
+		return
+	}
+	if kind == iccLUTMft2 {
+		const lScale = 65280.0 / (100.0 * 65535.0)
+		const abScale = 256.0 / 65535.0
+		for i := range n {
+			lStar, aStar, bStar := xyzD50ToCIELab(xyzX[i], xyzY[i], xyzZ[i])
+			p0[i] = clamp01(lStar * lScale)
+			p1[i] = clamp01((aStar + 128.0) * abScale)
+			p2[i] = clamp01((bStar + 128.0) * abScale)
+		}
+		return
+	}
+	for i := range n {
+		lStar, aStar, bStar := xyzD50ToCIELab(xyzX[i], xyzY[i], xyzZ[i])
+		p0[i] = clamp01(lStar / 100.0)
+		p1[i] = clamp01((aStar + 128.0) / 255.0)
+		p2[i] = clamp01((bStar + 128.0) / 255.0)
+	}
 }
 
 // mediaWhiteXYZ 读取绝对色度意图回退所需的媒体白点XYZ坐标
@@ -1698,8 +2322,9 @@ func enumPlanesToXYZD50Buf(ce ColorEncoding, planes [][]float32, numColor int, i
 			*matCache = &mc
 		}
 	}
-	for i := range n {
-		xyzX[i], xyzY[i], xyzZ[i] = mat3Vec(m, float64(r[i]), float64(g[i]), float64(b[i]))
+	if n > 0 {
+		ma := mat3F32ToF64Args{r: &r[0], g: &g[0], b: &b[0], x: &xyzX[0], y: &xyzY[0], z: &xyzZ[0], n: int64(n), mat: [9]float64(m)}
+		mat3F32ToF64SIMD(&ma)
 	}
 	return true
 }
@@ -1747,9 +2372,9 @@ func enumPlanesFromXYZD50Buf(ce ColorEncoding, intent RenderingIntent, dstNits f
 		}
 		out := allocCMSOutPlanes(dst, 3, n)
 		r, g, b := out[0], out[1], out[2]
-		for i := range n {
-			lr, lg, lb := mat3Vec(toLinMat, xyzX[i], xyzY[i], xyzZ[i])
-			r[i], g[i], b[i] = float32(lr), float32(lg), float32(lb)
+		if n > 0 {
+			ma := mat3F64ToF32Args{x: &xyzX[0], y: &xyzY[0], z: &xyzZ[0], r: &r[0], g: &g[0], b: &b[0], n: int64(n), mat: [9]float64(toLinMat)}
+			mat3F64ToF32SIMD(&ma)
 		}
 		if oim == (OpsinInverseMatrix{}) {
 			oim = defaultOpsinInverseMatrix
@@ -1787,9 +2412,9 @@ func enumPlanesFromXYZD50Buf(ce ColorEncoding, intent RenderingIntent, dstNits f
 	}
 	out := allocCMSOutPlanes(dst, 3, n)
 	r, g, b := out[0], out[1], out[2]
-	for i := range n {
-		lr, lg, lb := mat3Vec(fromMat, xyzX[i], xyzY[i], xyzZ[i])
-		r[i], g[i], b[i] = float32(lr), float32(lg), float32(lb)
+	if n > 0 {
+		ma := mat3F64ToF32Args{x: &xyzX[0], y: &xyzY[0], z: &xyzZ[0], r: &r[0], g: &g[0], b: &b[0], n: int64(n), mat: [9]float64(fromMat)}
+		mat3F64ToF32SIMD(&ma)
 	}
 	applyTransferOETF(r, g, b, ce, dstNits)
 	return out, true

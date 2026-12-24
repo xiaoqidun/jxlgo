@@ -3544,6 +3544,16 @@ func prepareCMYKPlanesForCMS(planes [][]float32, extraChannels []ExtraChannelInf
 // applyHLGOOTFLinear 对场景线性光平面就地应用ITU-R BT.2100 HLG OOTF（正向或逆向）
 // 入参: rPlane 红色或灰度线性平面, gPlane 绿色线性平面（灰度为nil）, bPlane 蓝色线性平面（灰度为nil）, ce 色彩编码, nits 目标峰值亮度（尼特）, inverse 是否执行逆OOTF
 func applyHLGOOTFLinear(rPlane, gPlane, bPlane []float32, ce ColorEncoding, nits float64, inverse bool) {
+	_ = applyHLGOOTFLinearCtx(context.Background(), rPlane, gPlane, bPlane, ce, nits, inverse)
+}
+
+// applyHLGOOTFLinearCtx 在Context取消控制下按4096像素分块多核并行对场景线性光平面就地应用ITU-R BT.2100 HLG OOTF
+// 入参: ctx 取消控制Context, rPlane 红色或灰度线性平面, gPlane 绿色线性平面（灰度为nil）, bPlane 蓝色线性平面（灰度为nil）, ce 色彩编码, nits 目标峰值亮度（尼特）, inverse 是否执行逆OOTF
+// 返回: error Context取消错误
+func applyHLGOOTFLinearCtx(ctx context.Context, rPlane, gPlane, bPlane []float32, ce ColorEncoding, nits float64, inverse bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if nits <= 0 {
 		nits = 1000.0
 	}
@@ -3552,74 +3562,162 @@ func applyHLGOOTFLinear(rPlane, gPlane, bPlane []float32, ce ColorEncoding, nits
 		gamma = 1.0 / gamma
 	}
 	n := len(rPlane)
+	if n == 0 {
+		return nil
+	}
+	const chunkSize = 4096
 	if gPlane == nil || bPlane == nil {
-		for i := range n {
-			v := float64(rPlane[i])
-			if v > 1e-12 {
-				rPlane[i] = float32(math.Pow(v, gamma))
-			} else {
-				rPlane[i] = 0
+		runGray := func(start, end int) {
+			rs := rPlane[start:end]
+			for i := range rs {
+				v := float64(rs[i])
+				if v > 1e-12 {
+					rs[i] = float32(math.Pow(v, gamma))
+				} else {
+					rs[i] = 0
+				}
 			}
 		}
-		return
+		chunks := (n + chunkSize - 1) / chunkSize
+		if chunks <= 1 || resolveWorkers(0, chunks) <= 1 {
+			for start := 0; start < n; start += chunkSize {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				runGray(start, min(start+chunkSize, n))
+			}
+			return nil
+		}
+		return runWorkers(ctx, 0, chunks, func(_ context.Context, ci int) error {
+			start := ci * chunkSize
+			runGray(start, min(start+chunkSize, n))
+			return nil
+		})
 	}
 	wr, wg, wb := hlgLumaWeights(ce)
-	for i := range n {
-		r, g, b := float64(rPlane[i]), float64(gPlane[i]), float64(bPlane[i])
-		y := wr*r + wg*g + wb*b
-		if y > 1e-12 {
-			s := math.Pow(y, gamma-1.0)
-			if gamma < 1.0 && s > 1e6 {
-				s = 1e6
+	gm1 := gamma - 1.0
+	clampHigh := gamma < 1.0
+	runRGB := func(start, end int) {
+		rs, gs, bs := rPlane[start:end], gPlane[start:end], bPlane[start:end]
+		for i := range rs {
+			r, g, b := float64(rs[i]), float64(gs[i]), float64(bs[i])
+			y := wr*r + wg*g + wb*b
+			if y > 1e-12 {
+				s := math.Pow(y, gm1)
+				if clampHigh && s > 1e6 {
+					s = 1e6
+				}
+				rs[i] = float32(r * s)
+				gs[i] = float32(g * s)
+				bs[i] = float32(b * s)
+			} else {
+				rs[i], gs[i], bs[i] = 0, 0, 0
 			}
-			rPlane[i] = float32(r * s)
-			gPlane[i] = float32(g * s)
-			bPlane[i] = float32(b * s)
-		} else {
-			rPlane[i], gPlane[i], bPlane[i] = 0, 0, 0
 		}
 	}
+	chunks := (n + chunkSize - 1) / chunkSize
+	if chunks <= 1 || resolveWorkers(0, chunks) <= 1 {
+		for start := 0; start < n; start += chunkSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			runRGB(start, min(start+chunkSize, n))
+		}
+		return nil
+	}
+	return runWorkers(ctx, 0, chunks, func(_ context.Context, ci int) error {
+		start := ci * chunkSize
+		runRGB(start, min(start+chunkSize, n))
+		return nil
+	})
 }
 
 // gamutMapLinear 对线性RGB平面执行保亮度保色相色域映射，将超[0,1]范围的高光与负分量压缩至目标原色三角形内
 // 入参: rPlane 红色线性平面, gPlane 绿色线性平面, bPlane 蓝色线性平面, ce 目标色彩编码
 func gamutMapLinear(rPlane, gPlane, bPlane []float32, ce ColorEncoding) {
+	_ = gamutMapLinearCtx(context.Background(), rPlane, gPlane, bPlane, ce)
+}
+
+// gamutMapLinearCtx 在Context取消控制下按4096像素分块多核并行执行保亮度保色相色域映射
+// 入参: ctx 取消控制Context, rPlane 红色线性平面, gPlane 绿色线性平面, bPlane 蓝色线性平面, ce 目标色彩编码
+// 返回: error Context取消错误
+func gamutMapLinearCtx(ctx context.Context, rPlane, gPlane, bPlane []float32, ce ColorEncoding) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	n := len(rPlane)
+	if n == 0 {
+		return nil
+	}
 	wr, wg, wb := hlgLumaWeights(ce)
-	for i := range rPlane {
-		r, g, b := float64(rPlane[i]), float64(gPlane[i]), float64(bPlane[i])
-		l := wr*r + wg*g + wb*b
-		if l <= 0 {
-			rPlane[i], gPlane[i], bPlane[i] = 0, 0, 0
-			continue
-		}
-		if maxC := max(r, max(g, b)); maxC > 1.0 {
-			if l >= 1.0 {
-				r, g, b = 1.0, 1.0, 1.0
-				l = 1.0
-			} else if maxC > l {
-				t := (1.0 - l) / (maxC - l)
+	runChunk := func(start, end int) {
+		rs, gs, bs := rPlane[start:end], gPlane[start:end], bPlane[start:end]
+		for i := range rs {
+			r, g, b := float64(rs[i]), float64(gs[i]), float64(bs[i])
+			l := wr*r + wg*g + wb*b
+			if l <= 0 {
+				rs[i], gs[i], bs[i] = 0, 0, 0
+				continue
+			}
+			if maxC := max(r, max(g, b)); maxC > 1.0 {
+				if l >= 1.0 {
+					r, g, b = 1.0, 1.0, 1.0
+					l = 1.0
+				} else if maxC > l {
+					t := (1.0 - l) / (maxC - l)
+					r = l + (r-l)*t
+					g = l + (g-l)*t
+					b = l + (b-l)*t
+				}
+			}
+			if minC := min(r, min(g, b)); minC < 0 && l > minC {
+				t := l / (l - minC)
 				r = l + (r-l)*t
 				g = l + (g-l)*t
 				b = l + (b-l)*t
 			}
+			rs[i] = float32(r)
+			gs[i] = float32(g)
+			bs[i] = float32(b)
 		}
-		if minC := min(r, min(g, b)); minC < 0 && l > minC {
-			t := l / (l - minC)
-			r = l + (r-l)*t
-			g = l + (g-l)*t
-			b = l + (b-l)*t
-		}
-		rPlane[i] = float32(r)
-		gPlane[i] = float32(g)
-		bPlane[i] = float32(b)
 	}
+	const chunkSize = 4096
+	chunks := (n + chunkSize - 1) / chunkSize
+	if chunks < 4 || resolveWorkers(0, chunks) <= 1 {
+		for start := 0; start < n; start += chunkSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			runChunk(start, min(start+chunkSize, n))
+		}
+		return nil
+	}
+	return runWorkers(ctx, 0, chunks, func(_ context.Context, ci int) error {
+		start := ci * chunkSize
+		runChunk(start, min(start+chunkSize, n))
+		return nil
+	})
 }
 
 // applyToneMappingLinearEx 对线性光平面执行ITU-R BT.2408标准PQ域Hermite样条色调映射与可选色域压缩
 // 入参: rPlane 红色或灰度线性平面, gPlane 绿色线性平面（灰度时为nil）, bPlane 蓝色线性平面（灰度时为nil）, ce 目标色彩编码, tm 源HDR色调映射参数, srcNits 源峰值亮度（尼特）, dstNits 目标峰值亮度（尼特）, clipGamut 是否将分量压缩至目标[0,1]色域内
 func applyToneMappingLinearEx(rPlane, gPlane, bPlane []float32, ce ColorEncoding, tm ToneMapping, srcNits, dstNits float64, clipGamut bool) {
+	_ = applyToneMappingLinearExCtx(context.Background(), rPlane, gPlane, bPlane, ce, tm, srcNits, dstNits, clipGamut)
+}
+
+// applyToneMappingLinearExCtx 在Context取消控制下按4096像素分块多核并行执行ITU-R BT.2408标准PQ域Hermite样条色调映射与可选色域压缩
+// 入参: ctx 取消控制Context, rPlane 红色或灰度线性平面, gPlane 绿色线性平面（灰度时为nil）, bPlane 蓝色线性平面（灰度时为nil）, ce 目标色彩编码, tm 源HDR色调映射参数, srcNits 源峰值亮度（尼特）, dstNits 目标峰值亮度（尼特）, clipGamut 是否将分量压缩至目标[0,1]色域内
+// 返回: error Context取消错误
+func applyToneMappingLinearExCtx(ctx context.Context, rPlane, gPlane, bPlane []float32, ce ColorEncoding, tm ToneMapping, srcNits, dstNits float64, clipGamut bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if dstNits <= 0 || srcNits <= dstNits {
-		return
+		return nil
+	}
+	n := len(rPlane)
+	if n == 0 {
+		return nil
 	}
 	minSrcNits := 0.0
 	if tm.MinNits > 0 {
@@ -3685,57 +3783,92 @@ func applyToneMappingLinearEx(rPlane, gPlane, bPlane []float32, ce ColorEncoding
 		}
 		return pqToLinear(outPQ, 10000.0) * outNitsScale
 	}
-	n := len(rPlane)
+	const chunkSize = 4096
 	if gPlane == nil || bPlane == nil {
-		for i := range n {
-			l := float64(rPlane[i])
-			if l > 0 {
-				l = mapLuma(l)
+		runGray := func(start, end int) {
+			rs := rPlane[start:end]
+			for i := range rs {
+				l := float64(rs[i])
+				if l > 0 {
+					l = mapLuma(l)
+				}
+				rs[i] = float32(l)
 			}
-			rPlane[i] = float32(l)
 		}
-		return
+		chunks := (n + chunkSize - 1) / chunkSize
+		if chunks <= 1 || resolveWorkers(0, chunks) <= 1 {
+			for start := 0; start < n; start += chunkSize {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				runGray(start, min(start+chunkSize, n))
+			}
+			return nil
+		}
+		return runWorkers(ctx, 0, chunks, func(_ context.Context, ci int) error {
+			start := ci * chunkSize
+			runGray(start, min(start+chunkSize, n))
+			return nil
+		})
 	}
 	wr, wg, wb := hlgLumaWeights(ce)
-	for i := range n {
-		r := float64(rPlane[i])
-		g := float64(gPlane[i])
-		b := float64(bPlane[i])
-		l := wr*r + wg*g + wb*b
-		if l > 1e-12 {
-			lOut := mapLuma(l)
-			s := lOut / l
-			r *= s
-			g *= s
-			b *= s
-			if clipGamut {
-				maxC := max(r, max(g, b))
-				if maxC > 1.0 {
-					if lOut >= 1.0 {
-						r, g, b = 1.0, 1.0, 1.0
-						lOut = 1.0
-					} else if maxC > lOut {
-						t := (1.0 - lOut) / (maxC - lOut)
+	runRGB := func(start, end int) {
+		rs, gs, bs := rPlane[start:end], gPlane[start:end], bPlane[start:end]
+		for i := range rs {
+			r := float64(rs[i])
+			g := float64(gs[i])
+			b := float64(bs[i])
+			l := wr*r + wg*g + wb*b
+			if l > 1e-12 {
+				lOut := mapLuma(l)
+				s := lOut / l
+				r *= s
+				g *= s
+				b *= s
+				if clipGamut {
+					maxC := max(r, max(g, b))
+					if maxC > 1.0 {
+						if lOut >= 1.0 {
+							r, g, b = 1.0, 1.0, 1.0
+							lOut = 1.0
+						} else if maxC > lOut {
+							t := (1.0 - lOut) / (maxC - lOut)
+							r = lOut + (r-lOut)*t
+							g = lOut + (g-lOut)*t
+							b = lOut + (b-lOut)*t
+						}
+					}
+					minC := min(r, min(g, b))
+					if minC < 0 && lOut > minC {
+						t := lOut / (lOut - minC)
 						r = lOut + (r-lOut)*t
 						g = lOut + (g-lOut)*t
 						b = lOut + (b-lOut)*t
 					}
 				}
-				minC := min(r, min(g, b))
-				if minC < 0 && lOut > minC {
-					t := lOut / (lOut - minC)
-					r = lOut + (r-lOut)*t
-					g = lOut + (g-lOut)*t
-					b = lOut + (b-lOut)*t
-				}
+			} else {
+				r, g, b = 0, 0, 0
 			}
-		} else {
-			r, g, b = 0, 0, 0
+			rs[i] = float32(r)
+			gs[i] = float32(g)
+			bs[i] = float32(b)
 		}
-		rPlane[i] = float32(r)
-		gPlane[i] = float32(g)
-		bPlane[i] = float32(b)
 	}
+	chunks := (n + chunkSize - 1) / chunkSize
+	if chunks <= 1 || resolveWorkers(0, chunks) <= 1 {
+		for start := 0; start < n; start += chunkSize {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			runRGB(start, min(start+chunkSize, n))
+		}
+		return nil
+	}
+	return runWorkers(ctx, 0, chunks, func(_ context.Context, ci int) error {
+		start := ci * chunkSize
+		runRGB(start, min(start+chunkSize, n))
+		return nil
+	})
 }
 
 // iccOutputColorSpace 返回ICC配置文件的输出设备色彩空间签名（DeviceLink取头偏移20至24，其余取16至20）
@@ -4069,12 +4202,16 @@ func convertOutputColorSpace(
 		srcCE.Primaries = PrimariesSRGB
 		srcCE.WhitePoint = WhitePointD65
 	} else if srcIsHLG && (dstIsHLG || !isHDRTransfer(dstEffCE)) {
-		applyHLGOOTFLinear(r, g, b, srcCE, srcNits, true)
+		if err := applyHLGOOTFLinearCtx(ctx, r, g, b, srcCE, srcNits, true); err != nil {
+			return nil, ColorEncoding{}, nil, 0, false, err
+		}
 		srcHLGScene = true
 	}
 	srcHLGApplied := false
 	if srcHLGScene && !dstIsHLG {
-		applyHLGOOTFLinear(r, g, b, srcCE, outNits, false)
+		if err := applyHLGOOTFLinearCtx(ctx, r, g, b, srcCE, outNits, false); err != nil {
+			return nil, ColorEncoding{}, nil, 0, false, err
+		}
 		srcHLGScene = false
 		srcHLGApplied = true
 	}
@@ -4120,7 +4257,9 @@ func convertOutputColorSpace(
 	}
 	if targetCE.ColorSpace == ColorSpaceXYB {
 		if !srcHLGApplied && displayNits > 0 && tmSrcNits > outNits {
-			applyToneMappingLinearEx(r, g, b, defaultColorEncoding(false), hdr.toneMapping, tmSrcNits, outNits, false)
+			if err := applyToneMappingLinearExCtx(ctx, r, g, b, defaultColorEncoding(false), hdr.toneMapping, tmSrcNits, outNits, false); err != nil {
+				return nil, ColorEncoding{}, nil, 0, false, err
+			}
 		}
 		xp, yp, bp := linearSRGBToXYB(r, g, b, hdr.opsinMatrix, float32(outNits))
 		scaleXYBPlanes(xp, yp, bp)
@@ -4135,7 +4274,9 @@ func convertOutputColorSpace(
 		tg := append([]float32(nil), g...)
 		tb := append([]float32(nil), b...)
 		if !srcHLGApplied && tmSrcNits > outNits {
-			applyToneMappingLinearEx(tr, tg, tb, defaultColorEncoding(false), hdr.toneMapping, tmSrcNits, outNits, false)
+			if err := applyToneMappingLinearExCtx(ctx, tr, tg, tb, defaultColorEncoding(false), hdr.toneMapping, tmSrcNits, outNits, false); err != nil {
+				return nil, ColorEncoding{}, nil, 0, false, err
+			}
 		} else if !srcHLGApplied && outNits > tmSrcNits && (dstIsPQ || dstIsHLG) {
 			sc := float32(tmSrcNits / outNits)
 			for i := range n {
@@ -4210,14 +4351,18 @@ func convertOutputColorSpace(
 		return outPlanes, targetCE, outICC, outNumColor, cmsUsed, nil
 	} else if srcHLGApplied {
 		if gOut != nil {
-			gamutMapLinear(r, gOut, bOut, tmCE)
+			if err := gamutMapLinearCtx(ctx, r, gOut, bOut, tmCE); err != nil {
+				return nil, ColorEncoding{}, nil, 0, false, err
+			}
 		} else {
 			for i := range n {
 				r[i] = float32(clamp01(float64(r[i])))
 			}
 		}
 	} else if tmSrcNits > outNits {
-		applyToneMappingLinearEx(r, gOut, bOut, tmCE, hdr.toneMapping, tmSrcNits, outNits, true)
+		if err := applyToneMappingLinearExCtx(ctx, r, gOut, bOut, tmCE, hdr.toneMapping, tmSrcNits, outNits, true); err != nil {
+			return nil, ColorEncoding{}, nil, 0, false, err
+		}
 	} else if outNits > tmSrcNits && (dstIsPQ || dstIsHLG) {
 		sc := float32(tmSrcNits / outNits)
 		for i := range n {
@@ -4228,7 +4373,9 @@ func convertOutputColorSpace(
 			}
 		}
 	} else if needGamutMap && gOut != nil && !isHDRTransfer(targetCE) {
-		gamutMapLinear(r, gOut, bOut, tmCE)
+		if err := gamutMapLinearCtx(ctx, r, gOut, bOut, tmCE); err != nil {
+			return nil, ColorEncoding{}, nil, 0, false, err
+		}
 	}
 	if targetCE.WantICC {
 		if dstMTRC != nil {

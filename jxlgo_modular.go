@@ -1421,6 +1421,259 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 		}
 		return nil
 	}
+	if mode == 0 && (pred == 1 || pred == 2 || pred == 5) {
+		if w <= 0 || h <= 0 {
+			return nil
+		}
+		cl := fr.clusters[ctx]
+		cfg := fr.configs[cl]
+		tabBase := uint32(cl) << ansLogTabSize
+		ansTable := fr.ansTable
+		state := fr.state
+		buf := fr.buf
+		nbits := fr.bits
+		split := cfg.split
+		if pred == 1 {
+			for y := range h {
+				rowOff := y * w
+				curRow := data[rowOff : rowOff+w]
+				_ = curRow[w-1]
+				var wv int64
+				if y > 0 {
+					wv = int64(data[rowOff-w])
+				}
+				for x := range w {
+					e := ansTable[tabBase|(state&ansTabMask)]
+					tok := e & 0xff
+					state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+					if state < (1 << 16) {
+						if nbits < 16 {
+							fr.buf, fr.bits = buf, nbits
+							fr.refill()
+							buf, nbits = fr.buf, fr.bits
+							if nbits < 16 {
+								fr.state = state
+								return fr.failEOF(16)
+							}
+						}
+						state = (state << 16) | uint32(buf&0xffff)
+						buf >>= 16
+						nbits -= 16
+					}
+					u := tok
+					if tok >= split {
+						fr.state, fr.buf, fr.bits = state, buf, nbits
+						var uerr error
+						u, uerr = fr.readHybridFast(cfg, tok)
+						if uerr != nil {
+							return uerr
+						}
+						buf, nbits = fr.buf, fr.bits
+					}
+					v := int32(int64(int32((u>>1)^-(u&1)))*mul + off + wv)
+					curRow[x] = v
+					wv = int64(v)
+				}
+			}
+			fr.state, fr.buf, fr.bits = state, buf, nbits
+			return nil
+		}
+		if pred == 2 {
+			firstRow := data[:w]
+			_ = firstRow[w-1]
+			var wv int64
+			for x := range w {
+				e := ansTable[tabBase|(state&ansTabMask)]
+				tok := e & 0xff
+				state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+				if state < (1 << 16) {
+					if nbits < 16 {
+						fr.buf, fr.bits = buf, nbits
+						fr.refill()
+						buf, nbits = fr.buf, fr.bits
+						if nbits < 16 {
+							fr.state = state
+							return fr.failEOF(16)
+						}
+					}
+					state = (state << 16) | uint32(buf&0xffff)
+					buf >>= 16
+					nbits -= 16
+				}
+				u := tok
+				if tok >= split {
+					fr.state, fr.buf, fr.bits = state, buf, nbits
+					var uerr error
+					u, uerr = fr.readHybridFast(cfg, tok)
+					if uerr != nil {
+						return uerr
+					}
+					buf, nbits = fr.buf, fr.bits
+				}
+				v := int32(int64(int32((u>>1)^-(u&1)))*mul + off + wv)
+				firstRow[x] = v
+				wv = int64(v)
+			}
+			for y := 1; y < h; y++ {
+				rowOff := y * w
+				curRow := data[rowOff : rowOff+w]
+				prevRow := data[rowOff-w : rowOff]
+				_ = curRow[w-1]
+				_ = prevRow[w-1]
+				for x := range w {
+					e := ansTable[tabBase|(state&ansTabMask)]
+					tok := e & 0xff
+					state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+					if state < (1 << 16) {
+						if nbits < 16 {
+							fr.buf, fr.bits = buf, nbits
+							fr.refill()
+							buf, nbits = fr.buf, fr.bits
+							if nbits < 16 {
+								fr.state = state
+								return fr.failEOF(16)
+							}
+						}
+						state = (state << 16) | uint32(buf&0xffff)
+						buf >>= 16
+						nbits -= 16
+					}
+					u := tok
+					if tok >= split {
+						fr.state, fr.buf, fr.bits = state, buf, nbits
+						var uerr error
+						u, uerr = fr.readHybridFast(cfg, tok)
+						if uerr != nil {
+							return uerr
+						}
+						buf, nbits = fr.buf, fr.bits
+					}
+					curRow[x] = int32(int64(int32((u>>1)^-(u&1)))*mul + off + int64(prevRow[x]))
+				}
+			}
+			fr.state, fr.buf, fr.bits = state, buf, nbits
+			return nil
+		}
+		firstRow := data[:w]
+		_ = firstRow[w-1]
+		var wv0 int64
+		for x := range w {
+			e := ansTable[tabBase|(state&ansTabMask)]
+			tok := e & 0xff
+			state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+			if state < (1 << 16) {
+				if nbits < 16 {
+					fr.buf, fr.bits = buf, nbits
+					fr.refill()
+					buf, nbits = fr.buf, fr.bits
+					if nbits < 16 {
+						fr.state = state
+						return fr.failEOF(16)
+					}
+				}
+				state = (state << 16) | uint32(buf&0xffff)
+				buf >>= 16
+				nbits -= 16
+			}
+			u := tok
+			if tok >= split {
+				fr.state, fr.buf, fr.bits = state, buf, nbits
+				var uerr error
+				u, uerr = fr.readHybridFast(cfg, tok)
+				if uerr != nil {
+					return uerr
+				}
+				buf, nbits = fr.buf, fr.bits
+			}
+			v := int32(int64(int32((u>>1)^-(u&1)))*mul + off + wv0)
+			firstRow[x] = v
+			wv0 = int64(v)
+		}
+		for y := 1; y < h; y++ {
+			rowOff := y * w
+			curRow := data[rowOff : rowOff+w]
+			prevRow := data[rowOff-w : rowOff]
+			_ = curRow[w-1]
+			_ = prevRow[w-1]
+			e0 := ansTable[tabBase|(state&ansTabMask)]
+			tok0 := e0 & 0xff
+			state = ((e0>>20)+1)*(state>>ansLogTabSize) + ((e0 >> 8) & ansTabMask)
+			if state < (1 << 16) {
+				if nbits < 16 {
+					fr.buf, fr.bits = buf, nbits
+					fr.refill()
+					buf, nbits = fr.buf, fr.bits
+					if nbits < 16 {
+						fr.state = state
+						return fr.failEOF(16)
+					}
+				}
+				state = (state << 16) | uint32(buf&0xffff)
+				buf >>= 16
+				nbits -= 16
+			}
+			u0 := tok0
+			if tok0 >= split {
+				fr.state, fr.buf, fr.bits = state, buf, nbits
+				var uerr error
+				u0, uerr = fr.readHybridFast(cfg, tok0)
+				if uerr != nil {
+					return uerr
+				}
+				buf, nbits = fr.buf, fr.bits
+			}
+			nv := int64(prevRow[0])
+			wv := int64(int32(int64(int32((u0>>1)^-(u0&1)))*mul + off + nv))
+			curRow[0] = int32(wv)
+			nwv := nv
+			for x := 1; x < w; x++ {
+				e := ansTable[tabBase|(state&ansTabMask)]
+				tok := e & 0xff
+				state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+				if state < (1 << 16) {
+					if nbits < 16 {
+						fr.buf, fr.bits = buf, nbits
+						fr.refill()
+						buf, nbits = fr.buf, fr.bits
+						if nbits < 16 {
+							fr.state = state
+							return fr.failEOF(16)
+						}
+					}
+					state = (state << 16) | uint32(buf&0xffff)
+					buf >>= 16
+					nbits -= 16
+				}
+				u := tok
+				if tok >= split {
+					fr.state, fr.buf, fr.bits = state, buf, nbits
+					var uerr error
+					u, uerr = fr.readHybridFast(cfg, tok)
+					if uerr != nil {
+						return uerr
+					}
+					buf, nbits = fr.buf, fr.bits
+				}
+				nv = int64(prevRow[x])
+				lo, hi := wv, nv
+				if lo > hi {
+					lo, hi = hi, lo
+				}
+				p := wv + nv - nwv
+				if p < lo {
+					p = lo
+				} else if p > hi {
+					p = hi
+				}
+				v := int32(int64(int32((u>>1)^-(u&1)))*mul + off + p)
+				curRow[x] = v
+				wv = int64(v)
+				nwv = nv
+			}
+		}
+		fr.state, fr.buf, fr.bits = state, buf, nbits
+		return nil
+	}
 	readU := fr.readUintANSNoLZ
 	switch mode {
 	case 1:

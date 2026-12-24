@@ -335,6 +335,39 @@ func epfStep1Row1ChAVX2(args *epfStep1Row1ChArgs)
 //go:noescape
 func epfStep2Row1ChAVX2(args *epfStep2Row1ChArgs)
 
+// mat3F64InPlaceAVX2 使用AVX2指令集4像素并行就地执行双精度三通道3x3矩阵乘
+// 入参: args 双精度三通道指针、像素数与3x3双精度矩阵参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func mat3F64InPlaceAVX2(args *mat3F64Args) int64
+
+// mat3F32ToF64AVX2 使用AVX2指令集4像素并行执行单精度至双精度三通道3x3矩阵乘
+// 入参: args 单精度源通道、双精度目标通道、像素数与3x3双精度矩阵参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func mat3F32ToF64AVX2(args *mat3F32ToF64Args) int64
+
+// mat3F64ToF32AVX2 使用AVX2指令集4像素并行执行双精度至单精度三通道3x3矩阵乘
+// 入参: args 双精度源通道、单精度目标通道、像素数与3x3双精度矩阵参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func mat3F64ToF32AVX2(args *mat3F64ToF32Args) int64
+
+// clut3DTetraF64AVX2 使用AVX2指令集执行三维ICC查找表批量四面体插值
+// 入参: args 输入输出通道指针、CLUT表指针、网格尺寸与步长参数结构体
+//
+//go:noescape
+func clut3DTetraF64AVX2(args *clut3DF64Args)
+
+// clut4DF64AVX2 使用AVX2指令集执行四维ICC查找表批量四线性张量积插值
+// 入参: args 四输入三或四输出通道指针、CLUT表指针、网格尺寸与步长参数结构体
+//
+//go:noescape
+func clut4DF64AVX2(args *clut4DF64Args)
+
 // gaborishRowSIMD 按硬件能力分发至AVX2或纯Go实现执行Gaborish单行卷积
 // 入参: args 行指针、长度与卷积权重参数结构体
 func gaborishRowSIMD(args *gaborishRowArgs) {
@@ -1147,4 +1180,107 @@ func epfStep2Row1ChSIMD(args *epfStep2Row1ChArgs) {
 		return
 	}
 	epfStep2Row1ChGo(args)
+}
+
+// mat3F64InPlaceSIMD 按硬件能力分发至AVX2或纯Go实现就地执行双精度三通道3x3矩阵乘
+// 入参: args 双精度三通道指针、像素数与3x3双精度矩阵参数结构体
+func mat3F64InPlaceSIMD(args *mat3F64Args) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.n >= 4 {
+		done := mat3F64InPlaceAVX2(args)
+		if done >= args.n {
+			return
+		}
+		off := uintptr(done) * 8
+		tail := *args
+		tail.x = (*float64)(unsafe.Add(unsafe.Pointer(args.x), off))
+		tail.y = (*float64)(unsafe.Add(unsafe.Pointer(args.y), off))
+		tail.z = (*float64)(unsafe.Add(unsafe.Pointer(args.z), off))
+		tail.n = args.n - done
+		mat3F64InPlaceGo(&tail)
+		return
+	}
+	mat3F64InPlaceGo(args)
+}
+
+// mat3F32ToF64SIMD 按硬件能力分发至AVX2或纯Go实现执行单精度至双精度三通道3x3矩阵乘
+// 入参: args 单精度源通道、双精度目标通道、像素数与3x3双精度矩阵参数结构体
+func mat3F32ToF64SIMD(args *mat3F32ToF64Args) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.n >= 4 {
+		done := mat3F32ToF64AVX2(args)
+		if done >= args.n {
+			return
+		}
+		off4 := uintptr(done) * 4
+		off8 := uintptr(done) * 8
+		tail := *args
+		tail.r = (*float32)(unsafe.Add(unsafe.Pointer(args.r), off4))
+		tail.g = (*float32)(unsafe.Add(unsafe.Pointer(args.g), off4))
+		tail.b = (*float32)(unsafe.Add(unsafe.Pointer(args.b), off4))
+		tail.x = (*float64)(unsafe.Add(unsafe.Pointer(args.x), off8))
+		tail.y = (*float64)(unsafe.Add(unsafe.Pointer(args.y), off8))
+		tail.z = (*float64)(unsafe.Add(unsafe.Pointer(args.z), off8))
+		tail.n = args.n - done
+		mat3F32ToF64Go(&tail)
+		return
+	}
+	mat3F32ToF64Go(args)
+}
+
+// mat3F64ToF32SIMD 按硬件能力分发至AVX2或纯Go实现执行双精度至单精度三通道3x3矩阵乘
+// 入参: args 双精度源通道、单精度目标通道、像素数与3x3双精度矩阵参数结构体
+func mat3F64ToF32SIMD(args *mat3F64ToF32Args) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.n >= 4 {
+		done := mat3F64ToF32AVX2(args)
+		if done >= args.n {
+			return
+		}
+		off4 := uintptr(done) * 4
+		off8 := uintptr(done) * 8
+		tail := *args
+		tail.x = (*float64)(unsafe.Add(unsafe.Pointer(args.x), off8))
+		tail.y = (*float64)(unsafe.Add(unsafe.Pointer(args.y), off8))
+		tail.z = (*float64)(unsafe.Add(unsafe.Pointer(args.z), off8))
+		tail.r = (*float32)(unsafe.Add(unsafe.Pointer(args.r), off4))
+		tail.g = (*float32)(unsafe.Add(unsafe.Pointer(args.g), off4))
+		tail.b = (*float32)(unsafe.Add(unsafe.Pointer(args.b), off4))
+		tail.n = args.n - done
+		mat3F64ToF32Go(&tail)
+		return
+	}
+	mat3F64ToF32Go(args)
+}
+
+// clut3DTetraF64SIMD 按硬件能力分发至AVX2或纯Go实现执行三维ICC查找表批量四面体插值
+// 入参: args 输入输出通道指针、CLUT表指针、网格尺寸与步长参数结构体
+func clut3DTetraF64SIMD(args *clut3DF64Args) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && (args.outCh == 3 || args.outCh == 4) {
+		clut3DTetraF64AVX2(args)
+		return
+	}
+	clut3DTetraF64Go(args)
+}
+
+// clut4DF64SIMD 按硬件能力分发至AVX2或纯Go实现执行四维ICC查找表批量四线性张量积插值
+// 入参: args 四输入三或四输出通道指针、CLUT表指针、网格尺寸与步长参数结构体
+func clut4DF64SIMD(args *clut4DF64Args) {
+	if args.n <= 0 {
+		return
+	}
+	if simdHasAVX2 && (args.outCh == 3 || args.outCh == 4) {
+		clut4DF64AVX2(args)
+		return
+	}
+	clut4DF64Go(args)
 }

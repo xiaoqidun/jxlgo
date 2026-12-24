@@ -544,6 +544,82 @@ type epfStep2Row1ChArgs struct {
 	n   int64
 }
 
+// mat3F64Args 封装三通道双精度切片原地3x3矩阵乘SIMD参数
+type mat3F64Args struct {
+	x   *float64
+	y   *float64
+	z   *float64
+	n   int64
+	mat [9]float64
+}
+
+// mat3F32ToF64Args 封装单精度三通道转双精度三通道3x3矩阵乘SIMD参数
+type mat3F32ToF64Args struct {
+	r   *float32
+	g   *float32
+	b   *float32
+	x   *float64
+	y   *float64
+	z   *float64
+	n   int64
+	mat [9]float64
+}
+
+// mat3F64ToF32Args 封装双精度三通道转单精度三通道3x3矩阵乘SIMD参数
+type mat3F64ToF32Args struct {
+	x   *float64
+	y   *float64
+	z   *float64
+	r   *float32
+	g   *float32
+	b   *float32
+	n   int64
+	mat [9]float64
+}
+
+// clut3DF64Args 封装三维ICC查找表批量四面体插值SIMD参数
+type clut3DF64Args struct {
+	in0   *float64
+	in1   *float64
+	in2   *float64
+	out0  *float64
+	out1  *float64
+	out2  *float64
+	out3  *float64
+	clut  *float64
+	n     int64
+	g0    int64
+	g1    int64
+	g2    int64
+	s0    int64
+	s1    int64
+	s2    int64
+	outCh int64
+}
+
+// clut4DF64Args 封装四维ICC查找表批量多线性张量积插值SIMD参数
+type clut4DF64Args struct {
+	in0   *float64
+	in1   *float64
+	in2   *float64
+	in3   *float64
+	out0  *float64
+	out1  *float64
+	out2  *float64
+	out3  *float64
+	clut  *float64
+	n     int64
+	g0    int64
+	g1    int64
+	g2    int64
+	g3    int64
+	s0    int64
+	s1    int64
+	s2    int64
+	s3    int64
+	outCh int64
+}
+
 // buildIDCTConstF64 静态构建双精度SIMD IDCT旋转与Lee余弦倒数常量表
 // 返回: idctConstF64 填充完成的双精度常量表结构
 func buildIDCTConstF64() idctConstF64 {
@@ -2497,5 +2573,245 @@ func epfStep2Row1ChGo(args *epfStep2Row1ChArgs) {
 			sum0 += pP[x] * wt
 		}
 		dst[x] = sum0 / sumW
+	}
+}
+
+// mat3F64InPlaceGo 纯Go参考实现，就地对双精度三通道切片执行3x3矩阵乘
+// 入参: args 双精度三通道指针、元素数与3x3双精度矩阵参数结构体
+func mat3F64InPlaceGo(args *mat3F64Args) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	x := unsafe.Slice(args.x, n)
+	y := unsafe.Slice(args.y, n)
+	z := unsafe.Slice(args.z, n)
+	m := args.mat
+	_ = x[n-1]
+	_ = y[n-1]
+	_ = z[n-1]
+	for i := range n {
+		vx, vy, vz := x[i], y[i], z[i]
+		x[i] = (m[0]*vx + m[1]*vy) + m[2]*vz
+		y[i] = (m[3]*vx + m[4]*vy) + m[5]*vz
+		z[i] = (m[6]*vx + m[7]*vy) + m[8]*vz
+	}
+}
+
+// mat3F32ToF64Go 纯Go参考实现，将单精度三通道经双精度3x3矩阵乘写入双精度三通道
+// 入参: args 单精度源通道、双精度目标通道、元素数与3x3双精度矩阵参数结构体
+func mat3F32ToF64Go(args *mat3F32ToF64Args) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	r := unsafe.Slice(args.r, n)
+	g := unsafe.Slice(args.g, n)
+	b := unsafe.Slice(args.b, n)
+	x := unsafe.Slice(args.x, n)
+	y := unsafe.Slice(args.y, n)
+	z := unsafe.Slice(args.z, n)
+	m := args.mat
+	_ = r[n-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	_ = x[n-1]
+	_ = y[n-1]
+	_ = z[n-1]
+	for i := range n {
+		vr, vg, vb := float64(r[i]), float64(g[i]), float64(b[i])
+		x[i] = (m[0]*vr + m[1]*vg) + m[2]*vb
+		y[i] = (m[3]*vr + m[4]*vg) + m[5]*vb
+		z[i] = (m[6]*vr + m[7]*vg) + m[8]*vb
+	}
+}
+
+// mat3F64ToF32Go 纯Go参考实现，将双精度三通道经双精度3x3矩阵乘写入单精度三通道
+// 入参: args 双精度源通道、单精度目标通道、元素数与3x3双精度矩阵参数结构体
+func mat3F64ToF32Go(args *mat3F64ToF32Args) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	x := unsafe.Slice(args.x, n)
+	y := unsafe.Slice(args.y, n)
+	z := unsafe.Slice(args.z, n)
+	r := unsafe.Slice(args.r, n)
+	g := unsafe.Slice(args.g, n)
+	b := unsafe.Slice(args.b, n)
+	m := args.mat
+	_ = x[n-1]
+	_ = y[n-1]
+	_ = z[n-1]
+	_ = r[n-1]
+	_ = g[n-1]
+	_ = b[n-1]
+	for i := range n {
+		vx, vy, vz := x[i], y[i], z[i]
+		r[i] = float32((m[0]*vx + m[1]*vy) + m[2]*vz)
+		g[i] = float32((m[3]*vx + m[4]*vy) + m[5]*vz)
+		b[i] = float32((m[6]*vx + m[7]*vy) + m[8]*vz)
+	}
+}
+
+// clut3DTetraF64Go 纯Go参考实现，对三维ICC查找表执行批量四面体插值
+// 入参: args 输入输出通道指针、CLUT表指针、网格尺寸与步长参数结构体
+func clut3DTetraF64Go(args *clut3DF64Args) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	in0 := unsafe.Slice(args.in0, n)
+	in1 := unsafe.Slice(args.in1, n)
+	in2 := unsafe.Slice(args.in2, n)
+	out0 := unsafe.Slice(args.out0, n)
+	out1 := unsafe.Slice(args.out1, n)
+	out2 := unsafe.Slice(args.out2, n)
+	var out3 []float64
+	if args.outCh == 4 {
+		out3 = unsafe.Slice(args.out3, n)
+	}
+	g0, g1, g2 := int(args.g0), int(args.g1), int(args.g2)
+	s0, s1, s2 := int(args.s0), int(args.s1), int(args.s2)
+	outCh := int(args.outCh)
+	clut := unsafe.Slice(args.clut, g0*g1*g2*outCh)
+	f0Max, f1Max, f2Max := float64(g0-1), float64(g1-1), float64(g2-1)
+	for i := range n {
+		v0, v1, v2 := in0[i], in1[i], in2[i]
+		if !(v0 >= 0) {
+			v0 = 0
+		} else if v0 > 1 {
+			v0 = 1
+		}
+		if !(v1 >= 0) {
+			v1 = 0
+		} else if v1 > 1 {
+			v1 = 1
+		}
+		if !(v2 >= 0) {
+			v2 = 0
+		} else if v2 > 1 {
+			v2 = 1
+		}
+		x0, x1, x2 := v0*f0Max, v1*f1Max, v2*f2Max
+		i0, i1, i2 := min(int(math.Floor(x0)), g0-1), min(int(math.Floor(x1)), g1-1), min(int(math.Floor(x2)), g2-1)
+		fx, fy, fz := x0-float64(i0), x1-float64(i1), x2-float64(i2)
+		dx, dy, dz := 0, 0, 0
+		if i0 < g0-1 {
+			dx = s0
+		}
+		if i1 < g1-1 {
+			dy = s1
+		}
+		if i2 < g2-1 {
+			dz = s2
+		}
+		base := i0*s0 + i1*s1 + i2*s2
+		fMax, fMid, fMin := fx, fy, fz
+		dMax, dMid, dMin := dx, dy, dz
+		if fMax < fMid {
+			fMax, fMid = fMid, fMax
+			dMax, dMid = dMid, dMax
+		}
+		if fMid < fMin {
+			fMid, fMin = fMin, fMid
+			dMid, dMin = dMin, dMid
+		}
+		if fMax < fMid {
+			fMax, fMid = fMid, fMax
+			dMax, dMid = dMid, dMax
+		}
+		w0, w1, w2, w3 := 1.0-fMax, fMax-fMid, fMid-fMin, fMin
+		o1, o2, o3 := dMax, dMax+dMid, dx+dy+dz
+		out0[i] = ((clut[base]*w0 + clut[base+o1]*w1) + clut[base+o2]*w2) + clut[base+o3]*w3
+		out1[i] = ((clut[base+1]*w0 + clut[base+o1+1]*w1) + clut[base+o2+1]*w2) + clut[base+o3+1]*w3
+		out2[i] = ((clut[base+2]*w0 + clut[base+o1+2]*w1) + clut[base+o2+2]*w2) + clut[base+o3+2]*w3
+		if outCh == 4 {
+			out3[i] = ((clut[base+3]*w0 + clut[base+o1+3]*w1) + clut[base+o2+3]*w2) + clut[base+o3+3]*w3
+		}
+	}
+}
+
+// clut4DF64Go 纯Go参考实现，对四维ICC查找表执行批量四线性张量积插值
+// 入参: args 四输入三或四输出通道指针、CLUT表指针、网格尺寸与步长参数结构体
+func clut4DF64Go(args *clut4DF64Args) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	in0 := unsafe.Slice(args.in0, n)
+	in1 := unsafe.Slice(args.in1, n)
+	in2 := unsafe.Slice(args.in2, n)
+	in3 := unsafe.Slice(args.in3, n)
+	out0 := unsafe.Slice(args.out0, n)
+	out1 := unsafe.Slice(args.out1, n)
+	out2 := unsafe.Slice(args.out2, n)
+	var out3 []float64
+	if args.outCh == 4 {
+		out3 = unsafe.Slice(args.out3, n)
+	}
+	g0, g1, g2, g3 := int(args.g0), int(args.g1), int(args.g2), int(args.g3)
+	s0, s1, s2, s3 := int(args.s0), int(args.s1), int(args.s2), int(args.s3)
+	outCh := int(args.outCh)
+	clut := unsafe.Slice(args.clut, g0*g1*g2*g3*outCh)
+	m0, m1, m2, m3 := float64(g0-1), float64(g1-1), float64(g2-1), float64(g3-1)
+	for i := range n {
+		v0, v1, v2, v3 := in0[i], in1[i], in2[i], in3[i]
+		if !(v0 >= 0) {
+			v0 = 0
+		} else if v0 > 1 {
+			v0 = 1
+		}
+		if !(v1 >= 0) {
+			v1 = 0
+		} else if v1 > 1 {
+			v1 = 1
+		}
+		if !(v2 >= 0) {
+			v2 = 0
+		} else if v2 > 1 {
+			v2 = 1
+		}
+		if !(v3 >= 0) {
+			v3 = 0
+		} else if v3 > 1 {
+			v3 = 1
+		}
+		x0, x1, x2, x3 := v0*m0, v1*m1, v2*m2, v3*m3
+		i0, i1, i2, i3 := min(int(math.Floor(x0)), g0-1), min(int(math.Floor(x1)), g1-1), min(int(math.Floor(x2)), g2-1), min(int(math.Floor(x3)), g3-1)
+		f0, f1, f2, f3 := x0-float64(i0), x1-float64(i1), x2-float64(i2), x3-float64(i3)
+		u0, u1, u2, u3 := 1.0-f0, 1.0-f1, 1.0-f2, 1.0-f3
+		d0, d1, d2, d3 := 0, 0, 0, 0
+		if i0 < g0-1 {
+			d0 = s0
+		}
+		if i1 < g1-1 {
+			d1 = s1
+		}
+		if i2 < g2-1 {
+			d2 = s2
+		}
+		if i3 < g3-1 {
+			d3 = s3
+		}
+		base := i0*s0 + i1*s1 + i2*s2 + i3*s3
+		p00, p01, p10, p11 := base, base+d1, base+d0, base+d0+d1
+		for c := range outCh {
+			c00 := (clut[p00+c]*u3+clut[p00+d3+c]*f3)*u2 + (clut[p00+d2+c]*u3+clut[p00+d2+d3+c]*f3)*f2
+			c01 := (clut[p01+c]*u3+clut[p01+d3+c]*f3)*u2 + (clut[p01+d2+c]*u3+clut[p01+d2+d3+c]*f3)*f2
+			c10 := (clut[p10+c]*u3+clut[p10+d3+c]*f3)*u2 + (clut[p10+d2+c]*u3+clut[p10+d2+d3+c]*f3)*f2
+			c11 := (clut[p11+c]*u3+clut[p11+d3+c]*f3)*u2 + (clut[p11+d2+c]*u3+clut[p11+d2+d3+c]*f3)*f2
+			res := (c00*u1+c01*f1)*u0 + (c10*u1+c11*f1)*f0
+			switch c {
+			case 0:
+				out0[i] = res
+			case 1:
+				out1[i] = res
+			case 2:
+				out2[i] = res
+			case 3:
+				out3[i] = res
+			}
+		}
 	}
 }
