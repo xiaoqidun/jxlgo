@@ -275,38 +275,6 @@ func getVarDCTInt32SlabRaw(need int) *int32Buf {
 	return &int32Buf{data: make([]int32, need)}
 }
 
-// alloc 从当前工作线程连续slab中切出长度为size的int32切片
-// 入参: size 所需系数元素数量
-// 返回: []int32 切分出的系数切片
-func (a *vardctInt32SlabAlloc) alloc(size int) []int32 {
-	if a.cur == nil || a.pos+size > len(a.cur.data) {
-		need := max(size, vardctSlabSize)
-		if need > vardctMaxSlabCap && size <= vardctMaxSlabCap {
-			need = vardctMaxSlabCap
-		}
-		a.cur = getVarDCTInt32SlabRaw(need)
-		a.pos = 0
-		a.slabs = append(a.slabs, a.cur)
-	}
-	out := a.cur.data[a.pos : a.pos+size : a.pos+size]
-	a.pos += size
-	return out
-}
-
-// flush 将当前工作线程借出的全部slab批量注册到帧数据待统一释放
-// 入参: vd 目标VarDCT帧数据指针
-func (a *vardctInt32SlabAlloc) flush(vd *vardctFrameData) {
-	if len(a.slabs) == 0 {
-		return
-	}
-	vd.slabMu.Lock()
-	vd.coeffSlabs = append(vd.coeffSlabs, a.slabs...)
-	vd.slabMu.Unlock()
-	a.slabs = nil
-	a.cur = nil
-	a.pos = 0
-}
-
 // vardctF64Bucket 计算双精度切片长度对应的对象池分桶编号，超出上限返回-1
 // 入参: n 双精度元素数量
 // 返回: int 分桶索引（-1表示不可池化）
@@ -351,47 +319,6 @@ func putVarDCTF64Slab(b *float64Buf) {
 		b.data = b.data[:c]
 		vardctF64Pools[idx].Put(b)
 	}
-}
-
-// releaseCoeffs 在VarDCT像素平面重建完成后立即归还高频系数大块与熵解码表并清空低频与块元数据引用，仅保留sigmaMap供后续EPF滤波使用
-func (vd *vardctFrameData) releaseCoeffs() {
-	if vd == nil {
-		return
-	}
-	vd.slabMu.Lock()
-	slabs := vd.coeffSlabs
-	vd.coeffSlabs = nil
-	vd.slabMu.Unlock()
-	vd.blockCoeffs = [3][][]int32{}
-	vd.blockBounds = [3][]uint16{}
-	vd.lfPlanes = [3][]float64{}
-	vd.lfQuant = [3][]int32{}
-	vd.blockMeta = nil
-	vd.xFromY = nil
-	vd.bFromY = nil
-	vd.sharpness = nil
-	vd.dequant = nil
-	for i := range vd.hfPasses {
-		if vd.hfPasses[i].ed != nil {
-			vd.hfPasses[i].ed.release()
-			vd.hfPasses[i].ed = nil
-		}
-	}
-	vd.hfPasses = nil
-	for _, b := range slabs {
-		if b != nil && cap(b.data) <= vardctMaxSlabCap {
-			vardctSlabPool.Put(b)
-		}
-	}
-}
-
-// release 释放VarDCT帧全部系数缓冲与sigmaMap滤波强度图
-func (vd *vardctFrameData) release() {
-	if vd == nil {
-		return
-	}
-	vd.releaseCoeffs()
-	vd.sigmaMap = nil
 }
 
 // readQuantizer 从码流读取VarDCT帧量化器参数
@@ -468,47 +395,6 @@ func readBlockCtxMap(br *bitReader) (blockCtxMap, error) {
 	bcm.ctxMap = cm
 	bcm.numBlockCtx = numC
 	return bcm, nil
-}
-
-// blockContext 根据通道、系数扫描顺序、高频量化值与低频量化值计算当前块的熵编码上下文索引
-// 入参: c 通道索引, orderID 系数扫描顺序编号, qf 块高频量化乘数, qdc 三通道量化直流值, useLFFrame 是否使用独立LF帧
-// 返回: int 映射后的块上下文索引
-func (b *blockCtxMap) blockContext(c, orderID int, qf int32, qdc [3]int32, useLFFrame bool) int {
-	chPart := 2
-	if c < 2 {
-		chPart = c ^ 1
-	}
-	idx := chPart*13 + orderID
-	idx *= len(b.qfThresholds) + 1
-	for _, t := range b.qfThresholds {
-		if qf > t {
-			idx++
-		}
-	}
-	for i := range 3 {
-		idx *= len(b.lfThresholds[i]) + 1
-	}
-	lfIdx := 0
-	if !useLFFrame {
-		for _, t := range b.lfThresholds[0] {
-			if qdc[0] > t {
-				lfIdx++
-			}
-		}
-		lfIdx *= len(b.lfThresholds[2]) + 1
-		for _, t := range b.lfThresholds[2] {
-			if qdc[2] > t {
-				lfIdx++
-			}
-		}
-		lfIdx *= len(b.lfThresholds[1]) + 1
-		for _, t := range b.lfThresholds[1] {
-			if qdc[1] > t {
-				lfIdx++
-			}
-		}
-	}
-	return int(b.ctxMap[idx+lfIdx])
 }
 
 // readLFChannelCorr 从码流读取VarDCT低频与高频通道间相关性参数
@@ -1021,36 +907,21 @@ func getDefaultQuantMatrix(idx int) ([3][]float64, error) {
 	return defaultQuantCached[idx], nil
 }
 
-// matrix 按需返回指定变换类型编号与通道的反量化矩阵，未自定义时懒加载对应默认矩阵
-// 入参: idx 量化矩阵类型编号（0至16）, c 通道索引（0至2）
-// 返回: []float64 对应反量化步长矩阵切片
-func (dm *dequantMatrices) matrix(idx, c int) []float64 {
-	if dm != nil {
-		if m := dm.mats[idx][c]; m != nil {
-			return m
-		}
-	}
-	def, _ := getDefaultQuantMatrix(idx)
-	return def[c]
-}
-
-// matrixF32 按需返回指定变换类型编号与通道的单精度反量化矩阵，未自定义时懒加载对应默认矩阵
-// 入参: idx 量化矩阵类型编号（0至16）, c 通道索引（0至2）
-// 返回: []float32 对应单精度反量化步长矩阵切片
-func (dm *dequantMatrices) matrixF32(idx, c int) []float32 {
-	if dm != nil {
-		if m := dm.matsF32[idx][c]; m != nil {
-			return m
-		}
-	}
-	_, _ = getDefaultQuantMatrix(idx)
-	return defaultQuantCachedF32[idx][c]
-}
-
 // readDequantMatrices 从码流解码全部17种VarDCT变换类型的反量化矩阵
 // 入参: br 位流读取器, globalTree 全局Modular决策树, numLFGroups 帧内低频组总数
 // 返回: *dequantMatrices 解码后的反量化矩阵集合, error 读取或解码错误
 func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*dequantMatrices, error) {
+	return readDequantMatricesCtx(context.Background(), br, globalTree, numLFGroups, Limits{MaxMemoryBytes: LimitsUnlimited})
+}
+
+// readDequantMatricesCtx 在上下文取消与资源限制下从码流解码全部17种VarDCT变换类型的反量化矩阵
+// 入参: ctx 用于取消控制的上下文, br 位流读取器, globalTree 全局Modular决策树, numLFGroups 帧内低频组总数, limits 资源上限配置
+// 返回: *dequantMatrices 解码后的反量化矩阵集合, error 取消、超限、读取或解码错误
+func readDequantMatricesCtx(ctx context.Context, br *bitReader, globalTree *maTree, numLFGroups int, limits Limits) (*dequantMatrices, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dm := &dequantMatrices{}
 	allDef, err := br.readBool()
 	if err != nil {
@@ -1200,7 +1071,7 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*d
 				bitDepth: 8,
 			}
 			streamIdx := 1 + 3*numLFGroups + idx
-			if err2 := decodeModularSubstream(br, mi, globalTree, streamIdx, 0, true); err2 != nil {
+			if err2 := decodeModularSubstreamCtx(ctx, br, mi, globalTree, streamIdx, 0, true, limits); err2 != nil {
 				return nil, err2
 			}
 			if len(mi.channels) < 3 {
@@ -1258,54 +1129,75 @@ func readDequantMatrices(br *bitReader, globalTree *maTree, numLFGroups int) (*d
 	return dm, nil
 }
 
-// readHFPass 从码流读取单个高频Pass的系数置换顺序与高频熵解码器
-// 入参: br 位流读取器, numPresets 高频预设数量, numBlockCtx 块上下文数量
-// 返回: hfPassData 解码后的高频Pass数据, error 读取或解码错误
-func readHFPass(br *bitReader, numPresets, numBlockCtx int) (hfPassData, error) {
+// readHFPass 在上下文取消与内存预算约束下读取单个高频Pass的系数置换顺序与高频熵解码器
+// 入参: ctx 用于取消控制的上下文, br 位流读取器, numPresets 高频预设数量, numBlockCtx 块上下文数量, limits 资源上限配置, usedMem 已占用的内存字节数
+// 返回: hfPassData 解码后的高频Pass数据, uint64 当前Pass占用内存估算字节数, error 取消、超限或解码错误
+func readHFPass(ctx context.Context, br *bitReader, numPresets, numBlockCtx int, limits Limits, usedMem uint64) (hfPassData, uint64, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return hfPassData{}, 0, err
+	}
 	var hp hfPassData
 	usedOrders, err := br.readU32(0x5f, 0, 0x13, 0, 0x00, 0, 0, 13)
 	if err != nil {
-		return hp, err
+		return hp, 0, err
 	}
 	var edOrd *entropyDecoder
 	if usedOrders != 0 {
-		edOrd, err = newEntropyDecoder(br, 8)
+		edOrd, err = newEntropyDecoderCtx(ctx, br, 8, limits, usedMem)
 		if err != nil {
-			return hp, err
+			return hp, 0, err
 		}
+		defer edOrd.release()
 	}
+	var passMem uint64
 	for b := range 13 {
 		if usedOrders&(1<<b) == 0 {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return hp, 0, err
+		}
 		nat := naturalCoeffOrder(b)
 		sz := len(nat)
 		for c := range 3 {
+			if err := ctx.Err(); err != nil {
+				return hp, 0, err
+			}
 			perm, err := readPermutation(br, edOrd, sz, sz/64)
 			if err != nil {
-				return hp, err
+				return hp, 0, err
+			}
+			ordBytes := uint64(sz) * 4
+			if err := checkLimitsMemory(limits, usedMem+passMem+ordBytes, "HF pass coefficient order"); err != nil {
+				return hp, 0, err
 			}
 			ord := make([]uint32, sz)
 			for i := range sz {
 				ord[i] = nat[perm[i]]
 			}
 			hp.orders[b][c] = ord
+			passMem += ordBytes
 		}
 	}
 	if edOrd != nil {
 		if err := edOrd.finish(br); err != nil {
-			return hp, err
+			return hp, 0, err
 		}
 	}
 	numDist64 := uint64(495) * uint64(numPresets) * uint64(numBlockCtx)
 	if numDist64 > 1<<24 {
-		return hp, formatErr("vardct", "HF pass context count exceeds limit")
+		return hp, 0, formatErr("vardct", "HF pass context count exceeds limit")
 	}
-	hp.ed, err = newEntropyDecoder(br, int(numDist64))
+	if err := checkLimitsMemory(limits, usedMem+passMem+numDist64, "HF pass context map"); err != nil {
+		return hp, 0, err
+	}
+	hp.ed, err = newEntropyDecoderCtx(ctx, br, int(numDist64), limits, usedMem+passMem)
 	if err != nil {
-		return hp, err
+		return hp, 0, err
 	}
-	return hp, nil
+	passMem += hp.ed.memoryBytes()
+	return hp, passMem, nil
 }
 
 // computeVarDCTChannelShifts 根据帧头JPEG上采样设置计算三通道的水平与垂直色度子采样移位
@@ -1388,10 +1280,14 @@ func initVarDCTFrameData(fh *frameHeader, lfDequant [3]float32, q vardctQuantize
 	return vd
 }
 
-// decodeVarDCTLFGroup 解码单个VarDCT低频组的直流系数、关联Modular通道及高频块元数据
-// 入参: br 低频组位流读取器, vd VarDCT帧数据结构, gmod 全局Modular图像, globalTree 全局Modular决策树, fh 当前帧头, lfGroupIdx 当前低频组索引, numLFGroups 低频组总数
-// 返回: error 解码或布局校验错误
-func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage, globalTree *maTree, fh *frameHeader, lfGroupIdx, numLFGroups int) error {
+// decodeVarDCTLFGroupCtx 在上下文取消与资源限制下解码单个VarDCT低频组的直流系数、关联Modular通道及高频块元数据
+// 入参: ctx 用于取消控制的上下文, br 低频组位流读取器, vd VarDCT帧数据结构, gmod 全局Modular图像, globalTree 全局Modular决策树, fh 当前帧头, lfGroupIdx 当前低频组索引, numLFGroups 低频组总数, limits 资源上限配置
+// 返回: error 取消、超限、解码或布局校验错误
+func decodeVarDCTLFGroupCtx(ctx context.Context, br *bitReader, vd *vardctFrameData, gmod *modularImage, globalTree *maTree, fh *frameHeader, lfGroupIdx, numLFGroups int, limits Limits) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	codedW, codedH := fh.codedSize()
 	lfgd := fh.groupDim() * 8
 	lfx := (codedW + lfgd - 1) / lfgd
@@ -1436,7 +1332,7 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 		}
 		mi := &modularImage{channels: chans, wp: defaultWPParams(), bitDepth: modBitDepth, usePool: true}
 		defer mi.releasePoolBufs()
-		if err := decodeModularSubstream(br, mi, globalTree, 1+lfGroupIdx, 0, true); err != nil {
+		if err := decodeModularSubstreamCtx(ctx, br, mi, globalTree, 1+lfGroupIdx, 0, true, limits); err != nil {
 			return err
 		}
 		if len(mi.channels) < 3 {
@@ -1483,7 +1379,7 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 			}
 		}
 	}
-	if err := decodeModularLFGroup(br, gmod, globalTree, fh, lfGroupIdx, numLFGroups); err != nil {
+	if err := decodeModularLFGroupCtx(ctx, br, gmod, globalTree, fh, lfGroupIdx, numLFGroups, limits); err != nil {
 		return err
 	}
 	bwRaw := lfbw
@@ -1511,7 +1407,7 @@ func decodeVarDCTLFGroup(br *bitReader, vd *vardctFrameData, gmod *modularImage,
 		usePool:  true,
 	}
 	defer hfMeta.releasePoolBufs()
-	if err := decodeModularSubstream(br, hfMeta, globalTree, 1+2*numLFGroups+lfGroupIdx, 0, true); err != nil {
+	if err := decodeModularSubstreamCtx(ctx, br, hfMeta, globalTree, 1+2*numLFGroups+lfGroupIdx, 0, true, limits); err != nil {
 		return err
 	}
 	if len(hfMeta.channels) < 4 || len(hfMeta.channels[0].data) < cw64*ch64 || len(hfMeta.channels[1].data) < cw64*ch64 || len(hfMeta.channels[2].data) < nbBlocks*2 || len(hfMeta.channels[3].data) < bwRaw*bhRaw {
@@ -3040,4 +2936,144 @@ func reconstructVarDCTPlanesReduced(ctx context.Context, vd *vardctFrameData, fh
 		}
 	}
 	return planes[:], dw, dh, nil
+}
+
+// alloc 从当前工作线程连续slab中切出长度为size的int32切片
+// 入参: size 所需系数元素数量
+// 返回: []int32 切分出的系数切片
+func (a *vardctInt32SlabAlloc) alloc(size int) []int32 {
+	if a.cur == nil || a.pos+size > len(a.cur.data) {
+		need := max(size, vardctSlabSize)
+		if need > vardctMaxSlabCap && size <= vardctMaxSlabCap {
+			need = vardctMaxSlabCap
+		}
+		a.cur = getVarDCTInt32SlabRaw(need)
+		a.pos = 0
+		a.slabs = append(a.slabs, a.cur)
+	}
+	out := a.cur.data[a.pos : a.pos+size : a.pos+size]
+	a.pos += size
+	return out
+}
+
+// flush 将当前工作线程借出的全部slab批量注册到帧数据待统一释放
+// 入参: vd 目标VarDCT帧数据指针
+func (a *vardctInt32SlabAlloc) flush(vd *vardctFrameData) {
+	if len(a.slabs) == 0 {
+		return
+	}
+	vd.slabMu.Lock()
+	vd.coeffSlabs = append(vd.coeffSlabs, a.slabs...)
+	vd.slabMu.Unlock()
+	a.slabs = nil
+	a.cur = nil
+	a.pos = 0
+}
+
+// releaseCoeffs 在VarDCT像素平面重建完成后立即归还高频系数大块与熵解码表并清空低频与块元数据引用，仅保留sigmaMap供后续EPF滤波使用
+func (vd *vardctFrameData) releaseCoeffs() {
+	if vd == nil {
+		return
+	}
+	vd.slabMu.Lock()
+	slabs := vd.coeffSlabs
+	vd.coeffSlabs = nil
+	vd.slabMu.Unlock()
+	vd.blockCoeffs = [3][][]int32{}
+	vd.blockBounds = [3][]uint16{}
+	vd.lfPlanes = [3][]float64{}
+	vd.lfQuant = [3][]int32{}
+	vd.blockMeta = nil
+	vd.xFromY = nil
+	vd.bFromY = nil
+	vd.sharpness = nil
+	vd.dequant = nil
+	for i := range vd.hfPasses {
+		if vd.hfPasses[i].ed != nil {
+			vd.hfPasses[i].ed.release()
+			vd.hfPasses[i].ed = nil
+		}
+	}
+	vd.hfPasses = nil
+	for _, b := range slabs {
+		if b != nil && cap(b.data) <= vardctMaxSlabCap {
+			vardctSlabPool.Put(b)
+		}
+	}
+}
+
+// release 释放VarDCT帧全部系数缓冲与sigmaMap滤波强度图
+func (vd *vardctFrameData) release() {
+	if vd == nil {
+		return
+	}
+	vd.releaseCoeffs()
+	vd.sigmaMap = nil
+}
+
+// blockContext 根据通道、系数扫描顺序、高频量化值与低频量化值计算当前块的熵编码上下文索引
+// 入参: c 通道索引, orderID 系数扫描顺序编号, qf 块高频量化乘数, qdc 三通道量化直流值, useLFFrame 是否使用独立LF帧
+// 返回: int 映射后的块上下文索引
+func (b *blockCtxMap) blockContext(c, orderID int, qf int32, qdc [3]int32, useLFFrame bool) int {
+	chPart := 2
+	if c < 2 {
+		chPart = c ^ 1
+	}
+	idx := chPart*13 + orderID
+	idx *= len(b.qfThresholds) + 1
+	for _, t := range b.qfThresholds {
+		if qf > t {
+			idx++
+		}
+	}
+	for i := range 3 {
+		idx *= len(b.lfThresholds[i]) + 1
+	}
+	lfIdx := 0
+	if !useLFFrame {
+		for _, t := range b.lfThresholds[0] {
+			if qdc[0] > t {
+				lfIdx++
+			}
+		}
+		lfIdx *= len(b.lfThresholds[2]) + 1
+		for _, t := range b.lfThresholds[2] {
+			if qdc[2] > t {
+				lfIdx++
+			}
+		}
+		lfIdx *= len(b.lfThresholds[1]) + 1
+		for _, t := range b.lfThresholds[1] {
+			if qdc[1] > t {
+				lfIdx++
+			}
+		}
+	}
+	return int(b.ctxMap[idx+lfIdx])
+}
+
+// matrix 按需返回指定变换类型编号与通道的反量化矩阵，未自定义时懒加载对应默认矩阵
+// 入参: idx 量化矩阵类型编号（0至16）, c 通道索引（0至2）
+// 返回: []float64 对应反量化步长矩阵切片
+func (dm *dequantMatrices) matrix(idx, c int) []float64 {
+	if dm != nil {
+		if m := dm.mats[idx][c]; m != nil {
+			return m
+		}
+	}
+	def, _ := getDefaultQuantMatrix(idx)
+	return def[c]
+}
+
+// matrixF32 按需返回指定变换类型编号与通道的单精度反量化矩阵，未自定义时懒加载对应默认矩阵
+// 入参: idx 量化矩阵类型编号（0至16）, c 通道索引（0至2）
+// 返回: []float32 对应单精度反量化步长矩阵切片
+func (dm *dequantMatrices) matrixF32(idx, c int) []float32 {
+	if dm != nil {
+		if m := dm.matsF32[idx][c]; m != nil {
+			return m
+		}
+	}
+	_, _ = getDefaultQuantMatrix(idx)
+	return defaultQuantCachedF32[idx][c]
 }

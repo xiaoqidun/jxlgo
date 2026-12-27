@@ -29,19 +29,6 @@ type workerPanicError struct {
 	stack []byte
 }
 
-// Error 返回包含原始panic值与调用栈的错误描述
-// 返回: string 错误信息文本
-func (e *workerPanicError) Error() string {
-	return fmt.Sprintf("jxl worker panic: %v\n%s", e.value, e.stack)
-}
-
-// Unwrap 返回原始panic携带的底层error（非error时返回nil）
-// 返回: error 底层错误对象
-func (e *workerPanicError) Unwrap() error {
-	err, _ := e.value.(error)
-	return err
-}
-
 // normalizeWorkers 规范化并发工作Goroutine数量，非正值时回退为GOMAXPROCS
 // 入参: requested 请求的并发数
 // 返回: int 规范化后的正整数并发数
@@ -157,4 +144,17 @@ func runWorkers(ctx context.Context, workers, tasks int, fn func(context.Context
 		return firstErr
 	}
 	return ctx.Err()
+}
+
+// Error 返回包含原始panic值与调用栈的错误描述
+// 返回: string 错误信息文本
+func (e *workerPanicError) Error() string {
+	return fmt.Sprintf("jxl worker panic: %v\n%s", e.value, e.stack)
+}
+
+// Unwrap 返回原始panic携带的底层error（非error时返回nil）
+// 返回: error 底层错误对象
+func (e *workerPanicError) Unwrap() error {
+	err, _ := e.value.(error)
+	return err
 }

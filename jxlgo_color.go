@@ -558,7 +558,10 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 				}
 			}
 		} else if base.ColorEncoding.WantICC && len(base.ICCProfile) > 0 {
-			baseProf := parseFullICCProfile(base.ICCProfile)
+			baseProf, err := parseICCProfileWithOptions(ctx, base.ICCProfile, o.Limits, iccLoadA2B)
+			if err != nil {
+				return nil, err
+			}
 			if o.CMS == nil && baseProf != nil && baseProf.hasCICP && (isHDRTransfer(baseProf.cicpCE) || (baseProf.mtrc == nil && pickICCLUT(baseProf.a2b, baseProf.intent) == nil)) {
 				cicpCE := baseProf.cicpCE
 				cicpNits := float32(255.0)
@@ -703,7 +706,11 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 				}
 			}
 			if !useAltICC {
-				fullProf = parseFullICCProfile(altICC)
+				var perr error
+				fullProf, perr = parseICCProfileWithOptions(ctx, altICC, o.Limits, iccLoadA2B)
+				if perr != nil {
+					return nil, perr
+				}
 				if fullProf != nil && fullProf.hasCICP {
 					altCICPCE = fullProf.cicpCE
 					useAltCICP = true
@@ -1089,13 +1096,19 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 					if len(res) >= 3 {
 						conv, cmsOK = res, true
 					}
-				} else if prof := parseFullICCProfile(r.ICCProfile); prof != nil {
-					res, ok, cerr := (builtinCMS{}).transformWithProfilesCtx(ctx, r.ColorEncoding, prof, linSRGB, nil, cmsIn, r.ColorChannels, cmsSrcNits, 255.0, defaultOpsinInverseMatrix)
-					if cerr != nil {
-						return [3][]float32{}, cerr
+				} else {
+					prof, perr := parseICCProfileWithOptions(ctx, r.ICCProfile, o.Limits, iccLoadA2B)
+					if perr != nil {
+						return [3][]float32{}, perr
 					}
-					if ok && len(res) >= 3 {
-						conv, cmsOK = res, true
+					if prof != nil {
+						res, ok, cerr := (builtinCMS{limits: o.Limits}).transformWithProfilesCtx(ctx, r.ColorEncoding, prof, linSRGB, nil, cmsIn, r.ColorChannels, cmsSrcNits, 255.0, defaultOpsinInverseMatrix)
+						if cerr != nil {
+							return [3][]float32{}, cerr
+						}
+						if ok && len(res) >= 3 {
+							conv, cmsOK = res, true
+						}
 					}
 				}
 				if cmsOK {
@@ -1160,7 +1173,11 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 		}
 		var workProf *iccProfileParsed
 		if mtrc == nil {
-			workProf = parseFullICCProfile(workRaster.ICCProfile)
+			var perr error
+			workProf, perr = parseICCProfileWithOptions(ctx, workRaster.ICCProfile, o.Limits, 0)
+			if perr != nil {
+				return nil, perr
+			}
 			if workProf != nil {
 				mtrc = workProf.mtrc
 			}
@@ -3892,7 +3909,7 @@ func isHDRTransfer(ce ColorEncoding) bool {
 }
 
 // convertOutputColorSpace 将解码后的通道平面转换到目标色彩空间并按需执行HDR色调映射与外部CMS变换
-// 入参: ctx 用于取消控制的Context, planes 画布通道平面切片, srcLinear 输入主色平面是否已处于线性光空间, hdr 码流头配置, dstCE 目标色彩编码（nil保持源编码）, dstICC 目标ICC配置（非空时优先生效）, displayNits 目标显示峰值亮度（尼特，非正数自动推导）, cms 可选外部色彩管理系统, numColor 源主色通道数
+// 入参: ctx 用于取消控制的上下文, planes 画布通道平面切片, srcLinear 输入主色平面是否已处于线性光空间, hdr 码流头配置, dstCE 目标色彩编码（nil保持源编码）, dstICC 目标ICC配置（非空时优先生效）, displayNits 目标显示峰值亮度（尼特，非正数自动推导）, cms 可选外部色彩管理系统, numColor 源主色通道数
 // 返回: [][]float32 转换后的通道平面切片, ColorEncoding 输出色彩编码, []byte 输出ICC配置, int 输出主色通道数, bool 是否由外部CMS完成色彩转换, error 取消或外部CMS转换错误
 func convertOutputColorSpace(
 	ctx context.Context,
@@ -3904,6 +3921,24 @@ func convertOutputColorSpace(
 	displayNits float32,
 	cms ColorManagementSystem,
 	numColor int,
+) ([][]float32, ColorEncoding, []byte, int, bool, error) {
+	return convertOutputColorSpaceWithLimits(ctx, planes, srcLinear, hdr, dstCE, dstICC, displayNits, cms, numColor, Limits{})
+}
+
+// convertOutputColorSpaceWithLimits 在资源限制与上下文控制下将解码后的通道平面转换到目标色彩空间
+// 入参: ctx 用于取消控制的上下文, planes 画布通道平面切片, srcLinear 输入主色平面是否已处于线性光空间, hdr 码流头配置, dstCE 目标色彩编码（nil保持源编码）, dstICC 目标ICC配置（非空时优先生效）, displayNits 目标显示峰值亮度（尼特，非正数自动推导）, cms 可选外部色彩管理系统, numColor 源主色通道数, limits 资源上限配置
+// 返回: [][]float32 转换后的通道平面切片, ColorEncoding 输出色彩编码, []byte 输出ICC配置, int 输出主色通道数, bool 是否由外部CMS完成色彩转换, error 取消、超限或外部CMS转换错误
+func convertOutputColorSpaceWithLimits(
+	ctx context.Context,
+	planes [][]float32,
+	srcLinear bool,
+	hdr *codestreamHeader,
+	dstCE *ColorEncoding,
+	dstICC []byte,
+	displayNits float32,
+	cms ColorManagementSystem,
+	numColor int,
+	limits Limits,
 ) ([][]float32, ColorEncoding, []byte, int, bool, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -3946,7 +3981,11 @@ func convertOutputColorSpace(
 			srcMTRC = parseICCMatrixTRC(srcICC)
 		}
 		if srcMTRC == nil {
-			srcProf = parseFullICCProfile(srcICC)
+			var err error
+			srcProf, err = parseICCProfileWithOptions(ctx, srcICC, limits, iccLoadA2B)
+			if err != nil {
+				return nil, ColorEncoding{}, nil, 0, false, err
+			}
 		}
 	}
 	var dstMTRC *iccMatrixTRC
@@ -3959,7 +3998,11 @@ func convertOutputColorSpace(
 			dstMTRC = parseICCMatrixTRC(outICC)
 		}
 		if dstMTRC == nil {
-			dstProf = parseFullICCProfile(outICC)
+			var err error
+			dstProf, err = parseICCProfileWithOptions(ctx, outICC, limits, iccDestLoadMask(outICC))
+			if err != nil {
+				return nil, ColorEncoding{}, nil, 0, false, err
+			}
 		}
 	}
 	srcEffCE := srcCE
@@ -4023,19 +4066,31 @@ func convertOutputColorSpace(
 		dstNeedCLUT := len(outICC) > 0 && dstMTRC == nil
 		needAbsCMS := targetCE.RenderingIntent == IntentAbsolute && (len(outICC) > 0 || (!srcLinear && len(srcICC) > 0))
 		if srcNeedCLUT || dstNeedCLUT || needAbsCMS {
-			effCMS = builtinCMS{}
+			effCMS = builtinCMS{limits: limits}
 		}
 	}
 	callCMS := func(sCE ColorEncoding, sICC []byte, sProf *iccProfileParsed, dCE ColorEncoding, dICC []byte, dProf *iccProfileParsed, ps [][]float32, nc int, sNits, dNits float32) ([][]float32, bool, error) {
 		if bc, ok := effCMS.(builtinCMS); ok {
+			effLim := bc.limits
+			if effLim == (Limits{}) {
+				effLim = limits
+			}
 			if len(sICC) > 0 && sProf == nil {
-				sProf = parseFullICCProfile(sICC)
+				var err error
+				sProf, err = parseICCProfileWithOptions(ctx, sICC, effLim, iccLoadA2B)
+				if err != nil {
+					return nil, false, err
+				}
 				if sProf == nil {
 					return nil, false, nil
 				}
 			}
 			if len(dICC) > 0 && dProf == nil {
-				dProf = parseFullICCProfile(dICC)
+				var err error
+				dProf, err = parseICCProfileWithOptions(ctx, dICC, effLim, iccDestLoadMask(dICC))
+				if err != nil {
+					return nil, false, err
+				}
 				if dProf == nil {
 					return nil, false, nil
 				}

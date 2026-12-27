@@ -65,117 +65,6 @@ func DefaultLimits() Limits {
 	}
 }
 
-// Error 返回格式错误描述
-// 返回: string 错误信息文本
-func (e *FormatError) Error() string {
-	if e == nil {
-		return ErrInvalid.Error()
-	}
-	if e.Op != "" && e.Detail != "" {
-		return e.Op + ": invalid jxl format: " + e.Detail
-	}
-	if e.Op != "" {
-		return e.Op + ": invalid jxl format"
-	}
-	if e.Detail != "" {
-		return "invalid jxl format: " + e.Detail
-	}
-	return ErrInvalid.Error()
-}
-
-// Is 判断目标错误是否为哨兵错误ErrInvalid
-// 入参: target 目标比较错误
-// 返回: bool 是否匹配ErrInvalid
-func (e *FormatError) Is(target error) bool {
-	return e != nil && target == ErrInvalid
-}
-
-// Unwrap 返回底层原因错误或通用哨兵错误ErrInvalid
-// 返回: error 底层错误（接收者为nil时返回nil）
-func (e *FormatError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	if e.err != nil {
-		return e.err
-	}
-	return ErrInvalid
-}
-
-// Error 返回不支持特性错误描述
-// 返回: string 错误信息文本
-func (e *UnsupportedError) Error() string {
-	if e == nil {
-		return ErrUnsupported.Error()
-	}
-	if e.Op != "" && e.Detail != "" {
-		return e.Op + ": unsupported jxl feature: " + e.Detail
-	}
-	if e.Op != "" {
-		return e.Op + ": unsupported jxl feature"
-	}
-	if e.Detail != "" {
-		return "unsupported jxl feature: " + e.Detail
-	}
-	return ErrUnsupported.Error()
-}
-
-// Is 判断目标错误是否为哨兵错误ErrUnsupported
-// 入参: target 目标比较错误
-// 返回: bool 是否匹配ErrUnsupported
-func (e *UnsupportedError) Is(target error) bool {
-	return e != nil && target == ErrUnsupported
-}
-
-// Unwrap 返回通用哨兵错误ErrUnsupported
-// 返回: error 哨兵错误（接收者为nil时返回nil）
-func (e *UnsupportedError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return ErrUnsupported
-}
-
-// Error 返回资源超限错误描述
-// 返回: string 错误信息文本
-func (e *LimitError) Error() string {
-	if e == nil {
-		return ErrLimit.Error()
-	}
-	if e.Resource != "" && e.Limit > 0 && e.Required > 0 {
-		if e.Detail != "" {
-			return fmt.Sprintf("jxl %s limit exceeded (%d > %d): %s", e.Resource, e.Required, e.Limit, e.Detail)
-		}
-		return fmt.Sprintf("jxl %s limit exceeded (%d > %d)", e.Resource, e.Required, e.Limit)
-	}
-	if e.Resource != "" {
-		if e.Detail != "" {
-			return fmt.Sprintf("jxl %s limit exceeded: %s", e.Resource, e.Detail)
-		}
-		return fmt.Sprintf("jxl %s limit exceeded", e.Resource)
-	}
-	if e.Detail != "" {
-		return "jxl limit exceeded: " + e.Detail
-	}
-	return ErrLimit.Error()
-}
-
-// Is 判断目标错误是否为哨兵错误ErrLimit
-// 入参: target 目标比较错误
-// 返回: bool 是否匹配ErrLimit
-func (e *LimitError) Is(target error) bool {
-	return e != nil && target == ErrLimit
-}
-
-// Unwrap 返回通用哨兵错误ErrLimit
-// 返回: error 哨兵错误（接收者为nil时返回nil）
-func (e *LimitError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return ErrLimit
-}
-
 // formatErr 构造带操作名与详情的FormatError
 // 入参: op 发生错误的操作名, detail 具体格式错误说明
 // 返回: error 格式错误实例
@@ -292,4 +181,115 @@ func checkLimitsInput(limits Limits, required uint64) error {
 		return nil
 	}
 	return limitErr("input", limits.MaxInputBytes, required, "input size exceeds limit")
+}
+
+// Error 返回格式错误描述
+// 返回: string 错误信息文本
+func (e *FormatError) Error() string {
+	if e == nil {
+		return ErrInvalid.Error()
+	}
+	if e.Op != "" && e.Detail != "" {
+		return e.Op + ": invalid jxl format: " + e.Detail
+	}
+	if e.Op != "" {
+		return e.Op + ": invalid jxl format"
+	}
+	if e.Detail != "" {
+		return "invalid jxl format: " + e.Detail
+	}
+	return ErrInvalid.Error()
+}
+
+// Is 判断目标错误是否为哨兵错误ErrInvalid
+// 入参: target 目标比较错误
+// 返回: bool 是否匹配ErrInvalid
+func (e *FormatError) Is(target error) bool {
+	return e != nil && target == ErrInvalid
+}
+
+// Unwrap 返回底层原因错误或通用哨兵错误ErrInvalid
+// 返回: error 底层错误（接收者为nil时返回nil）
+func (e *FormatError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	if e.err != nil {
+		return e.err
+	}
+	return ErrInvalid
+}
+
+// Error 返回不支持特性错误描述
+// 返回: string 错误信息文本
+func (e *UnsupportedError) Error() string {
+	if e == nil {
+		return ErrUnsupported.Error()
+	}
+	if e.Op != "" && e.Detail != "" {
+		return e.Op + ": unsupported jxl feature: " + e.Detail
+	}
+	if e.Op != "" {
+		return e.Op + ": unsupported jxl feature"
+	}
+	if e.Detail != "" {
+		return "unsupported jxl feature: " + e.Detail
+	}
+	return ErrUnsupported.Error()
+}
+
+// Is 判断目标错误是否为哨兵错误ErrUnsupported
+// 入参: target 目标比较错误
+// 返回: bool 是否匹配ErrUnsupported
+func (e *UnsupportedError) Is(target error) bool {
+	return e != nil && target == ErrUnsupported
+}
+
+// Unwrap 返回通用哨兵错误ErrUnsupported
+// 返回: error 哨兵错误（接收者为nil时返回nil）
+func (e *UnsupportedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return ErrUnsupported
+}
+
+// Error 返回资源超限错误描述
+// 返回: string 错误信息文本
+func (e *LimitError) Error() string {
+	if e == nil {
+		return ErrLimit.Error()
+	}
+	if e.Resource != "" && e.Limit > 0 && e.Required > 0 {
+		if e.Detail != "" {
+			return fmt.Sprintf("jxl %s limit exceeded (%d > %d): %s", e.Resource, e.Required, e.Limit, e.Detail)
+		}
+		return fmt.Sprintf("jxl %s limit exceeded (%d > %d)", e.Resource, e.Required, e.Limit)
+	}
+	if e.Resource != "" {
+		if e.Detail != "" {
+			return fmt.Sprintf("jxl %s limit exceeded: %s", e.Resource, e.Detail)
+		}
+		return fmt.Sprintf("jxl %s limit exceeded", e.Resource)
+	}
+	if e.Detail != "" {
+		return "jxl limit exceeded: " + e.Detail
+	}
+	return ErrLimit.Error()
+}
+
+// Is 判断目标错误是否为哨兵错误ErrLimit
+// 入参: target 目标比较错误
+// 返回: bool 是否匹配ErrLimit
+func (e *LimitError) Is(target error) bool {
+	return e != nil && target == ErrLimit
+}
+
+// Unwrap 返回通用哨兵错误ErrLimit
+// 返回: error 哨兵错误（接收者为nil时返回nil）
+func (e *LimitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return ErrLimit
 }

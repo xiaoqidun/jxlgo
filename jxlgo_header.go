@@ -15,6 +15,7 @@
 package jxlgo
 
 import (
+	"context"
 	"math"
 	"math/bits"
 	"unicode/utf8"
@@ -136,24 +137,6 @@ type codestreamHeader struct {
 	hasCustomUp4  bool
 	hasCustomUp8  bool
 	iccProfile    []byte
-}
-
-// colorChannels 返回主图像颜色通道数（灰度为1，其余为3）
-// 返回: int 颜色通道数
-func (h *codestreamHeader) colorChannels() int {
-	if h.colorEncoding.ColorSpace == ColorSpaceGray {
-		return 1
-	}
-	return 3
-}
-
-// orientedSize 返回应用EXIF方向变换后的逻辑显示宽高
-// 返回: int 显示宽度, int 显示高度
-func (h *codestreamHeader) orientedSize() (int, int) {
-	if h.orientation >= OrientationTranspose {
-		return int(h.height), int(h.width)
-	}
-	return int(h.width), int(h.height)
 }
 
 // aspectRatioWidth 根据高度与JXL标准宽高比编号推算图像宽度
@@ -1006,6 +989,17 @@ func readExtensions(br *bitReader) error {
 // 入参: br 位流读取器, limits 解码资源限制
 // 返回: *codestreamHeader 解析得到的码流头指针, error 签名无效、超限或读取错误
 func readCodestreamHeader(br *bitReader, limits Limits) (*codestreamHeader, error) {
+	return readCodestreamHeaderCtx(context.Background(), br, limits)
+}
+
+// readCodestreamHeaderCtx 在上下文取消与资源限制下校验签名并解析JXL码流头、变换参数及内嵌ICC配置
+// 入参: ctx 用于取消控制的上下文, br 位流读取器, limits 解码资源限制
+// 返回: *codestreamHeader 解析得到的码流头指针, error 取消、签名无效、超限或读取错误
+func readCodestreamHeaderCtx(ctx context.Context, br *bitReader, limits Limits) (*codestreamHeader, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sig, err := br.readBits(16)
 	if err != nil {
 		return nil, err
@@ -1175,7 +1169,7 @@ func readCodestreamHeader(br *bitReader, limits Limits) (*codestreamHeader, erro
 		}
 	}
 	if hdr.colorEncoding.WantICC {
-		icc, err := decodeICCProfile(br, limits)
+		icc, err := decodeICCProfileCtx(ctx, br, limits)
 		if err != nil {
 			return nil, err
 		}
@@ -1414,4 +1408,22 @@ func writeCodestreamHeader(bw *bitWriter, hdr *codestreamHeader) error {
 		}
 	}
 	return nil
+}
+
+// colorChannels 返回主图像颜色通道数（灰度为1，其余为3）
+// 返回: int 颜色通道数
+func (h *codestreamHeader) colorChannels() int {
+	if h.colorEncoding.ColorSpace == ColorSpaceGray {
+		return 1
+	}
+	return 3
+}
+
+// orientedSize 返回应用EXIF方向变换后的逻辑显示宽高
+// 返回: int 显示宽度, int 显示高度
+func (h *codestreamHeader) orientedSize() (int, int) {
+	if h.orientation >= OrientationTranspose {
+		return int(h.height), int(h.width)
+	}
+	return int(h.width), int(h.height)
 }

@@ -44,6 +44,202 @@ func newBitReader(data []byte) *bitReader {
 	return br
 }
 
+// f16ToF32 将IEEE 754半精度浮点位模式转换为单精度float32
+// 入参: bits 16位半精度浮点位模式
+// 返回: float32 对应的单精度浮点值
+func f16ToF32(bits uint16) float32 {
+	sign := uint32(bits>>15) << 31
+	exp := uint32((bits >> 10) & 0x1f)
+	mant := uint32(bits & 0x3ff)
+	if exp == 0 {
+		if mant == 0 {
+			return math.Float32frombits(sign)
+		}
+		for (mant & 0x400) == 0 {
+			mant <<= 1
+			exp--
+		}
+		exp++
+		mant &= 0x3ff
+		return math.Float32frombits(sign | ((exp + 112) << 23) | (mant << 13))
+	}
+	if exp == 31 {
+		return math.Float32frombits(sign | 0x7f800000 | (mant << 13))
+	}
+	return math.Float32frombits(sign | ((exp + 112) << 23) | (mant << 13))
+}
+
+// f32ToF16 将单精度float32按偶舍入转换为JXL头字段半精度浮点位模式，NaN归零且无穷大与溢出饱和至最大有限值
+// 入参: v 单精度浮点值
+// 返回: uint16 16位半精度浮点位模式
+func f32ToF16(v float32) uint16 {
+	return f32ToF16Bits(v, false)
+}
+
+// f32ToF16IEEE 将单精度float32按IEEE 754偶舍入规则转换为半精度浮点位模式并保留Inf与NaN
+// 入参: v 单精度浮点值
+// 返回: uint16 16位半精度浮点位模式
+func f32ToF16IEEE(v float32) uint16 {
+	return f32ToF16Bits(v, true)
+}
+
+// f32ToF16Bits 将单精度float32按偶舍入转换为16位半精度浮点位模式，ieee为真时保留Inf与NaN，否则NaN归零且溢出饱和至最大有限值
+// 入参: v 单精度浮点值, ieee 是否保留IEEE 754无穷大与NaN编码
+// 返回: uint16 16位半精度浮点位模式
+func f32ToF16Bits(v float32, ieee bool) uint16 {
+	bits := math.Float32bits(v)
+	sign := uint16((bits >> 16) & 0x8000)
+	exp := int((bits >> 23) & 0xff)
+	mant := bits & 0x7fffff
+	overflow := sign | 0x7bff
+	if ieee {
+		overflow = sign | 0x7c00
+	}
+	if exp == 0xff {
+		if mant != 0 {
+			if !ieee {
+				return 0
+			}
+			hm := uint16(mant >> 13)
+			if hm == 0 {
+				hm = 0x200
+			}
+			return sign | 0x7c00 | hm
+		}
+		return overflow
+	}
+	unbiased := exp - 127
+	if unbiased > 15 {
+		return overflow
+	}
+	if unbiased < -25 {
+		return sign
+	}
+	if unbiased == -25 {
+		if mant != 0 {
+			return sign | 1
+		}
+		return sign
+	}
+	if unbiased < -14 {
+		shift := uint(-14 - unbiased)
+		m := (mant | 0x800000) >> (shift + 13)
+		rem := (mant | 0x800000) & ((uint32(1) << (shift + 13)) - 1)
+		half := uint32(1) << (shift + 12)
+		if rem > half || (rem == half && (m&1) != 0) {
+			m++
+		}
+		return sign | uint16(m)
+	}
+	hExp := uint16(unbiased + 15)
+	hMant := uint16(mant >> 13)
+	rem := mant & 0x1fff
+	if rem > 0x1000 || (rem == 0x1000 && (hMant&1) != 0) {
+		hMant++
+		if hMant == 0x400 {
+			hMant = 0
+			hExp++
+			if hExp >= 31 {
+				return overflow
+			}
+		}
+	}
+	return sign | (hExp << 10) | hMant
+}
+
+// validateF16 校验单精度浮点值是否位于JXL半精度浮点可表示的有限值范围内（[-65504,65504]）
+// 入参: v 待校验的单精度浮点值
+// 返回: error 为NaN、无穷大或超出半精度范围时返回错误
+func validateF16(v float32) error {
+	fv := float64(v)
+	if math.IsNaN(fv) || math.IsInf(fv, 0) || math.Abs(fv) > 65504.0 {
+		return formatErr("bitstream", "F16 value out of finite range")
+	}
+	return nil
+}
+
+// unpackSigned 将JXL ZigZag编码的无符号整数还原为有符号32位整数
+// 入参: v 无符号ZigZag编码值
+// 返回: int32 还原后的有符号整数
+func unpackSigned(v uint32) int32 {
+	if v&1 == 0 {
+		return int32(v >> 1)
+	}
+	return -int32((v >> 1) + 1)
+}
+
+// packSigned 将有符号32位整数按JXL ZigZag规则编码为无符号整数
+// 入参: v 有符号整数
+// 返回: uint32 无符号ZigZag编码值
+func packSigned(v int32) uint32 {
+	if v >= 0 {
+		return uint32(v) << 1
+	}
+	return (uint32(-int64(v)) << 1) - 1
+}
+
+// newBitWriter 创建指定初始字节容量的比特流写入器
+// 入参: capBytes 预分配字节容量
+// 返回: *bitWriter 比特流写入器
+func newBitWriter(capBytes int) *bitWriter {
+	return &bitWriter{data: make([]byte, 0, capBytes)}
+}
+
+// readVarint 按ISO/IEC 18181-1 Annex C.1从字节切片解码最多9字节63位小端无符号变长整数
+// 入参: b 源字节切片
+// 返回: uint64 解码数值, int 消费字节数, error 数据截断或位宽超限时返回错误
+func readVarint(b []byte) (uint64, int, error) {
+	var val uint64
+	for shift := uint(0); shift < 63; shift += 7 {
+		idx := int(shift / 7)
+		if idx >= len(b) {
+			return 0, 0, formatErr("varint", "unexpected end of data")
+		}
+		c := b[idx]
+		val |= uint64(c&0x7f) << shift
+		if c < 0x80 {
+			return val, idx + 1, nil
+		}
+	}
+	return 0, 0, formatErr("varint", "varint exceeds 63 bits")
+}
+
+// readVarint63 按ISO/IEC 18181-2规范解码最多9字节63位规范化小端变长整数
+// 入参: b 源字节切片
+// 返回: uint64 解码数值, int 消费字节数, error 数据截断、位宽超限或非最短编码时返回错误
+func readVarint63(b []byte) (uint64, int, error) {
+	var val uint64
+	for shift := uint(0); shift < 63; shift += 7 {
+		idx := int(shift / 7)
+		if idx >= len(b) {
+			return 0, 0, formatErr("varint", "unexpected end of data")
+		}
+		c := b[idx]
+		if idx > 0 && c == 0 {
+			return 0, 0, formatErr("varint", "non-canonical varint")
+		}
+		val |= uint64(c&0x7f) << shift
+		if c < 0x80 {
+			return val, idx + 1, nil
+		}
+	}
+	return 0, 0, formatErr("varint", "varint exceeds 63 bits")
+}
+
+// appendVarint 将无符号64位整数编码为小端LEB128变长字节并追加至目标切片
+// 入参: dst 目标字节切片, v 待编码整数
+// 返回: []byte 追加后的字节切片
+func appendVarint(dst []byte, v uint64) []byte {
+	for {
+		c := byte(v & 0x7f)
+		v >>= 7
+		if v == 0 {
+			return append(dst, c)
+		}
+		dst = append(dst, c|0x80)
+	}
+}
+
 // refill 从输入字节切片向位缓存补充字节直至至少57位或耗尽输入
 func (br *bitReader) refill() {
 	if br.overrun == 0 {
@@ -382,147 +578,6 @@ func (br *bitReader) checkOverrun() error {
 	return nil
 }
 
-// f16ToF32 将IEEE 754半精度浮点位模式转换为单精度float32
-// 入参: bits 16位半精度浮点位模式
-// 返回: float32 对应的单精度浮点值
-func f16ToF32(bits uint16) float32 {
-	sign := uint32(bits>>15) << 31
-	exp := uint32((bits >> 10) & 0x1f)
-	mant := uint32(bits & 0x3ff)
-	if exp == 0 {
-		if mant == 0 {
-			return math.Float32frombits(sign)
-		}
-		for (mant & 0x400) == 0 {
-			mant <<= 1
-			exp--
-		}
-		exp++
-		mant &= 0x3ff
-		return math.Float32frombits(sign | ((exp + 112) << 23) | (mant << 13))
-	}
-	if exp == 31 {
-		return math.Float32frombits(sign | 0x7f800000 | (mant << 13))
-	}
-	return math.Float32frombits(sign | ((exp + 112) << 23) | (mant << 13))
-}
-
-// f32ToF16 将单精度float32按偶舍入转换为JXL头字段半精度浮点位模式，NaN归零且无穷大与溢出饱和至最大有限值
-// 入参: v 单精度浮点值
-// 返回: uint16 16位半精度浮点位模式
-func f32ToF16(v float32) uint16 {
-	return f32ToF16Bits(v, false)
-}
-
-// f32ToF16IEEE 将单精度float32按IEEE 754偶舍入规则转换为半精度浮点位模式并保留Inf与NaN
-// 入参: v 单精度浮点值
-// 返回: uint16 16位半精度浮点位模式
-func f32ToF16IEEE(v float32) uint16 {
-	return f32ToF16Bits(v, true)
-}
-
-// f32ToF16Bits 将单精度float32按偶舍入转换为16位半精度浮点位模式，ieee为真时保留Inf与NaN，否则NaN归零且溢出饱和至最大有限值
-// 入参: v 单精度浮点值, ieee 是否保留IEEE 754无穷大与NaN编码
-// 返回: uint16 16位半精度浮点位模式
-func f32ToF16Bits(v float32, ieee bool) uint16 {
-	bits := math.Float32bits(v)
-	sign := uint16((bits >> 16) & 0x8000)
-	exp := int((bits >> 23) & 0xff)
-	mant := bits & 0x7fffff
-	overflow := sign | 0x7bff
-	if ieee {
-		overflow = sign | 0x7c00
-	}
-	if exp == 0xff {
-		if mant != 0 {
-			if !ieee {
-				return 0
-			}
-			hm := uint16(mant >> 13)
-			if hm == 0 {
-				hm = 0x200
-			}
-			return sign | 0x7c00 | hm
-		}
-		return overflow
-	}
-	unbiased := exp - 127
-	if unbiased > 15 {
-		return overflow
-	}
-	if unbiased < -25 {
-		return sign
-	}
-	if unbiased == -25 {
-		if mant != 0 {
-			return sign | 1
-		}
-		return sign
-	}
-	if unbiased < -14 {
-		shift := uint(-14 - unbiased)
-		m := (mant | 0x800000) >> (shift + 13)
-		rem := (mant | 0x800000) & ((uint32(1) << (shift + 13)) - 1)
-		half := uint32(1) << (shift + 12)
-		if rem > half || (rem == half && (m&1) != 0) {
-			m++
-		}
-		return sign | uint16(m)
-	}
-	hExp := uint16(unbiased + 15)
-	hMant := uint16(mant >> 13)
-	rem := mant & 0x1fff
-	if rem > 0x1000 || (rem == 0x1000 && (hMant&1) != 0) {
-		hMant++
-		if hMant == 0x400 {
-			hMant = 0
-			hExp++
-			if hExp >= 31 {
-				return overflow
-			}
-		}
-	}
-	return sign | (hExp << 10) | hMant
-}
-
-// validateF16 校验单精度浮点值是否位于JXL半精度浮点可表示的有限值范围内（[-65504,65504]）
-// 入参: v 待校验的单精度浮点值
-// 返回: error 为NaN、无穷大或超出半精度范围时返回错误
-func validateF16(v float32) error {
-	fv := float64(v)
-	if math.IsNaN(fv) || math.IsInf(fv, 0) || math.Abs(fv) > 65504.0 {
-		return formatErr("bitstream", "F16 value out of finite range")
-	}
-	return nil
-}
-
-// unpackSigned 将JXL ZigZag编码的无符号整数还原为有符号32位整数
-// 入参: v 无符号ZigZag编码值
-// 返回: int32 还原后的有符号整数
-func unpackSigned(v uint32) int32 {
-	if v&1 == 0 {
-		return int32(v >> 1)
-	}
-	return -int32((v >> 1) + 1)
-}
-
-// packSigned 将有符号32位整数按JXL ZigZag规则编码为无符号整数
-// 入参: v 有符号整数
-// 返回: uint32 无符号ZigZag编码值
-func packSigned(v int32) uint32 {
-	if v >= 0 {
-		return uint32(v) << 1
-	}
-	return (uint32(-int64(v)) << 1) - 1
-}
-
-// newBitWriter 创建指定初始字节容量的比特流写入器
-// 入参: capBytes 预分配字节容量
-// 返回: *bitWriter 比特流写入器
-func newBitWriter(capBytes int) *bitWriter {
-	return &bitWriter{data: make([]byte, 0, capBytes)}
-}
-
 // writeBits 按小端位序将指定值的低n位写入比特流
 // 入参: val 待写入的无符号整数, n 写入比特数
 func (bw *bitWriter) writeBits(val uint64, n int) {
@@ -672,59 +727,4 @@ func (bw *bitWriter) appendBitWriter(src *bitWriter) {
 func (bw *bitWriter) bytes() []byte {
 	bw.zeroPadToByte()
 	return bw.data
-}
-
-// readVarint 按ISO/IEC 18181-1 Annex C.1从字节切片解码最多9字节63位小端无符号变长整数
-// 入参: b 源字节切片
-// 返回: uint64 解码数值, int 消费字节数, error 数据截断或位宽超限时返回错误
-func readVarint(b []byte) (uint64, int, error) {
-	var val uint64
-	for shift := uint(0); shift < 63; shift += 7 {
-		idx := int(shift / 7)
-		if idx >= len(b) {
-			return 0, 0, formatErr("varint", "unexpected end of data")
-		}
-		c := b[idx]
-		val |= uint64(c&0x7f) << shift
-		if c < 0x80 {
-			return val, idx + 1, nil
-		}
-	}
-	return 0, 0, formatErr("varint", "varint exceeds 63 bits")
-}
-
-// readVarint63 按ISO/IEC 18181-2规范解码最多9字节63位规范化小端变长整数
-// 入参: b 源字节切片
-// 返回: uint64 解码数值, int 消费字节数, error 数据截断、位宽超限或非最短编码时返回错误
-func readVarint63(b []byte) (uint64, int, error) {
-	var val uint64
-	for shift := uint(0); shift < 63; shift += 7 {
-		idx := int(shift / 7)
-		if idx >= len(b) {
-			return 0, 0, formatErr("varint", "unexpected end of data")
-		}
-		c := b[idx]
-		if idx > 0 && c == 0 {
-			return 0, 0, formatErr("varint", "non-canonical varint")
-		}
-		val |= uint64(c&0x7f) << shift
-		if c < 0x80 {
-			return val, idx + 1, nil
-		}
-	}
-	return 0, 0, formatErr("varint", "varint exceeds 63 bits")
-}
-
-// appendVarint 将无符号64位整数编码为小端LEB128变长字节并追加至目标切片
-// 入参: dst 目标字节切片, v 待编码整数
-// 返回: []byte 追加后的字节切片
-func appendVarint(dst []byte, v uint64) []byte {
-	for {
-		c := byte(v & 0x7f)
-		v >>= 7
-		if v == 0 {
-			return append(dst, c)
-		}
-		dst = append(dst, c|0x80)
-	}
 }

@@ -496,10 +496,10 @@ type CMSTransformRequest struct {
 	OpsinInverseMatrix OpsinInverseMatrix
 }
 
-// ColorManagementSystem 定义外部或内置色彩管理系统转换Interface，用于处理CLUT、CMYK、CICP与HDR等复杂色彩转换
+// ColorManagementSystem 定义外部或内置色彩管理系统转换接口，用于处理CLUT、CMYK、CICP与HDR等复杂色彩转换
 type ColorManagementSystem interface {
 	// Transform 按请求配置将输入通道平面从源色彩空间转换至目标色彩空间
-	// 入参: ctx 用于取消控制的Context, req 色彩转换请求参数
+	// 入参: ctx 用于取消控制的上下文, req 色彩转换请求参数
 	// 返回: [][]float32 转换后的通道平面切片, error 取消、配置不支持或转换失败时返回错误
 	Transform(ctx context.Context, req CMSTransformRequest) ([][]float32, error)
 }

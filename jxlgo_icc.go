@@ -15,7 +15,9 @@
 package jxlgo
 
 import (
+	"context"
 	"encoding/binary"
+	"math"
 	"slices"
 )
 
@@ -174,6 +176,17 @@ func iccShuffle(src []byte, width int) []byte {
 // 入参: br 比特流读取器, limits 资源上限配置
 // 返回: []byte 解码后的ICC配置文件字节, error 熵解码失败、格式非法或内存超限时返回错误
 func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
+	return decodeICCProfileCtx(context.Background(), br, limits)
+}
+
+// decodeICCProfileCtx 在上下文取消与累计内存预算约束下从码流熵解码并还原完整ICC配置文件
+// 入参: ctx 用于取消控制的上下文, br 比特流读取器, limits 资源上限配置
+// 返回: []byte 解码后的ICC配置文件字节, error 取消、熵解码失败、格式非法或内存超限时返回错误
+func decodeICCProfileCtx(ctx context.Context, br *bitReader, limits Limits) ([]byte, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	encSize, err := br.readU64()
 	if err != nil {
 		return nil, err
@@ -184,10 +197,17 @@ func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
 	if err := checkLimitsMemory(limits, encSize, "encoded ICC stream"); err != nil {
 		return nil, err
 	}
-	ed, err := newEntropyDecoder(br, 41)
+	ed, err := newEntropyDecoderCtx(ctx, br, 41, limits, encSize)
 	if err != nil {
 		return nil, err
 	}
+	edReleased := false
+	defer func() {
+		if !edReleased {
+			ed.release()
+		}
+	}()
+	edMem := ed.memoryBytes()
 	enc := make([]byte, 0, min(encSize, 65536))
 	var b1, b2 byte
 	checkedPreamble := false
@@ -195,8 +215,13 @@ func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
 	var cmdSize uint64
 	var preambleEnd int
 	for i := uint64(0); i < encSize; i++ {
-		ctx := iccContext(int(i), b1, b2)
-		v, err := ed.readUint(br, ctx)
+		if i&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		c := iccContext(int(i), b1, b2)
+		v, err := ed.readUint(br, c)
 		if err != nil {
 			return nil, err
 		}
@@ -217,7 +242,13 @@ func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
 			if perr2 != nil || cmdSz > encSize-uint64(n1+n2) {
 				return nil, formatErr("icc", "invalid ICC command stream size")
 			}
-			if err := checkLimitsMemory(limits, outSz, "decoded ICC profile"); err != nil {
+			peakMem := encSize + outSz
+			if edMem <= math.MaxUint64-peakMem {
+				peakMem += edMem
+			} else {
+				peakMem = math.MaxUint64
+			}
+			if err := checkLimitsMemory(limits, peakMem, "ICC decode buffers"); err != nil {
 				return nil, err
 			}
 			outSize = outSz
@@ -228,15 +259,34 @@ func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
 	if err := ed.finish(br); err != nil {
 		return nil, err
 	}
+	ed.release()
+	edReleased = true
 	cmds := enc[preambleEnd : preambleEnd+int(cmdSize)]
 	data := enc[preambleEnd+int(cmdSize):]
-	return unpackICCStream(outSize, cmds, data)
+	return unpackICCStreamCtx(ctx, outSize, cmds, data, limits, encSize)
 }
 
 // unpackICCStream 解析已校验的ICC命令流与数据流并重建原始ICC配置文件
 // 入参: outSize64 目标ICC配置文件字节总数, cmds ICC命令流切片, data ICC数据流切片
 // 返回: []byte 重建后的ICC配置文件字节, error 命令非法或数据截断时返回错误
 func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
+	return unpackICCStreamCtx(context.Background(), outSize64, cmds, data, Limits{MaxMemoryBytes: LimitsUnlimited}, 0)
+}
+
+// unpackICCStreamCtx 在上下文取消与累计内存预算约束下解析ICC命令流与数据流并重建原始ICC配置文件
+// 入参: ctx 用于取消控制的上下文, outSize64 目标ICC配置文件字节总数, cmds ICC命令流切片, data ICC数据流切片, limits 资源上限配置, baseMem 调用方仍同时驻留的编码缓冲字节数
+// 返回: []byte 重建后的ICC配置文件字节, error 取消、超限、命令非法或数据截断时返回错误
+func unpackICCStreamCtx(ctx context.Context, outSize64 uint64, cmds, data []byte, limits Limits, baseMem uint64) ([]byte, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if outSize64 > math.MaxUint64-baseMem {
+		return nil, limitErr("memory", normalizeLimits(limits).MaxMemoryBytes, math.MaxUint64, "ICC unpack buffers")
+	}
+	if err := checkLimitsMemory(limits, baseMem+outSize64, "ICC unpack buffers"); err != nil {
+		return nil, err
+	}
 	cmdPos := 0
 	dataPos := 0
 	outSize := int(outSize64)
@@ -272,7 +322,12 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 		out = binary.BigEndian.AppendUint32(out, uint32(numTags))
 		prevTagStart := numTags*12 + 128
 		prevTagSize := uint64(0)
-		for {
+		for steps := 0; ; steps++ {
+			if steps&4095 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			if cmdPos >= len(cmds) {
 				return nil, formatErr("icc", "unterminated ICC tag list")
 			}
@@ -352,7 +407,12 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 			}
 		}
 	}
-	for cmdPos < len(cmds) {
+	for cmdSteps := 0; cmdPos < len(cmds); cmdSteps++ {
+		if cmdSteps&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		cmd := cmds[cmdPos]
 		cmdPos++
 		switch {
@@ -419,11 +479,22 @@ func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
 			buf := data[dataPos : dataPos+int(num)]
 			dataPos += int(num)
 			if width == 2 || width == 4 {
+				if num > math.MaxUint64-(baseMem+outSize64) {
+					return nil, limitErr("memory", normalizeLimits(limits).MaxMemoryBytes, math.MaxUint64, "ICC predict unshuffle buffer")
+				}
+				if err := checkLimitsMemory(limits, baseMem+outSize64+num, "ICC predict unshuffle buffer"); err != nil {
+					return nil, err
+				}
 				unshuf := make([]byte, int(num))
 				iccUnshuffleTo(unshuf, buf, width)
 				buf = unshuf
 			}
 			for i := 0; i < int(num); i += width {
+				if i&4095 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
 				var prev [3]uint32
 				for j := range order + 1 {
 					off := len(out) - stride*(j+1)

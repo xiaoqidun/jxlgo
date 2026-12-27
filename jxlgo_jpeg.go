@@ -178,38 +178,6 @@ type parsedJPEG struct {
 	jumbfs         [][]byte
 }
 
-// ReconstructJPEG 从包含jbrd盒的JXL容器比特级无损重建原始JPEG并写入w
-// 入参: ctx 控制取消的Context, w 输出目标写入器
-// 返回: error 重建、状态或写入错误
-func (d *Decoder) ReconstructJPEG(ctx context.Context, w io.Writer) error {
-	ctx = normalizeContext(ctx)
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if w == nil {
-		return formatErr("jbrd", "nil writer")
-	}
-	if d == nil {
-		return ErrClosed
-	}
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return ErrClosed
-	}
-	pc := d.container
-	hdr := d.header
-	start := d.framesStart
-	opts := d.opts
-	d.mu.Unlock()
-	jpg, err := reconstructJPEGBytes(ctx, pc, hdr, start, opts)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(jpg)
-	return err
-}
-
 // ReconstructJPEG 从JXL容器读取并比特级无损重建原始JPEG写入w
 // 入参: ctx 控制取消的Context, w 输出目标写入器, r JXL容器输入读取器, opts 可选解码选项
 // 返回: error 解码、重建或写入错误
@@ -1928,49 +1896,6 @@ func buildJPEGHuffEnc(hc jbrdHuffmanCode) jpegHuffEncTable {
 	return t
 }
 
-// writeBits 按高位优先向JPEG熵编码流写入指定位宽的比特并执行0xFF00字节填充
-// 入参: val 待写入的无符号整数值, n 写入比特位数
-func (w *jpegBitWriter) writeBits(val uint32, n int) {
-	if n == 0 {
-		return
-	}
-	w.buf = (w.buf << n) | uint64(val&((uint32(1)<<n)-1))
-	w.nbits += n
-	for w.nbits >= 8 {
-		w.nbits -= 8
-		b := byte(w.buf >> w.nbits)
-		w.out.WriteByte(b)
-		if b == 0xFF {
-			w.out.WriteByte(0x00)
-		}
-	}
-}
-
-// flushByte 使用预设填充位或1比特补齐当前未满字节并刷新输出到JPEG熵编码流
-// 返回: error 预设填充位不足时返回的格式错误
-func (w *jpegBitWriter) flushByte() error {
-	if w.nbits == 0 {
-		return nil
-	}
-	need := 8 - w.nbits
-	for range need {
-		var bit uint32 = 1
-		if w.hasPadding {
-			if w.padPos >= len(w.padBits) {
-				return formatErr("jbrd", "padding bits exhausted")
-			}
-			if w.padBits[w.padPos] {
-				bit = 1
-			} else {
-				bit = 0
-			}
-			w.padPos++
-		}
-		w.writeBits(bit, 1)
-	}
-	return nil
-}
-
 // jpegCategory 计算JPEG系数绝对值对应的幅值类别位宽
 // 入参: v 有符号系数差值或交流系数值
 // 返回: int 对应的JPEG幅值类别（0表示零值）
@@ -2007,7 +1932,7 @@ func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHe
 	}
 	br := newBitReader(data)
 	if hdr.havePreview {
-		if _, err := skipPreviewFrame(br, hdr, lvl, DecodeOptions{Limits: opts.Limits, StrictLevel: opts.StrictLevel}); err != nil {
+		if _, err := skipPreviewFrameCtx(ctx, br, hdr, lvl, DecodeOptions{Limits: opts.Limits, StrictLevel: opts.StrictLevel}); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -2034,7 +1959,7 @@ func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHe
 	if err != nil {
 		return nil, nil, err
 	}
-	toc, err := readFrameTOC(br, numSections)
+	toc, err := readFrameTOCExCtx(ctx, br, numSections, false, opts.Limits)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2084,44 +2009,53 @@ func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHe
 		codedW, codedH := fh.codedSize()
 		numCh := uint64(3 + len(hdr.extraChannels))
 		maxNodes := min(uint64(1<<22), max(uint64(1024), uint64(codedW)*uint64(codedH)*numCh/16+1024))
-		if opts.Limits.MaxMemoryBytes > 0 {
-			maxNodes = min(maxNodes, max(uint64(64), opts.Limits.MaxMemoryBytes/32))
+		effLim := normalizeLimits(opts.Limits)
+		if limitActive(effLim.MaxMemoryBytes) {
+			maxNodes = min(maxNodes, max(uint64(64), effLim.MaxMemoryBytes/32))
 		}
-		globalTree, err = decodeMATree(lfGlobalBR, int(maxNodes))
+		globalTree, err = decodeMATreeCtx(ctx, lfGlobalBR, int(maxNodes), opts.Limits)
 		if err != nil {
 			return nil, nil, err
 		}
+		defer globalTree.release()
 	}
 	gmod := initGlobalModularImage(hdr, fh)
-	if err := decodeModularSubstream(lfGlobalBR, gmod, globalTree, 0, fh.groupDim(), false); err != nil {
+	if err := decodeModularSubstreamCtx(ctx, lfGlobalBR, gmod, globalTree, 0, fh.groupDim(), false, opts.Limits); err != nil {
 		return nil, nil, err
 	}
 	vd := initVarDCTFrameData(fh, lfDequant, q, bctx, corr)
 	if singleSection {
-		if err := decodeVarDCTLFGroup(sharedBR, vd, gmod, globalTree, fh, 0, numLFGroups); err != nil {
+		if err := decodeVarDCTLFGroupCtx(ctx, sharedBR, vd, gmod, globalTree, fh, 0, numLFGroups, opts.Limits); err != nil {
+			vd.release()
 			return nil, nil, err
 		}
-		if err := readVarDCTHFGlobal(sharedBR, vd, globalTree, fh, numGroups, numLFGroups); err != nil {
+		if err := readVarDCTHFGlobal(ctx, sharedBR, vd, globalTree, fh, numGroups, numLFGroups, opts.Limits); err != nil {
+			vd.release()
 			return nil, nil, err
 		}
 		if err := decodeVarDCTPassGroup(sharedBR, vd, fh, 0, 0); err != nil {
+			vd.release()
 			return nil, nil, err
 		}
 	} else {
 		for lfg := range numLFGroups {
 			if err := ctx.Err(); err != nil {
+				vd.release()
 				return nil, nil, err
 			}
 			lbr := getBR(1 + lfg)
-			if err := decodeVarDCTLFGroup(lbr, vd, gmod, globalTree, fh, lfg, numLFGroups); err != nil {
+			if err := decodeVarDCTLFGroupCtx(ctx, lbr, vd, gmod, globalTree, fh, lfg, numLFGroups, opts.Limits); err != nil {
+				vd.release()
 				return nil, nil, err
 			}
 		}
-		if err := readVarDCTHFGlobal(getBR(1+numLFGroups), vd, globalTree, fh, numGroups, numLFGroups); err != nil {
+		if err := readVarDCTHFGlobal(ctx, getBR(1+numLFGroups), vd, globalTree, fh, numGroups, numLFGroups, opts.Limits); err != nil {
+			vd.release()
 			return nil, nil, err
 		}
 		for p := range int(fh.passes.NumPasses) {
 			if err := ctx.Err(); err != nil {
+				vd.release()
 				return nil, nil, err
 			}
 			passBase := 2 + numLFGroups + p*numGroups
@@ -2129,6 +2063,7 @@ func decodeCodestreamForJPEG(ctx context.Context, data []byte, hdr *codestreamHe
 				pbr := getBR(passBase + g)
 				return decodeVarDCTPassGroup(pbr, vd, fh, p, g)
 			}); err != nil {
+				vd.release()
 				return nil, nil, err
 			}
 		}
@@ -3077,108 +3012,6 @@ func buildJPEGHuffDec(counts [16]uint8, values []uint8) jpegHuffDecTable {
 		code <<= 1
 	}
 	return t
-}
-
-// nextByte 读取下一个JPEG熵编码数据字节并处理0xFF00转义与标记终止
-// 返回: byte 读取到的有效数据字节, bool 是否成功读取到数据字节
-func (r *jpegBitReader) nextByte() (byte, bool) {
-	if r.hitMark != 0 || r.pos >= len(r.data) {
-		return 0, false
-	}
-	b := r.data[r.pos]
-	r.pos++
-	if b != 0xFF {
-		return b, true
-	}
-	ffStart := r.pos - 1
-	for r.pos < len(r.data) && r.data[r.pos] == 0xFF {
-		r.pos++
-	}
-	if r.pos >= len(r.data) {
-		r.hitMark = 0xD9
-		r.markPos = ffStart
-		return 0, false
-	}
-	nb := r.data[r.pos]
-	r.pos++
-	if nb == 0x00 {
-		if r.pos-ffStart > 2 {
-			r.overread = true
-			return 0, false
-		}
-		return 0xFF, true
-	}
-	r.hitMark = nb
-	r.markPos = ffStart
-	return 0, false
-}
-
-// fill 向位缓冲补充字节直至可用位数不少于指定值
-// 入参: n 所需的最小可用比特位数
-func (r *jpegBitReader) fill(n int) {
-	for r.nbits < n {
-		b, ok := r.nextByte()
-		if !ok {
-			r.buf = (r.buf << 8) | 0xFF
-			r.nbits += 8
-			r.fakeBits += 8
-			continue
-		}
-		r.buf = (r.buf << 8) | uint64(b)
-		r.nbits += 8
-	}
-}
-
-// readBits 按高位优先从JPEG熵编码位流读取指定位宽的无符号整数
-// 入参: n 读取的比特位数
-// 返回: uint32 读取到的无符号整数值
-func (r *jpegBitReader) readBits(n int) uint32 {
-	if n == 0 {
-		return 0
-	}
-	r.fill(n)
-	r.nbits -= n
-	if r.nbits < r.fakeBits {
-		r.fakeBits = r.nbits
-		r.overread = true
-	}
-	return uint32((r.buf >> r.nbits) & ((uint64(1) << n) - 1))
-}
-
-// decodeHuff 使用指定规范哈夫曼解码表从JPEG位流解码单个符号
-// 入参: t 哈夫曼解码表指针
-// 返回: uint8 解码得到的符号值, error 查表或无效码字错误
-func (r *jpegBitReader) decodeHuff(t *jpegHuffDecTable) (uint8, error) {
-	if !t.valid {
-		return 0, formatErr("jpeg", "undefined huffman table")
-	}
-	code := int32(0)
-	for l := 1; l <= 16; l++ {
-		code = (code << 1) | int32(r.readBits(1))
-		if code <= t.maxCode[l] {
-			idx := t.valPtr[l] + (code - t.minCode[l])
-			if int(idx) >= len(t.values) {
-				return 0, formatErr("jpeg", "huffman symbol index out of bounds")
-			}
-			return t.values[idx], nil
-		}
-	}
-	return 0, formatErr("jpeg", "invalid huffman code")
-}
-
-// consumePadBits 取出当前位缓冲中剩余的字节对齐填充比特用于比特级重建记录
-// 返回: []bool 按高位到低位排列的填充比特切片
-func (r *jpegBitReader) consumePadBits() []bool {
-	realBits := r.nbits - r.fakeBits
-	var bitsOut []bool
-	for i := realBits - 1; i >= 0; i-- {
-		shift := r.fakeBits + i
-		bitsOut = append(bitsOut, ((r.buf>>shift)&1) != 0)
-	}
-	r.nbits = 0
-	r.fakeBits = 0
-	r.buf = 0
-	return bitsOut
 }
 
 // jpegExtend 按JPEG标准幅值扩展规则将无符号附加比特还原为有符号系数值
@@ -4369,4 +4202,181 @@ func parseExifOrientation(exif []byte) Orientation {
 		break
 	}
 	return OrientationIdentity
+}
+
+// ReconstructJPEG 从包含jbrd盒的JXL容器比特级无损重建原始JPEG并写入w
+// 入参: ctx 控制取消的Context, w 输出目标写入器
+// 返回: error 重建、状态或写入错误
+func (d *Decoder) ReconstructJPEG(ctx context.Context, w io.Writer) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if w == nil {
+		return formatErr("jbrd", "nil writer")
+	}
+	if d == nil {
+		return ErrClosed
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return ErrClosed
+	}
+	pc := d.container
+	hdr := d.header
+	start := d.framesStart
+	opts := d.opts
+	d.mu.Unlock()
+	jpg, err := reconstructJPEGBytes(ctx, pc, hdr, start, opts)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(jpg)
+	return err
+}
+
+// writeBits 按高位优先向JPEG熵编码流写入指定位宽的比特并执行0xFF00字节填充
+// 入参: val 待写入的无符号整数值, n 写入比特位数
+func (w *jpegBitWriter) writeBits(val uint32, n int) {
+	if n == 0 {
+		return
+	}
+	w.buf = (w.buf << n) | uint64(val&((uint32(1)<<n)-1))
+	w.nbits += n
+	for w.nbits >= 8 {
+		w.nbits -= 8
+		b := byte(w.buf >> w.nbits)
+		w.out.WriteByte(b)
+		if b == 0xFF {
+			w.out.WriteByte(0x00)
+		}
+	}
+}
+
+// flushByte 使用预设填充位或1比特补齐当前未满字节并刷新输出到JPEG熵编码流
+// 返回: error 预设填充位不足时返回的格式错误
+func (w *jpegBitWriter) flushByte() error {
+	if w.nbits == 0 {
+		return nil
+	}
+	need := 8 - w.nbits
+	for range need {
+		var bit uint32 = 1
+		if w.hasPadding {
+			if w.padPos >= len(w.padBits) {
+				return formatErr("jbrd", "padding bits exhausted")
+			}
+			if w.padBits[w.padPos] {
+				bit = 1
+			} else {
+				bit = 0
+			}
+			w.padPos++
+		}
+		w.writeBits(bit, 1)
+	}
+	return nil
+}
+
+// nextByte 读取下一个JPEG熵编码数据字节并处理0xFF00转义与标记终止
+// 返回: byte 读取到的有效数据字节, bool 是否成功读取到数据字节
+func (r *jpegBitReader) nextByte() (byte, bool) {
+	if r.hitMark != 0 || r.pos >= len(r.data) {
+		return 0, false
+	}
+	b := r.data[r.pos]
+	r.pos++
+	if b != 0xFF {
+		return b, true
+	}
+	ffStart := r.pos - 1
+	for r.pos < len(r.data) && r.data[r.pos] == 0xFF {
+		r.pos++
+	}
+	if r.pos >= len(r.data) {
+		r.hitMark = 0xD9
+		r.markPos = ffStart
+		return 0, false
+	}
+	nb := r.data[r.pos]
+	r.pos++
+	if nb == 0x00 {
+		if r.pos-ffStart > 2 {
+			r.overread = true
+			return 0, false
+		}
+		return 0xFF, true
+	}
+	r.hitMark = nb
+	r.markPos = ffStart
+	return 0, false
+}
+
+// fill 向位缓冲补充字节直至可用位数不少于指定值
+// 入参: n 所需的最小可用比特位数
+func (r *jpegBitReader) fill(n int) {
+	for r.nbits < n {
+		b, ok := r.nextByte()
+		if !ok {
+			r.buf = (r.buf << 8) | 0xFF
+			r.nbits += 8
+			r.fakeBits += 8
+			continue
+		}
+		r.buf = (r.buf << 8) | uint64(b)
+		r.nbits += 8
+	}
+}
+
+// readBits 按高位优先从JPEG熵编码位流读取指定位宽的无符号整数
+// 入参: n 读取的比特位数
+// 返回: uint32 读取到的无符号整数值
+func (r *jpegBitReader) readBits(n int) uint32 {
+	if n == 0 {
+		return 0
+	}
+	r.fill(n)
+	r.nbits -= n
+	if r.nbits < r.fakeBits {
+		r.fakeBits = r.nbits
+		r.overread = true
+	}
+	return uint32((r.buf >> r.nbits) & ((uint64(1) << n) - 1))
+}
+
+// decodeHuff 使用指定规范哈夫曼解码表从JPEG位流解码单个符号
+// 入参: t 哈夫曼解码表指针
+// 返回: uint8 解码得到的符号值, error 查表或无效码字错误
+func (r *jpegBitReader) decodeHuff(t *jpegHuffDecTable) (uint8, error) {
+	if !t.valid {
+		return 0, formatErr("jpeg", "undefined huffman table")
+	}
+	code := int32(0)
+	for l := 1; l <= 16; l++ {
+		code = (code << 1) | int32(r.readBits(1))
+		if code <= t.maxCode[l] {
+			idx := t.valPtr[l] + (code - t.minCode[l])
+			if int(idx) >= len(t.values) {
+				return 0, formatErr("jpeg", "huffman symbol index out of bounds")
+			}
+			return t.values[idx], nil
+		}
+	}
+	return 0, formatErr("jpeg", "invalid huffman code")
+}
+
+// consumePadBits 取出当前位缓冲中剩余的字节对齐填充比特用于比特级重建记录
+// 返回: []bool 按高位到低位排列的填充比特切片
+func (r *jpegBitReader) consumePadBits() []bool {
+	realBits := r.nbits - r.fakeBits
+	var bitsOut []bool
+	for i := realBits - 1; i >= 0; i-- {
+		shift := r.fakeBits + i
+		bitsOut = append(bitsOut, ((r.buf>>shift)&1) != 0)
+	}
+	r.nbits = 0
+	r.fakeBits = 0
+	r.buf = 0
+	return bitsOut
 }

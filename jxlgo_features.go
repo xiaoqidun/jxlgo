@@ -14,7 +14,10 @@
 
 package jxlgo
 
-import "math"
+import (
+	"context"
+	"math"
+)
 
 // patchBlend 表示单个补丁通道组的混合模式、透明度通道索引与钳位标志
 type patchBlend struct {
@@ -259,10 +262,22 @@ func upsampleNonSeparable(src []float32, w, h, factor, dstW, dstH int, weights [
 // 入参: br 位流读取器, hdr 码流头配置, frameW 当前帧编码填充宽度, frameH 当前帧编码填充高度, limits 解码资源限制
 // 返回: []patchEntry 解码得到的补丁条目列表, error 格式或解码错误
 func decodePatches(br *bitReader, hdr *codestreamHeader, frameW, frameH int, limits Limits) ([]patchEntry, error) {
-	ed, err := newEntropyDecoder(br, 10)
+	return decodePatchesCtx(context.Background(), br, hdr, frameW, frameH, limits)
+}
+
+// decodePatchesCtx 在上下文取消与资源限制下熵解码帧级补丁表并校验补丁总数、混合信息总量与坐标合法性
+// 入参: ctx 用于取消控制的上下文, br 位流读取器, hdr 码流头配置, frameW 当前帧编码填充宽度, frameH 当前帧编码填充高度, limits 解码资源限制
+// 返回: []patchEntry 解码得到的补丁条目列表, error 取消、超限、格式或解码错误
+func decodePatchesCtx(ctx context.Context, br *bitReader, hdr *codestreamHeader, frameW, frameH int, limits Limits) ([]patchEntry, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ed, err := newEntropyDecoderCtx(ctx, br, 10, limits, 0)
 	if err != nil {
 		return nil, err
 	}
+	defer ed.release()
 	numPatches, err := ed.readUint(br, 0)
 	if err != nil {
 		return nil, err
@@ -294,7 +309,12 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, frameW, frameH int, lim
 	patches := make([]patchEntry, 0, min(numPatches, 1024))
 	var totalPositions uint64
 	var totalBlendingInfos uint64
-	for range numPatches {
+	for i := range numPatches {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		ref, err := ed.readUint(br, 1)
 		if err != nil {
 			return nil, err
@@ -345,6 +365,11 @@ func decodePatches(br *bitReader, hdr *codestreamHeader, frameW, frameH int, lim
 			positions: make([]patchPosition, 0, min(posCount, 1024)),
 		}
 		for j := uint64(0); j < posCount; j++ {
+			if j&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			var px, py int32
 			if j == 0 {
 				ux, err := ed.readUint(br, 4)
@@ -622,14 +647,19 @@ func renderPatchesPadded(planes [][]float32, numColor, w, h, paddedW, paddedH in
 	return nil
 }
 
-// decodeSplines 从位流中熵解码样条曲线控制点及量化后的颜色与宽度DCT系数
-// 入参: br 位流读取器, frameW 当前帧宽度, frameH 当前帧高度, limits 解码资源限制
-// 返回: *splinesData 解码得到的样条数据, error 格式或解码错误
-func decodeSplines(br *bitReader, frameW, frameH int, limits Limits) (*splinesData, error) {
-	ed, err := newEntropyDecoder(br, 6)
+// decodeSplinesCtx 在上下文取消与资源限制下熵解码样条曲线控制点及量化后的颜色与宽度DCT系数
+// 入参: ctx 用于取消控制的上下文, br 位流读取器, frameW 当前帧宽度, frameH 当前帧高度, limits 解码资源限制
+// 返回: *splinesData 解码得到的样条数据, error 取消、超限、格式或解码错误
+func decodeSplinesCtx(ctx context.Context, br *bitReader, frameW, frameH int, limits Limits) (*splinesData, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ed, err := newEntropyDecoderCtx(ctx, br, 6, limits, 0)
 	if err != nil {
 		return nil, err
 	}
+	defer ed.release()
 	numSplinesVal, err := ed.readUint(br, 2)
 	if err != nil {
 		return nil, err
@@ -648,6 +678,11 @@ func decodeSplines(br *bitReader, frameW, frameH int, limits Limits) (*splinesDa
 	startY := make([]int64, 0, min(numSplines, 1024))
 	var lastX, lastY int64
 	for i := uint64(0); i < numSplines; i++ {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		ux, err := ed.readUint(br, 1)
 		if err != nil {
 			return nil, err
@@ -689,6 +724,11 @@ func decodeSplines(br *bitReader, frameW, frameH int, limits Limits) (*splinesDa
 	}
 	const maxSplineDD = int64(1 << 30)
 	for i := uint64(0); i < numSplines; i++ {
+		if i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		ncpVal, err := ed.readUint(br, 3)
 		if err != nil {
 			return nil, err
@@ -706,6 +746,11 @@ func decodeSplines(br *bitReader, frameW, frameH int, limits Limits) (*splinesDa
 		curX, curY := startX[i], startY[i]
 		var dX, dY int64
 		for j := uint64(1); j < ncp; j++ {
+			if j&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			ux, err := ed.readUint(br, 4)
 			if err != nil {
 				return nil, err

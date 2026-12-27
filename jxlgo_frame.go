@@ -15,6 +15,7 @@
 package jxlgo
 
 import (
+	"context"
 	"math"
 	"math/bits"
 	"unicode/utf8"
@@ -575,60 +576,6 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 	return fh, nil
 }
 
-// codedSize 计算经上采样倍率与LF帧层级折算后的实际编码宽高
-// 返回: int 编码宽度, int 编码高度
-func (fh *frameHeader) codedSize() (int, int) {
-	w := int(fh.width)
-	h := int(fh.height)
-	if fh.upsampling > 1 {
-		u := int(fh.upsampling)
-		w = (w + u - 1) / u
-		h = (h + u - 1) / u
-	}
-	if fh.lfLevel > 0 {
-		s := 1 << (3 * fh.lfLevel)
-		w = (w + s - 1) / s
-		h = (h + s - 1) / s
-	}
-	return w, h
-}
-
-// groupDim 根据groupSizeShift返回单个分组的边长像素数
-// 返回: int 分组边长
-func (fh *frameHeader) groupDim() int {
-	return 128 << fh.groupSizeShift
-}
-
-// groupCounts 计算当前帧的分组数、LF分组数与TOC分段总数
-// 返回: int 分组总数, int LF分组总数, int TOC分段总数
-func (fh *frameHeader) groupCounts() (numGroups, numLFGroups, numSections int) {
-	w, h := fh.codedSize()
-	gd := uint64(fh.groupDim())
-	gx := (uint64(w) + gd - 1) / gd
-	gy := (uint64(h) + gd - 1) / gd
-	hiG, ngU := bits.Mul64(gx, gy)
-	lfgd := gd * 8
-	lfx := (uint64(w) + lfgd - 1) / lfgd
-	lfy := (uint64(h) + lfgd - 1) / lfgd
-	hiLF, nlfU := bits.Mul64(lfx, lfy)
-	maxIntU := uint64(int(^uint(0) >> 1))
-	if hiG != 0 || hiLF != 0 || ngU > maxIntU || nlfU > maxIntU {
-		return 0, 0, maxTOCSections + 1
-	}
-	numGroups = int(ngU)
-	numLFGroups = int(nlfU)
-	if numGroups == 1 && fh.passes.NumPasses == 1 {
-		numSections = 1
-	} else {
-		hiP, gpU := bits.Mul64(ngU, uint64(fh.passes.NumPasses))
-		if hiP != 0 || gpU > maxIntU || nlfU > maxIntU-2 || gpU > maxIntU-2-nlfU {
-			return numGroups, numLFGroups, maxTOCSections + 1
-		}
-		numSections = int(2 + nlfU + gpU)
-	}
-	return numGroups, numLFGroups, numSections
-}
-
 // permContext 计算Lehmer码熵解码或编码使用的上下文编号（上限为7）
 // 入参: x 序列长度或前一项Lehmer码值
 // 返回: int 熵上下文索引
@@ -754,13 +701,24 @@ func readFrameTOC(br *bitReader, numSections int) (*frameTOC, error) {
 // 入参: br 位流读取器, numSections 期望的分段总数, allowPartial 是否允许帧载荷长度小于TOC声明总长
 // 返回: *frameTOC 解析得到的帧TOC指针, error 格式或越界错误
 func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTOC, error) {
-	return readFrameTOCWithRem(br, numSections, uint64(len(br.data)), allowPartial)
+	return readFrameTOCExCtx(context.Background(), br, numSections, allowPartial, Limits{})
 }
 
-// readFrameTOCWithRem 从位流解析帧TOC目录，并按逻辑可用总长度availTotal校验分段总长，避免稀疏流读取触发误翻倍
-// 入参: br 位流读取器, numSections 期望的分段总数, availTotal 从位流起点算起的逻辑可用总字节数, allowPartial 是否允许帧载荷长度小于TOC声明总长
-// 返回: *frameTOC 解析得到的帧TOC指针, error 格式或越界错误
-func readFrameTOCWithRem(br *bitReader, numSections int, availTotal uint64, allowPartial bool) (*frameTOC, error) {
+// readFrameTOCExCtx 在上下文取消与资源限制下解析帧TOC目录
+// 入参: ctx 用于取消控制的上下文, br 位流读取器, numSections 期望的分段总数, allowPartial 是否允许帧载荷长度小于TOC声明总长, limits 资源上限配置
+// 返回: *frameTOC 解析得到的帧TOC指针, error 取消、超限、格式或越界错误
+func readFrameTOCExCtx(ctx context.Context, br *bitReader, numSections int, allowPartial bool, limits Limits) (*frameTOC, error) {
+	return readFrameTOCWithRemCtx(ctx, br, numSections, uint64(len(br.data)), allowPartial, limits)
+}
+
+// readFrameTOCWithRemCtx 在上下文取消与资源限制下解析帧TOC目录，并按逻辑可用总长度availTotal校验分段总长
+// 入参: ctx 用于取消控制的上下文, br 位流读取器, numSections 期望的分段总数, availTotal 从位流起点算起的逻辑可用总字节数, allowPartial 是否允许帧载荷长度小于TOC声明总长, limits 资源上限配置
+// 返回: *frameTOC 解析得到的帧TOC指针, error 取消、超限、格式或越界错误
+func readFrameTOCWithRemCtx(ctx context.Context, br *bitReader, numSections int, availTotal uint64, allowPartial bool, limits Limits) (*frameTOC, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if numSections <= 0 || numSections > maxTOCSections {
 		return nil, formatErr("toc", "invalid section count")
 	}
@@ -771,10 +729,11 @@ func readFrameTOCWithRem(br *bitReader, numSections int, availTotal uint64, allo
 	toc := &frameTOC{}
 	var perm []int
 	if permuted {
-		ed, err := newEntropyDecoder(br, 8)
+		ed, err := newEntropyDecoderCtx(ctx, br, 8, limits, 0)
 		if err != nil {
 			return nil, err
 		}
+		defer ed.release()
 		perm, err = readPermutation(br, ed, numSections, 0)
 		if err != nil {
 			return nil, err
@@ -790,6 +749,11 @@ func readFrameTOCWithRem(br *bitReader, numSections int, availTotal uint64, allo
 	rawOffsets := make([]uint64, numSections)
 	var sum uint64
 	for i := range numSections {
+		if i&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		sz, err := br.readU32(0, 10, 1024, 14, 17408, 22, 4211712, 30)
 		if err != nil {
 			return nil, err
@@ -926,6 +890,60 @@ func writeFrameTOCWithPerm(bw *bitWriter, sizes []uint32, perm []int) error {
 // 返回: error 写入长度越界错误
 func writeFrameTOC(bw *bitWriter, sizes []uint32) error {
 	return writeFrameTOCWithPerm(bw, sizes, nil)
+}
+
+// codedSize 计算经上采样倍率与LF帧层级折算后的实际编码宽高
+// 返回: int 编码宽度, int 编码高度
+func (fh *frameHeader) codedSize() (int, int) {
+	w := int(fh.width)
+	h := int(fh.height)
+	if fh.upsampling > 1 {
+		u := int(fh.upsampling)
+		w = (w + u - 1) / u
+		h = (h + u - 1) / u
+	}
+	if fh.lfLevel > 0 {
+		s := 1 << (3 * fh.lfLevel)
+		w = (w + s - 1) / s
+		h = (h + s - 1) / s
+	}
+	return w, h
+}
+
+// groupDim 根据groupSizeShift返回单个分组的边长像素数
+// 返回: int 分组边长
+func (fh *frameHeader) groupDim() int {
+	return 128 << fh.groupSizeShift
+}
+
+// groupCounts 计算当前帧的分组数、LF分组数与TOC分段总数
+// 返回: int 分组总数, int LF分组总数, int TOC分段总数
+func (fh *frameHeader) groupCounts() (numGroups, numLFGroups, numSections int) {
+	w, h := fh.codedSize()
+	gd := uint64(fh.groupDim())
+	gx := (uint64(w) + gd - 1) / gd
+	gy := (uint64(h) + gd - 1) / gd
+	hiG, ngU := bits.Mul64(gx, gy)
+	lfgd := gd * 8
+	lfx := (uint64(w) + lfgd - 1) / lfgd
+	lfy := (uint64(h) + lfgd - 1) / lfgd
+	hiLF, nlfU := bits.Mul64(lfx, lfy)
+	maxIntU := uint64(int(^uint(0) >> 1))
+	if hiG != 0 || hiLF != 0 || ngU > maxIntU || nlfU > maxIntU {
+		return 0, 0, maxTOCSections + 1
+	}
+	numGroups = int(ngU)
+	numLFGroups = int(nlfU)
+	if numGroups == 1 && fh.passes.NumPasses == 1 {
+		numSections = 1
+	} else {
+		hiP, gpU := bits.Mul64(ngU, uint64(fh.passes.NumPasses))
+		if hiP != 0 || gpU > maxIntU || nlfU > maxIntU-2 || gpU > maxIntU-2-nlfU {
+			return numGroups, numLFGroups, maxTOCSections + 1
+		}
+		numSections = int(2 + nlfU + gpU)
+	}
+	return numGroups, numLFGroups, numSections
 }
 
 // toInfo 将内部帧头结构转换为公开的FrameInfo摘要副本

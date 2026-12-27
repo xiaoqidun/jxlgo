@@ -15,6 +15,7 @@
 package jxlgo
 
 import (
+	"context"
 	"image"
 	"math"
 	"math/bits"
@@ -225,14 +226,6 @@ type maTreeBuildNode struct {
 	right *maTreeBuildNode
 }
 
-// releasePoolBufs 将临时Modular子图像从分桶池借出的int32通道缓冲全部归还复用
-func (mi *modularImage) releasePoolBufs() {
-	for _, b := range mi.poolBufs {
-		putModInt32Buf(b)
-	}
-	mi.poolBufs = nil
-}
-
 // defaultWPParams 返回JXL规范定义的默认加权预测器参数
 // 返回: wpParams 默认加权预测器参数
 func defaultWPParams() wpParams {
@@ -291,11 +284,15 @@ func readWPHeader(br *bitReader) (wpParams, error) {
 	return wp, nil
 }
 
-// decodeMATree 从位读取器解码Modular元自适应决策树结构并初始化叶节点熵解码器
-// 入参: br 源位读取器, maxNodes 允许的最大树节点总数
-// 返回: *maTree 解码完成的决策树, error 解码或结构校验错误
-func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
-	edTree, err := newEntropyDecoder(br, 6)
+// decodeMATreeCtx 在上下文取消与内存预算约束下解码Modular元自适应决策树并初始化叶节点熵解码器
+// 入参: ctx 用于取消控制的上下文, br 源位读取器, maxNodes 允许的最大树节点总数, limits 资源上限配置
+// 返回: *maTree 解码完成的决策树, error 取消、超限、解码或结构校验错误
+func decodeMATreeCtx(ctx context.Context, br *bitReader, maxNodes int, limits Limits) (*maTree, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	edTree, err := newEntropyDecoderCtx(ctx, br, 6, limits, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -314,6 +311,11 @@ func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 	var usedPropMask uint32
 	var usedPredMask uint16
 	for nodesLeft > 0 {
+		if len(nodes)&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		if len(nodes)+nodesLeft > maxNodes {
 			return nil, formatErr("modular", "MA tree node count excessive")
 		}
@@ -420,7 +422,14 @@ func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 			action  uint8
 		}
 		stack := []dfsItem{{nodeIdx: 0}}
+		steps := 0
 		for len(stack) > 0 {
+			if steps&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			steps++
 			top := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
 			switch top.action {
@@ -450,8 +459,12 @@ func decodeMATree(br *bitReader, maxNodes int) (*maTree, error) {
 			mins[p] = nd.value + 1
 		}
 	}
+	treeMem := uint64(len(nodes)) * 24
+	if err := checkLimitsMemory(limits, treeMem, "MA tree nodes"); err != nil {
+		return nil, err
+	}
 	numLeaves := (len(nodes) + 1) / 2
-	edData, err := newEntropyDecoder(br, numLeaves)
+	edData, err := newEntropyDecoderCtx(ctx, br, numLeaves, limits, treeMem)
 	if err != nil {
 		return nil, err
 	}
@@ -844,187 +857,6 @@ func newWPState(params wpParams, width int) *wpState {
 		curOff:  0,
 		prevOff: stride,
 	}
-}
-
-// nextRow 交换当前行与上一行交织误差缓冲偏移以推进至下一扫描行
-func (st *wpState) nextRow() {
-	st.curOff, st.prevOff = st.prevOff, st.curOff
-}
-
-// wpFinishPred 基于4个子预测器误差和、邻域误差与预加载邻像素完成加权预测与邻域最大误差计算
-// 入参: w3 放大8倍左邻像素, n3 放大8倍上邻像素, nw3 放大8倍左上像素, ne3 放大8倍右上像素, nn3 放大8倍上两行像素, teW 左邻误差, teN 上邻误差, teNW 左上误差, teNE 右上误差, es0 子预测器0误差和, es1 子预测器1误差和, es2 子预测器2误差和, es3 子预测器3误差和
-// 返回: int64 放大8倍的加权预测值, int32 邻域最大绝对误差对应的有符号误差值
-func (st *wpState) wpFinishPred(w3, n3, nw3, ne3, nn3, teW, teN, teNW, teNE int64, es0, es1, es2, es3 uint32) (int64, int32) {
-	p := &st.params
-	sp0 := w3 + ne3 - n3
-	sp1 := n3 - (((teW + teN + teNE) * p.p1) >> 5)
-	sp2 := w3 - (((teW + teN + teNW) * p.p2) >> 5)
-	sp3 := n3 - ((teNW*p.p3a + teN*p.p3b + teNE*p.p3c + (nn3-n3)*p.p3d + (nw3-w3)*p.p3e) >> 5)
-	st.lastSub[0] = sp0
-	st.lastSub[1] = sp1
-	st.lastSub[2] = sp2
-	st.lastSub[3] = sp3
-	sh0 := 0
-	if es0 > 31 {
-		sh0 = bits.Len64(uint64(es0)+1) - 6
-	}
-	w0 := 4 + ((p.w[0] * wpDivLUT[int64((es0>>uint(sh0))+1)]) >> uint(sh0))
-	sh1 := 0
-	if es1 > 31 {
-		sh1 = bits.Len64(uint64(es1)+1) - 6
-	}
-	w1 := 4 + ((p.w[1] * wpDivLUT[int64((es1>>uint(sh1))+1)]) >> uint(sh1))
-	sh2 := 0
-	if es2 > 31 {
-		sh2 = bits.Len64(uint64(es2)+1) - 6
-	}
-	w2 := 4 + ((p.w[2] * wpDivLUT[int64((es2>>uint(sh2))+1)]) >> uint(sh2))
-	sh3 := 0
-	if es3 > 31 {
-		sh3 = bits.Len64(uint64(es3)+1) - 6
-	}
-	w3w := 4 + ((p.w[3] * wpDivLUT[int64((es3>>uint(sh3))+1)]) >> uint(sh3))
-	sumWeights := w0 + w1 + w2 + w3w
-	if logWeight := bits.Len64(uint64(sumWeights)); logWeight > 5 {
-		sh := uint(logWeight - 5)
-		w0 >>= sh
-		w1 >>= sh
-		w2 >>= sh
-		w3w >>= sh
-		sumWeights = w0 + w1 + w2 + w3w
-	}
-	s := (sumWeights >> 1) - 1 + sp0*w0 + sp1*w1 + sp2*w2 + sp3*w3w
-	var pred int64
-	if uint64(s+(1<<38)) < (1 << 39) {
-		pred = (s * wpDivLUT[sumWeights]) >> 24
-	} else {
-		pred = mulShift24(s, wpDivLUT[sumWeights])
-	}
-	if ((int32(teN) ^ int32(teW)) | (int32(teN) ^ int32(teNW))) <= 0 {
-		lo := min(w3, min(n3, ne3))
-		hi := max(w3, max(n3, ne3))
-		if pred < lo {
-			pred = lo
-		} else if pred > hi {
-			pred = hi
-		}
-	}
-	st.lastPred = pred
-	maxErr := teW
-	maxAbs := abs64(teW)
-	if a := abs64(teN); a > maxAbs {
-		maxErr = teN
-		maxAbs = a
-	}
-	if a := abs64(teNW); a > maxAbs {
-		maxErr = teNW
-		maxAbs = a
-	}
-	if a := abs64(teNE); a > maxAbs {
-		maxErr = teNE
-	}
-	return pred, int32(maxErr)
-}
-
-// predictInner 对安全内区像素（y>0且2<=x<w-1）执行零边界分支与4路展开的加权预测
-// 入参: x 像素横坐标, wv 左侧邻像素, nv 上方邻像素, nwv 左上邻像素, nev 右上邻像素, nnv 上两行邻像素
-// 返回: int64 放大8倍的加权预测值, int32 邻域最大绝对误差对应的有符号误差值
-func (st *wpState) predictInner(x int, wv, nv, nwv, nev, nnv int64) (int64, int32) {
-	xi := x + 2
-	cur := st.rows[st.curOff:]
-	prev := st.rows[st.prevOff:]
-	cW := &cur[xi-1]
-	cWW := &cur[xi-2]
-	pN := &prev[xi]
-	pNW := &prev[xi-1]
-	pNE := &prev[xi+1]
-	es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
-	es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
-	es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
-	es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
-	return st.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
-}
-
-// predict 基于四个子预测器的历史误差加权计算当前像素的8倍定点预测值及邻域最大误差
-// 入参: x 像素横坐标, y 像素纵坐标, wv 左侧邻像素, nv 上方邻像素, nwv 左上邻像素, nev 右上邻像素, nnv 上两行邻像素
-// 返回: int64 放大8倍的加权预测值, int32 邻域最大绝对误差对应的有符号误差值
-func (st *wpState) predict(x, y int, wv, nv, nwv, nev, nnv int64) (int64, int32) {
-	if y > 0 && x >= 2 && x+1 < st.w {
-		return st.predictInner(x, wv, nv, nwv, nev, nnv)
-	}
-	xi := x + 2
-	cur := st.rows[st.curOff:]
-	prev := st.rows[st.prevOff:]
-	var teW, teN, teNW, teNE int64
-	var eN, eW, eNW, eWW, eNE [4]uint32
-	if x > 0 {
-		cW := &cur[xi-1]
-		teW = int64(cW.err)
-		eW = cW.sub
-		if x > 1 {
-			eWW = cur[xi-2].sub
-		}
-	}
-	if y > 0 {
-		pN := &prev[xi]
-		teN = int64(pN.err)
-		eN = pN.sub
-		if x > 0 {
-			pNW := &prev[xi-1]
-			teNW = int64(pNW.err)
-			eNW = pNW.sub
-		} else {
-			teNW = teN
-			eNW = eN
-		}
-		if x+1 < st.w {
-			pNE := &prev[xi+1]
-			teNE = int64(pNE.err)
-			eNE = pNE.sub
-		} else {
-			teNE = teN
-			eNE = eN
-		}
-	}
-	es0 := eN[0] + eW[0] + eNW[0] + eWW[0] + eNE[0]
-	es1 := eN[1] + eW[1] + eNW[1] + eWW[1] + eNE[1]
-	es2 := eN[2] + eW[2] + eNW[2] + eWW[2] + eNE[2]
-	es3 := eN[3] + eW[3] + eNW[3] + eWW[3] + eNE[3]
-	if x == st.w-1 {
-		es0 += eW[0]
-		es1 += eW[1]
-		es2 += eW[2]
-		es3 += eW[3]
-	}
-	return st.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, teW, teN, teNW, teNE, es0, es1, es2, es3)
-}
-
-// update 根据当前像素真实值更新主预测器与四个子预测器的交织行误差缓冲
-// 入参: x 像素横坐标, trueVal 当前像素真实样本值
-func (st *wpState) update(x int, trueVal int64) {
-	v3 := trueVal << 3
-	dst := &st.rows[st.curOff+x+2]
-	dst.err = int32(st.lastPred - v3)
-	d0 := st.lastSub[0] - v3
-	if d0 < 0 {
-		d0 = -d0
-	}
-	dst.sub[0] = uint32((d0 + 3) >> 3)
-	d1 := st.lastSub[1] - v3
-	if d1 < 0 {
-		d1 = -d1
-	}
-	dst.sub[1] = uint32((d1 + 3) >> 3)
-	d2 := st.lastSub[2] - v3
-	if d2 < 0 {
-		d2 = -d2
-	}
-	dst.sub[2] = uint32((d2 + 3) >> 3)
-	d3 := st.lastSub[3] - v3
-	if d3 < 0 {
-		d3 = -d3
-	}
-	dst.sub[3] = uint32((d3 + 3) >> 3)
 }
 
 // abs64 计算64位有符号整数的绝对值
@@ -3190,10 +3022,14 @@ func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTr
 	return nil
 }
 
-// decodeModularSubstream 解析并解码单个Modular子流的变换头、决策树与通道数据，并按需执行逆变换
-// 入参: br 源位读取器, mi 目标Modular图像, globalTree 可选全局元自适应决策树, streamIdx 子流索引, maxDim 仅解码宽高不超过该阈值的通道，0表示不限, doInverse 解码后是否立即执行逆变换
-// 返回: error 解码或逆变换错误
-func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree, streamIdx int, maxDim int, doInverse bool) error {
+// decodeModularSubstreamCtx 在上下文取消与资源限制下解析并解码单个Modular子流的变换头、决策树与通道数据
+// 入参: ctx 用于取消控制的上下文, br 源位读取器, mi 目标Modular图像, globalTree 可选全局元自适应决策树, streamIdx 子流索引, maxDim 仅解码宽高不超过该阈值的通道，0表示不限, doInverse 解码后是否立即执行逆变换, limits 资源上限配置
+// 返回: error 取消、超限、解码或逆变换错误
+func decodeModularSubstreamCtx(ctx context.Context, br *bitReader, mi *modularImage, globalTree *maTree, streamIdx int, maxDim int, doInverse bool, limits Limits) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(mi.channels) == 0 {
 		return nil
 	}
@@ -3278,11 +3114,11 @@ func decodeModularSubstream(br *bitReader, mi *modularImage, globalTree *maTree,
 				totalPix += uint64(ch.w) * uint64(ch.h)
 			}
 			localMax := int(min(uint64(1<<20), totalPix+1024))
-			tree, err = decodeMATree(br, localMax)
+			tree, err = decodeMATreeCtx(ctx, br, localMax, limits)
 			if err != nil {
 				return err
 			}
-			defer tree.ed.release()
+			defer tree.release()
 		}
 		if tree == nil {
 			return formatErr("modular", "use_global_tree without global tree")
@@ -4090,10 +3926,14 @@ func initGlobalModularImage(hdr *codestreamHeader, fh *frameHeader) *modularImag
 	}
 }
 
-// decodeModularLFGroup 解码单个低频分组对应的下采样Modular子通道并写回全局Modular图像
-// 入参: br 源位读取器, gmod 全局Modular图像, globalTree 全局元自适应决策树, fh 帧头, lfGroupIdx 当前低频分组索引, numLFGroups 低频分组总数
-// 返回: error 解码错误
-func decodeModularLFGroup(br *bitReader, gmod *modularImage, globalTree *maTree, fh *frameHeader, lfGroupIdx, numLFGroups int) error {
+// decodeModularLFGroupCtx 在上下文取消与资源限制下解码单个低频分组对应的下采样Modular子通道并写回全局Modular图像
+// 入参: ctx 用于取消控制的上下文, br 源位读取器, gmod 全局Modular图像, globalTree 全局元自适应决策树, fh 帧头, lfGroupIdx 当前低频分组索引, numLFGroups 低频分组总数, limits 资源上限配置
+// 返回: error 取消、超限或解码错误
+func decodeModularLFGroupCtx(ctx context.Context, br *bitReader, gmod *modularImage, globalTree *maTree, fh *frameHeader, lfGroupIdx, numLFGroups int, limits Limits) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	w, h := fh.codedSize()
 	lfgd := fh.groupDim() * 8
 	lfx := (w + lfgd - 1) / lfgd
@@ -4132,7 +3972,7 @@ func decodeModularLFGroup(br *bitReader, gmod *modularImage, globalTree *maTree,
 	sub := &modularImage{channels: subChans, wp: defaultWPParams(), bitDepth: gmod.bitDepth, usePool: true}
 	defer sub.releasePoolBufs()
 	streamIdx := 1 + numLFGroups + lfGroupIdx
-	if err := decodeModularSubstream(br, sub, globalTree, streamIdx, 0, true); err != nil {
+	if err := decodeModularSubstreamCtx(ctx, br, sub, globalTree, streamIdx, 0, true, limits); err != nil {
 		return err
 	}
 	if len(sub.channels) != len(origIdxs) {
@@ -4215,10 +4055,14 @@ func requiredPassesForModular(fh *frameHeader, gmod *modularImage, minShift int)
 	return need
 }
 
-// decodeModularGroup 解码指定Pass与分组内的Modular子通道并写回全局Modular图像
-// 入参: br 源位读取器, gmod 全局Modular图像, globalTree 全局元自适应决策树, fh 帧头, passIdx 当前Pass索引, groupIdx 分组索引, numGroups 分组总数, numLFGroups 低频分组总数
-// 返回: error 解码错误
-func decodeModularGroup(br *bitReader, gmod *modularImage, globalTree *maTree, fh *frameHeader, passIdx, groupIdx, numGroups, numLFGroups int) error {
+// decodeModularGroupCtx 在上下文取消与资源限制下解码指定Pass与分组内的Modular子通道并写回全局Modular图像
+// 入参: ctx 用于取消控制的上下文, br 源位读取器, gmod 全局Modular图像, globalTree 全局元自适应决策树, fh 帧头, passIdx 当前Pass索引, groupIdx 分组索引, numGroups 分组总数, numLFGroups 低频分组总数, limits 资源上限配置
+// 返回: error 取消、超限或解码错误
+func decodeModularGroupCtx(ctx context.Context, br *bitReader, gmod *modularImage, globalTree *maTree, fh *frameHeader, passIdx, groupIdx, numGroups, numLFGroups int, limits Limits) error {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	minShift, maxShift := passShiftRange(fh.passes, passIdx)
 	if minShift >= maxShift {
 		return nil
@@ -4268,7 +4112,7 @@ func decodeModularGroup(br *bitReader, gmod *modularImage, globalTree *maTree, f
 	sub := &modularImage{channels: subChans, wp: defaultWPParams(), bitDepth: gmod.bitDepth, usePool: true}
 	defer sub.releasePoolBufs()
 	streamIdx := 1 + 3*numLFGroups + 17 + numGroups*passIdx + groupIdx
-	if err := decodeModularSubstream(br, sub, globalTree, streamIdx, 0, true); err != nil {
+	if err := decodeModularSubstreamCtx(ctx, br, sub, globalTree, streamIdx, 0, true, limits); err != nil {
 		return err
 	}
 	if len(sub.channels) != len(origIdxs) {
@@ -5948,7 +5792,7 @@ func maSubtreeInfo(nodes []maNode, root uint32) (bool, bool, bool) {
 }
 
 // collectModularChannelTokens 对单个Modular通道按裁剪后的MA子树执行预测量化并将令牌写入目标切片
-// 入参: mi Modular图像, chIdx 通道索引, streamIdx 当前子流索引, nodes 层序MA树节点, allLossless 整棵树是否纯无损, recChans 前序通道重构平面表, dst 预分配的当前通道目标令牌切片
+// 入参: mi Modular图像, chIdx 通道索引, streamIdx 当前子流索引, nodes 层序MA树节点, allLossless 整棵树是否纯无损, keepRec 是否保留当前通道重构平面供后续通道引用, recChans 前序通道重构平面表, dst 预分配的当前通道目标令牌切片
 // 返回: []int32 有损且需被后续跨通道引用的重构平面（否则返回nil）
 func collectModularChannelTokens(mi *modularImage, chIdx, streamIdx int, nodes []maNode, allLossless, keepRec bool, recChans [][]int32, dst []entropyToken) []int32 {
 	ch := &mi.channels[chIdx]
@@ -6545,4 +6389,202 @@ func encodeModularSubstream(bw *bitWriter, channels []modularChannel, useRCT boo
 		predictor: predictor,
 		useANS:    useANS,
 	})
+}
+
+// release 归还决策树持有的叶节点熵解码器对象池缓冲
+func (t *maTree) release() {
+	if t == nil || t.ed == nil {
+		return
+	}
+	t.ed.release()
+	t.ed = nil
+}
+
+// releasePoolBufs 将临时Modular子图像从分桶池借出的int32通道缓冲全部归还复用
+func (mi *modularImage) releasePoolBufs() {
+	for _, b := range mi.poolBufs {
+		putModInt32Buf(b)
+	}
+	mi.poolBufs = nil
+}
+
+// nextRow 交换当前行与上一行交织误差缓冲偏移以推进至下一扫描行
+func (st *wpState) nextRow() {
+	st.curOff, st.prevOff = st.prevOff, st.curOff
+}
+
+// wpFinishPred 基于4个子预测器误差和、邻域误差与预加载邻像素完成加权预测与邻域最大误差计算
+// 入参: w3 放大8倍左邻像素, n3 放大8倍上邻像素, nw3 放大8倍左上像素, ne3 放大8倍右上像素, nn3 放大8倍上两行像素, teW 左邻误差, teN 上邻误差, teNW 左上误差, teNE 右上误差, es0 子预测器0误差和, es1 子预测器1误差和, es2 子预测器2误差和, es3 子预测器3误差和
+// 返回: int64 放大8倍的加权预测值, int32 邻域最大绝对误差对应的有符号误差值
+func (st *wpState) wpFinishPred(w3, n3, nw3, ne3, nn3, teW, teN, teNW, teNE int64, es0, es1, es2, es3 uint32) (int64, int32) {
+	p := &st.params
+	sp0 := w3 + ne3 - n3
+	sp1 := n3 - (((teW + teN + teNE) * p.p1) >> 5)
+	sp2 := w3 - (((teW + teN + teNW) * p.p2) >> 5)
+	sp3 := n3 - ((teNW*p.p3a + teN*p.p3b + teNE*p.p3c + (nn3-n3)*p.p3d + (nw3-w3)*p.p3e) >> 5)
+	st.lastSub[0] = sp0
+	st.lastSub[1] = sp1
+	st.lastSub[2] = sp2
+	st.lastSub[3] = sp3
+	sh0 := 0
+	if es0 > 31 {
+		sh0 = bits.Len64(uint64(es0)+1) - 6
+	}
+	w0 := 4 + ((p.w[0] * wpDivLUT[int64((es0>>uint(sh0))+1)]) >> uint(sh0))
+	sh1 := 0
+	if es1 > 31 {
+		sh1 = bits.Len64(uint64(es1)+1) - 6
+	}
+	w1 := 4 + ((p.w[1] * wpDivLUT[int64((es1>>uint(sh1))+1)]) >> uint(sh1))
+	sh2 := 0
+	if es2 > 31 {
+		sh2 = bits.Len64(uint64(es2)+1) - 6
+	}
+	w2 := 4 + ((p.w[2] * wpDivLUT[int64((es2>>uint(sh2))+1)]) >> uint(sh2))
+	sh3 := 0
+	if es3 > 31 {
+		sh3 = bits.Len64(uint64(es3)+1) - 6
+	}
+	w3w := 4 + ((p.w[3] * wpDivLUT[int64((es3>>uint(sh3))+1)]) >> uint(sh3))
+	sumWeights := w0 + w1 + w2 + w3w
+	if logWeight := bits.Len64(uint64(sumWeights)); logWeight > 5 {
+		sh := uint(logWeight - 5)
+		w0 >>= sh
+		w1 >>= sh
+		w2 >>= sh
+		w3w >>= sh
+		sumWeights = w0 + w1 + w2 + w3w
+	}
+	s := (sumWeights >> 1) - 1 + sp0*w0 + sp1*w1 + sp2*w2 + sp3*w3w
+	var pred int64
+	if uint64(s+(1<<38)) < (1 << 39) {
+		pred = (s * wpDivLUT[sumWeights]) >> 24
+	} else {
+		pred = mulShift24(s, wpDivLUT[sumWeights])
+	}
+	if ((int32(teN) ^ int32(teW)) | (int32(teN) ^ int32(teNW))) <= 0 {
+		lo := min(w3, min(n3, ne3))
+		hi := max(w3, max(n3, ne3))
+		if pred < lo {
+			pred = lo
+		} else if pred > hi {
+			pred = hi
+		}
+	}
+	st.lastPred = pred
+	maxErr := teW
+	maxAbs := abs64(teW)
+	if a := abs64(teN); a > maxAbs {
+		maxErr = teN
+		maxAbs = a
+	}
+	if a := abs64(teNW); a > maxAbs {
+		maxErr = teNW
+		maxAbs = a
+	}
+	if a := abs64(teNE); a > maxAbs {
+		maxErr = teNE
+	}
+	return pred, int32(maxErr)
+}
+
+// predictInner 对安全内区像素（y>0且2<=x<w-1）执行零边界分支与4路展开的加权预测
+// 入参: x 像素横坐标, wv 左侧邻像素, nv 上方邻像素, nwv 左上邻像素, nev 右上邻像素, nnv 上两行邻像素
+// 返回: int64 放大8倍的加权预测值, int32 邻域最大绝对误差对应的有符号误差值
+func (st *wpState) predictInner(x int, wv, nv, nwv, nev, nnv int64) (int64, int32) {
+	xi := x + 2
+	cur := st.rows[st.curOff:]
+	prev := st.rows[st.prevOff:]
+	cW := &cur[xi-1]
+	cWW := &cur[xi-2]
+	pN := &prev[xi]
+	pNW := &prev[xi-1]
+	pNE := &prev[xi+1]
+	es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
+	es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
+	es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
+	es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
+	return st.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+}
+
+// predict 基于四个子预测器的历史误差加权计算当前像素的8倍定点预测值及邻域最大误差
+// 入参: x 像素横坐标, y 像素纵坐标, wv 左侧邻像素, nv 上方邻像素, nwv 左上邻像素, nev 右上邻像素, nnv 上两行邻像素
+// 返回: int64 放大8倍的加权预测值, int32 邻域最大绝对误差对应的有符号误差值
+func (st *wpState) predict(x, y int, wv, nv, nwv, nev, nnv int64) (int64, int32) {
+	if y > 0 && x >= 2 && x+1 < st.w {
+		return st.predictInner(x, wv, nv, nwv, nev, nnv)
+	}
+	xi := x + 2
+	cur := st.rows[st.curOff:]
+	prev := st.rows[st.prevOff:]
+	var teW, teN, teNW, teNE int64
+	var eN, eW, eNW, eWW, eNE [4]uint32
+	if x > 0 {
+		cW := &cur[xi-1]
+		teW = int64(cW.err)
+		eW = cW.sub
+		if x > 1 {
+			eWW = cur[xi-2].sub
+		}
+	}
+	if y > 0 {
+		pN := &prev[xi]
+		teN = int64(pN.err)
+		eN = pN.sub
+		if x > 0 {
+			pNW := &prev[xi-1]
+			teNW = int64(pNW.err)
+			eNW = pNW.sub
+		} else {
+			teNW = teN
+			eNW = eN
+		}
+		if x+1 < st.w {
+			pNE := &prev[xi+1]
+			teNE = int64(pNE.err)
+			eNE = pNE.sub
+		} else {
+			teNE = teN
+			eNE = eN
+		}
+	}
+	es0 := eN[0] + eW[0] + eNW[0] + eWW[0] + eNE[0]
+	es1 := eN[1] + eW[1] + eNW[1] + eWW[1] + eNE[1]
+	es2 := eN[2] + eW[2] + eNW[2] + eWW[2] + eNE[2]
+	es3 := eN[3] + eW[3] + eNW[3] + eWW[3] + eNE[3]
+	if x == st.w-1 {
+		es0 += eW[0]
+		es1 += eW[1]
+		es2 += eW[2]
+		es3 += eW[3]
+	}
+	return st.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, teW, teN, teNW, teNE, es0, es1, es2, es3)
+}
+
+// update 根据当前像素真实值更新主预测器与四个子预测器的交织行误差缓冲
+// 入参: x 像素横坐标, trueVal 当前像素真实样本值
+func (st *wpState) update(x int, trueVal int64) {
+	v3 := trueVal << 3
+	dst := &st.rows[st.curOff+x+2]
+	dst.err = int32(st.lastPred - v3)
+	d0 := st.lastSub[0] - v3
+	if d0 < 0 {
+		d0 = -d0
+	}
+	dst.sub[0] = uint32((d0 + 3) >> 3)
+	d1 := st.lastSub[1] - v3
+	if d1 < 0 {
+		d1 = -d1
+	}
+	dst.sub[1] = uint32((d1 + 3) >> 3)
+	d2 := st.lastSub[2] - v3
+	if d2 < 0 {
+		d2 = -d2
+	}
+	dst.sub[2] = uint32((d2 + 3) >> 3)
+	d3 := st.lastSub[3] - v3
+	if d3 < 0 {
+		d3 = -d3
+	}
+	dst.sub[3] = uint32((d3 + 3) >> 3)
 }
