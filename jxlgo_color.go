@@ -1582,23 +1582,15 @@ func scaleXYBPlanes(x, y, b []float32) {
 	if maxW := n / 32768; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := (w * n / nw) &^ 7
 		e := ((w + 1) * n / nw) &^ 7
 		if w == nw-1 {
 			e = n
 		}
 		args := scaleXYBArgs{x: &x[s], y: &y[s], b: &b[s], n: int64(e - s)}
-		go func(a scaleXYBArgs) {
-			scaleXYBPlanesSIMD(&a)
-			wg.Done()
-		}(args)
-	}
-	args := scaleXYBArgs{x: &x[0], y: &y[0], b: &b[0], n: int64((n / nw) &^ 7)}
-	scaleXYBPlanesSIMD(&args)
-	wg.Wait()
+		scaleXYBPlanesSIMD(&args)
+	})
 }
 
 // unscaleXYBPlanes 使用SIMD与多核分片将外部Scaled XYB平面就地还原为内部原始XYB数值
@@ -1617,23 +1609,15 @@ func unscaleXYBPlanes(x, y, b []float32) {
 	if maxW := n / 32768; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := (w * n / nw) &^ 7
 		e := ((w + 1) * n / nw) &^ 7
 		if w == nw-1 {
 			e = n
 		}
 		args := scaleXYBArgs{x: &x[s], y: &y[s], b: &b[s], n: int64(e - s)}
-		go func(a scaleXYBArgs) {
-			unscaleXYBPlanesSIMD(&a)
-			wg.Done()
-		}(args)
-	}
-	args := scaleXYBArgs{x: &x[0], y: &y[0], b: &b[0], n: int64((n / nw) &^ 7)}
-	unscaleXYBPlanesSIMD(&args)
-	wg.Wait()
+		unscaleXYBPlanesSIMD(&args)
+	})
 }
 
 // finalizeICCHeader 填充符合ICC.1:2022规范的创建日期并按标准计算写入Profile ID MD5校验值
@@ -2493,20 +2477,12 @@ func linearToSRGBSlice(plane []float32) {
 	if maxW := n / 131072; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := w * n / nw
 		e := (w + 1) * n / nw
-		go func(sub []float32) {
-			args := srgbSliceArgs{plane: &sub[0], n: int64(len(sub))}
-			srgbOETFSliceSIMD(&args)
-			wg.Done()
-		}(plane[s:e])
-	}
-	args := srgbSliceArgs{plane: &plane[0], n: int64(n / nw)}
-	srgbOETFSliceSIMD(&args)
-	wg.Wait()
+		args := srgbSliceArgs{plane: &plane[s], n: int64(e - s)}
+		srgbOETFSliceSIMD(&args)
+	})
 }
 
 // srgbToLinearRange 对单精度切片区间执行纯32位查表sRGB电光传递函数转换
@@ -2565,20 +2541,12 @@ func srgbToLinearSlice(plane []float32) {
 	if maxW := n / 131072; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := w * n / nw
 		e := (w + 1) * n / nw
-		go func(sub []float32) {
-			args := srgbSliceArgs{plane: &sub[0], n: int64(len(sub))}
-			srgbEOTFSliceSIMD(&args)
-			wg.Done()
-		}(plane[s:e])
-	}
-	args := srgbSliceArgs{plane: &plane[0], n: int64(n / nw)}
-	srgbEOTFSliceSIMD(&args)
-	wg.Wait()
+		args := srgbSliceArgs{plane: &plane[s], n: int64(e - s)}
+		srgbEOTFSliceSIMD(&args)
+	})
 }
 
 // linearTo709Range 对单精度切片区间执行纯32位查表ITU-R BT.709光电传递函数转换
@@ -2620,18 +2588,11 @@ func linearTo709Slice(plane []float32) {
 	if maxW := n / 32768; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := w * n / nw
 		e := (w + 1) * n / nw
-		go func(sub []float32) {
-			linearTo709Range(sub, tab)
-			wg.Done()
-		}(plane[s:e])
-	}
-	linearTo709Range(plane[:n/nw], tab)
-	wg.Wait()
+		linearTo709Range(plane[s:e], tab)
+	})
 }
 
 // linearToPQ 将相对线性光值按目标亮度经ITU-R BT.2100 PQ逆电光函数转换
@@ -2785,18 +2746,10 @@ func applyTransferOETF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 		return
 	}
 	if gPlane != nil && bPlane != nil && n >= 16384 && runtime.GOMAXPROCS(0) > 1 {
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			applyTransferOETFPlane(gPlane, ce, it)
-			wg.Done()
-		}()
-		go func() {
-			applyTransferOETFPlane(bPlane, ce, it)
-			wg.Done()
-		}()
-		applyTransferOETFPlane(rPlane, ce, it)
-		wg.Wait()
+		pls := [3][]float32{rPlane, gPlane, bPlane}
+		runWorkerSlots(3, func(c int) {
+			applyTransferOETFPlane(pls[c], ce, it)
+		})
 		return
 	}
 	applyTransferOETFPlane(rPlane, ce, it)
@@ -2850,9 +2803,7 @@ func xybToLinearSRGB(xPlane, yPlane, bPlane []float32, oim OpsinInverseMatrix, i
 	if maxW := n / 32768; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := (w * n / nw) &^ 7
 		e := ((w + 1) * n / nw) &^ 7
 		if w == nw-1 {
@@ -2863,17 +2814,8 @@ func xybToLinearSRGB(xPlane, yPlane, bPlane []float32, oim OpsinInverseMatrix, i
 		args.y = &yPlane[s]
 		args.b = &bPlane[s]
 		args.n = int64(e - s)
-		go func(a xybRowArgs) {
-			xybToLinearSRGBSIMD(&a)
-			wg.Done()
-		}(args)
-	}
-	base.x = &xPlane[0]
-	base.y = &yPlane[0]
-	base.b = &bPlane[0]
-	base.n = int64((n / nw) &^ 7)
-	xybToLinearSRGBSIMD(&base)
-	wg.Wait()
+		xybToLinearSRGBSIMD(&args)
+	})
 }
 
 // applyMat3Planes 使用多核分片与双精度SIMD就地对三通道浮点平面执行3x3广色域矩阵乘
@@ -2896,9 +2838,7 @@ func applyMat3Planes(r, g, b []float32, m mat3) {
 	if maxW := n / 32768; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := (w * n / nw) &^ 7
 		e := ((w + 1) * n / nw) &^ 7
 		if w == nw-1 {
@@ -2909,17 +2849,8 @@ func applyMat3Planes(r, g, b []float32, m mat3) {
 		args.g = &g[s]
 		args.b = &b[s]
 		args.n = int64(e - s)
-		go func(a mat3RowArgs) {
-			applyMat3RowSIMD(&a)
-			wg.Done()
-		}(args)
-	}
-	base.r = &r[0]
-	base.g = &g[0]
-	base.b = &b[0]
-	base.n = int64((n / nw) &^ 7)
-	applyMat3RowSIMD(&base)
-	wg.Wait()
+		applyMat3RowSIMD(&args)
+	})
 }
 
 // mergeLinearGrayPlanes 使用多核分片与双精度SIMD将线性RGB三通道就地合并至首通道灰度
@@ -2938,23 +2869,15 @@ func mergeLinearGrayPlanes(r, g, b []float32) {
 	if maxW := n / 32768; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := (w * n / nw) &^ 7
 		e := ((w + 1) * n / nw) &^ 7
 		if w == nw-1 {
 			e = n
 		}
 		args := mergeLinearGrayArgs{r: &r[s], g: &g[s], b: &b[s], n: int64(e - s)}
-		go func(a mergeLinearGrayArgs) {
-			mergeLinearGrayRowSIMD(&a)
-			wg.Done()
-		}(args)
-	}
-	head := mergeLinearGrayArgs{r: &r[0], g: &g[0], b: &b[0], n: int64((n / nw) &^ 7)}
-	mergeLinearGrayRowSIMD(&head)
-	wg.Wait()
+		mergeLinearGrayRowSIMD(&args)
+	})
 }
 
 // xybToSRGBRangeFused 在L1缓存窗口内对切片区间单趟融合执行XYB转线性sRGB、可选灰度合并与sRGB光电传递函数
@@ -3002,21 +2925,14 @@ func xybToSRGBPlanesFused(xPlane, yPlane, bPlane []float32, toGray bool, oim Ops
 	if maxW := n / 32768; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := (w * n / nw) &^ 7
 		e := ((w + 1) * n / nw) &^ 7
 		if w == nw-1 {
 			e = n
 		}
-		go func(xs, ys, bs []float32) {
-			xybToSRGBRangeFused(xs, ys, bs, toGray, base)
-			wg.Done()
-		}(xPlane[s:e], yPlane[s:e], bPlane[s:e])
-	}
-	xybToSRGBRangeFused(xPlane[:(n/nw)&^7], yPlane[:(n/nw)&^7], bPlane[:(n/nw)&^7], toGray, base)
-	wg.Wait()
+		xybToSRGBRangeFused(xPlane[s:e], yPlane[s:e], bPlane[s:e], toGray, base)
+	})
 }
 
 // prepareLinearSRGBToXYBArgs 预计算线性sRGB至XYB双精度SIMD转换所需的缩放矩阵、偏置与立方根偏置参数
@@ -3086,9 +3002,7 @@ func linearSRGBToXYBInto(rPlane, gPlane, bPlane, xOut, yOut, bOut []float32, oim
 	if maxW := n / 16384; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := int(int64(w)*int64(n)/int64(nw)) &^ 15
 		e := int(int64(w+1)*int64(n)/int64(nw)) &^ 15
 		if w == nw-1 {
@@ -3102,21 +3016,8 @@ func linearSRGBToXYBInto(rPlane, gPlane, bPlane, xOut, yOut, bOut []float32, oim
 		a.yOut = &yOut[s]
 		a.bOut = &bOut[s]
 		a.n = int64(e - s)
-		go func(arg linearSRGBToXYBArgs) {
-			linearSRGBToXYBSIMD(&arg)
-			wg.Done()
-		}(a)
-	}
-	e0 := int(int64(n)/int64(nw)) &^ 15
-	base.r = &rPlane[0]
-	base.g = &gPlane[0]
-	base.b = &bPlane[0]
-	base.xOut = &xOut[0]
-	base.yOut = &yOut[0]
-	base.bOut = &bOut[0]
-	base.n = int64(e0)
-	linearSRGBToXYBSIMD(&base)
-	wg.Wait()
+		linearSRGBToXYBSIMD(&a)
+	})
 }
 
 // linearSRGBToXYB 使用指定Opsin逆矩阵的逆阵与偏置将线性sRGB三通道平面正向转换为XYB色彩空间平面
@@ -3153,24 +3054,15 @@ func rgbToYCbCrWorkers(rPlane, gPlane, bPlane []float32, workers int) (cbPlane, 
 	if maxW := n / 32768; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := int(int64(w)*int64(n)/int64(nw)) &^ 15
 		e := int(int64(w+1)*int64(n)/int64(nw)) &^ 15
 		if w == nw-1 {
 			e = n
 		}
 		args := rgbToYCbCrArgs{r: &rPlane[s], g: &gPlane[s], b: &bPlane[s], cb: &cbPlane[s], y: &yPlane[s], cr: &crPlane[s], n: int64(e - s)}
-		go func(a rgbToYCbCrArgs) {
-			rgbToYCbCrSIMD(&a)
-			wg.Done()
-		}(args)
-	}
-	e0 := int(int64(n)/int64(nw)) &^ 15
-	args := rgbToYCbCrArgs{r: &rPlane[0], g: &gPlane[0], b: &bPlane[0], cb: &cbPlane[0], y: &yPlane[0], cr: &crPlane[0], n: int64(e0)}
-	rgbToYCbCrSIMD(&args)
-	wg.Wait()
+		rgbToYCbCrSIMD(&args)
+	})
 	return cbPlane, yPlane, crPlane
 }
 
@@ -3199,20 +3091,12 @@ func ycbcrToRGB(cbPlane, yPlane, crPlane []float32) {
 	if maxW := n / 32768; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := int(int64(w) * int64(n) / int64(nw))
 		e := int(int64(w+1) * int64(n) / int64(nw))
 		args := ycbcrRowArgs{cb: &cbPlane[s], y: &yPlane[s], cr: &crPlane[s], n: int64(e - s)}
-		go func(a ycbcrRowArgs) {
-			ycbcrToRGBSIMD(&a)
-			wg.Done()
-		}(args)
-	}
-	args := ycbcrRowArgs{cb: &cbPlane[0], y: &yPlane[0], cr: &crPlane[0], n: int64(int64(n) / int64(nw))}
-	ycbcrToRGBSIMD(&args)
-	wg.Wait()
+		ycbcrToRGBSIMD(&args)
+	})
 }
 
 // bt709ToLinear 将ITU-R BT.709非线性样本值转换为线性光值
@@ -3385,29 +3269,21 @@ func applyTransferEOTFWorkers(rPlane, gPlane, bPlane []float32, ce ColorEncoding
 	}
 	nw := normalizeWorkers(workers)
 	if gPlane != nil && bPlane != nil && n >= 16384 && nw > 1 {
-		var wg sync.WaitGroup
 		if nw >= 3 {
-			wg.Add(2)
-			go func() {
-				applyTransferEOTFPlane(gPlane, ce, it)
-				wg.Done()
-			}()
-			go func() {
-				applyTransferEOTFPlane(bPlane, ce, it)
-				wg.Done()
-			}()
-			applyTransferEOTFPlane(rPlane, ce, it)
-			wg.Wait()
+			pls := [3][]float32{rPlane, gPlane, bPlane}
+			runWorkerSlots(3, func(c int) {
+				applyTransferEOTFPlane(pls[c], ce, it)
+			})
 			return
 		}
-		wg.Add(1)
-		go func() {
+		runWorkerSlots(2, func(slot int) {
+			if slot == 0 {
+				applyTransferEOTFPlane(rPlane, ce, it)
+				applyTransferEOTFPlane(bPlane, ce, it)
+				return
+			}
 			applyTransferEOTFPlane(gPlane, ce, it)
-			wg.Done()
-		}()
-		applyTransferEOTFPlane(rPlane, ce, it)
-		applyTransferEOTFPlane(bPlane, ce, it)
-		wg.Wait()
+		})
 		return
 	}
 	applyTransferEOTFPlane(rPlane, ce, it)
@@ -4592,18 +4468,11 @@ func applyOrientationPlane[T any](src []T, w, h int, ori Orientation) ([]T, int,
 	if maxW := h / 32; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for i := 1; i < nw; i++ {
+	runWorkerSlots(nw, func(i int) {
 		y0 := i * h / nw
 		y1 := (i + 1) * h / nw
-		go func(sy, ey int) {
-			applyOrientationStrip(src, dst, w, h, dstW, sy, ey, ori)
-			wg.Done()
-		}(y0, y1)
-	}
-	applyOrientationStrip(src, dst, w, h, dstW, 0, h/nw, ori)
-	wg.Wait()
+		applyOrientationStrip(src, dst, w, h, dstW, y0, y1, ori)
+	})
 	return dst, dstW, dstH
 }
 
@@ -4629,18 +4498,11 @@ func applyOrientationPlanePooled(src []float32, w, h int, ori Orientation) ([]fl
 	if maxW := h / 32; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for i := 1; i < nw; i++ {
+	runWorkerSlots(nw, func(i int) {
 		y0 := i * h / nw
 		y1 := (i + 1) * h / nw
-		go func(sy, ey int) {
-			applyOrientationStrip(src, dst, w, h, dstW, sy, ey, ori)
-			wg.Done()
-		}(y0, y1)
-	}
-	applyOrientationStrip(src, dst, w, h, dstW, 0, h/nw, ori)
-	wg.Wait()
+		applyOrientationStrip(src, dst, w, h, dstW, y0, y1, ori)
+	})
 	return dst, dstW, dstH, buf
 }
 

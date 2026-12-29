@@ -22,7 +22,6 @@ import (
 	"math"
 	"math/bits"
 	"runtime"
-	"sync"
 )
 
 // fusedSrcXYBRaw等常量定义64行分带单趟sRGB融合打包支持的源色彩模式
@@ -443,18 +442,11 @@ func parallelRows(w, h int, fn func(y0, y1 int)) {
 	if maxW := h / 16; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for i := 1; i < nw; i++ {
+	runWorkerSlots(nw, func(i int) {
 		y0 := i * h / nw
 		y1 := (i + 1) * h / nw
-		go func(sy, ey int) {
-			fn(sy, ey)
-			wg.Done()
-		}(y0, y1)
-	}
-	fn(0, h/nw)
-	wg.Wait()
+		fn(y0, y1)
+	})
 }
 
 // RasterFromImage 将标准库image.Image转换为高精度Raster
@@ -1797,18 +1789,11 @@ func convertModularIntPlaneToFloatInto(dst []float32, src []int32, bd BitDepth) 
 	if maxW := n / 32768; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for i := 1; i < nw; i++ {
+	runWorkerSlots(nw, func(i int) {
 		s := i * n / nw
 		e := (i + 1) * n / nw
-		go func(d []float32, q []int32) {
-			convertModularIntRangeToFloat(d, q, bd)
-			wg.Done()
-		}(dst[s:e], src[s:e])
-	}
-	convertModularIntRangeToFloat(dst[:n/nw], src[:n/nw], bd)
-	wg.Wait()
+		convertModularIntRangeToFloat(dst[s:e], src[s:e], bd)
+	})
 }
 
 // checkPixBounds 校验切片图像的矩形范围、行步长与像素缓冲长度是否足以安全访问全部像素

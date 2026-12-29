@@ -15,6 +15,7 @@
 package jxlgo
 
 import (
+	"bytes"
 	"context"
 	"image"
 	"io"
@@ -127,7 +128,26 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 	if err := validateDecodeOptions(o); err != nil {
 		return image.Config{}, err
 	}
-	hdr, level, err := readCodestreamHeaderWithLevelStreaming(ctx, r, o.Limits)
+	var hdr *codestreamHeader
+	var level uint8
+	var err error
+	switch v := r.(type) {
+	case *bytes.Reader:
+		if v == nil {
+			return image.Config{}, formatErr("decoder", "nil reader")
+		}
+		cp := *v
+		var capW bytesSliceCapture
+		_, _ = cp.WriteTo(&capW)
+		hdr, level, err = readCodestreamHeaderWithLevelBytes(ctx, capW.data, o.Limits)
+	case *bytes.Buffer:
+		if v == nil {
+			return image.Config{}, formatErr("decoder", "nil reader")
+		}
+		hdr, level, err = readCodestreamHeaderWithLevelBytes(ctx, v.Bytes(), o.Limits)
+	default:
+		hdr, level, err = readCodestreamHeaderWithLevelStreaming(ctx, r, o.Limits)
+	}
 	if err != nil {
 		return image.Config{}, err
 	}
@@ -144,19 +164,34 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 	return configFromHeader(hdr, o), nil
 }
 
-// DecodeConfigBytes 从只读内存字节切片零拷贝解析JXL图像尺寸与颜色模型配置
+// DecodeConfigBytes 从只读内存字节切片零拷贝轻量解析JXL图像尺寸与颜色模型配置，跳过brob解压与EXIF/XMP/ICC等无关容器盒
 // 入参: ctx 取消控制Context, data 完整JXL容器或裸码流字节切片, opts 解码选项（nil采用默认配置）
 // 返回: image.Config 图像配置, error 解析错误
 func DecodeConfigBytes(ctx context.Context, data []byte, opts *DecodeOptions) (image.Config, error) {
-	dec, err := NewDecoderBytes(ctx, data, opts)
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return image.Config{}, err
+	}
+	var o DecodeOptions
+	if opts != nil {
+		o = *opts
+	}
+	if err := validateDecodeOptions(o); err != nil {
+		return image.Config{}, err
+	}
+	hdr, level, err := readCodestreamHeaderWithLevelBytes(ctx, data, o.Limits)
 	if err != nil {
 		return image.Config{}, err
 	}
-	defer dec.Close()
-	if !dec.opts.Crop.Empty() {
-		if _, _, err := resolveDecodeCrop(dec.opts.Crop, dec.header, dec.opts); err != nil {
+	if o.StrictLevel {
+		if err := validateStrictCodestreamLevel(hdr, level); err != nil {
 			return image.Config{}, err
 		}
 	}
-	return configFromHeader(dec.header, dec.opts), nil
+	if !o.Crop.Empty() {
+		if _, _, err := resolveDecodeCrop(o.Crop, hdr, o); err != nil {
+			return image.Config{}, err
+		}
+	}
+	return configFromHeader(hdr, o), nil
 }

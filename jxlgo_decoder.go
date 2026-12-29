@@ -1432,8 +1432,8 @@ func decodeSingleFrameCore(
 	outROI *image.Rectangle,
 	directImg *image.Image,
 ) (outRes *Raster, outErr error) {
-	var poolBufs [10]*float32Buf
-	poolCnt := 0
+	var poolBufStorage [16]*float32Buf
+	poolBufs := poolBufStorage[:0]
 	var gmod *modularImage
 	defer func() {
 		var keep [][]float32
@@ -1442,7 +1442,7 @@ func decodeSingleFrameCore(
 			keep = outRes.Planes
 			keepInt = outRes.IntPlanes
 		}
-		releaseUnescapedPoolBufs(poolBufs[:poolCnt], keep)
+		releaseUnescapedPoolBufs(poolBufs, keep)
 		if gmod != nil {
 			releaseUnescapedIntPoolBufs(gmod.poolBufs, keepInt)
 			gmod.poolBufs = nil
@@ -2052,13 +2052,14 @@ func decodeSingleFrameCore(
 		return res, nil
 	}
 	allTempColor := false
+	isFrameVisible := fh.normalFrame && (opts.Uncoalesced || fh.duration > 0 || fh.isLast)
+	willRotate := !opts.KeepOrientation && !opts.Uncoalesced && hdr.orientation > OrientationIdentity
+	willBlendNew := !opts.Uncoalesced && (!fh.fullFrame || fh.blendingInfo.Mode != BlendReplace)
+	willColorConv := opts.OutputColorEncoding != nil || len(opts.OutputICCProfile) > 0 || opts.DisplayNits > 0 || (opts.CMS != nil && hdr.xybEncoded && hdr.colorEncoding.WantICC)
+	willCrop := !useLocalROI && outROI != nil && !outROI.Empty()
 	var vdPoolMask [3]bool
 	if fh.lfLevel == 0 {
-		isFrameVisible := fh.normalFrame && (opts.Uncoalesced || fh.duration > 0 || fh.isLast)
-		willRotate := !opts.KeepOrientation && !opts.Uncoalesced && hdr.orientation > OrientationIdentity
-		willBlendNew := !opts.Uncoalesced && (!fh.fullFrame || fh.blendingInfo.Mode != BlendReplace)
-		willColorConv := opts.OutputColorEncoding != nil || len(opts.OutputICCProfile) > 0 || opts.DisplayNits > 0 || (opts.CMS != nil && hdr.xybEncoded && hdr.colorEncoding.WantICC)
-		allTempColor = directImg != nil || willRotate || fh.upsampling > 1 || useLocalROI || willBlendNew || willColorConv || fh.frameType == FrameReferenceOnly || !isFrameVisible
+		allTempColor = directImg != nil || willRotate || fh.upsampling > 1 || useLocalROI || willCrop || willBlendNew || willColorConv || fh.frameType == FrameReferenceOnly || !isFrameVisible
 		if allTempColor {
 			vdPoolMask = [3]bool{true, true, true}
 		} else {
@@ -2093,6 +2094,29 @@ func decodeSingleFrameCore(
 			}
 		}
 	}
+	allocFloatPlane := func(n int, pooled bool) []float32 {
+		if pooled && n > 0 {
+			b := getFilterBuf(n)
+			poolBufs = append(poolBufs, b)
+			return b.data
+		}
+		return make([]float32, n)
+	}
+	extraTemp := func(e int) bool {
+		if fh.lfLevel != 0 {
+			return false
+		}
+		if directImg != nil || willRotate || useLocalROI || willCrop || fh.frameType == FrameReferenceOnly || !isFrameVisible {
+			return true
+		}
+		if !opts.Uncoalesced && (!fh.fullFrame || fh.ecBlendingInfo[e].Mode != BlendReplace) {
+			return true
+		}
+		if fh.ecUpsampling[e] > 1 || hdr.extraChannels[e].DimShift > 0 {
+			return true
+		}
+		return willColorConv && hdr.extraChannels[e].Type == ExtraChannelBlack
+	}
 	if vd != nil {
 		var recROI *image.Rectangle
 		if useLocalROI {
@@ -2108,8 +2132,7 @@ func decodeSingleFrameCore(
 			ws[c] = vws[c]
 			hs[c] = vhs[c]
 			if vbufs[c] != nil {
-				poolBufs[poolCnt] = vbufs[c]
-				poolCnt++
+				poolBufs = append(poolBufs, vbufs[c])
 			}
 		}
 	} else {
@@ -2124,9 +2147,9 @@ func decodeSingleFrameCore(
 				return nil, formatErr("modular", "decoded XYB channel dimensions mismatch")
 			}
 			n := workW * workH
-			px := make([]float32, n)
-			py := make([]float32, n)
-			pb := make([]float32, n)
+			px := allocFloatPlane(n, vdPoolMask[0])
+			py := allocFloatPlane(n, vdPoolMask[1])
+			pb := allocFloatPlane(n, vdPoolMask[2])
 			mx, my, mb := lfDequant[0], lfDequant[1], lfDequant[2]
 			if useLocalROI {
 				ox, oy := localRect.Min.X, localRect.Min.Y
@@ -2157,9 +2180,10 @@ func decodeSingleFrameCore(
 				if len(ch.data) < ch.w*ch.h {
 					return nil, formatErr("modular", "decoded color channel data truncated")
 				}
+				poolColor := allTempColor || (c < 3 && vdPoolMask[c])
 				if useLocalROI && ch.w == codedW && ch.h == codedH {
 					ox, oy := localRect.Min.X, localRect.Min.Y
-					p := make([]float32, workW*workH)
+					p := allocFloatPlane(workW*workH, poolColor)
 					var ip []int32
 					if preserveInt {
 						ip = make([]int32, workW*workH)
@@ -2185,7 +2209,7 @@ func decodeSingleFrameCore(
 					}
 					continue
 				}
-				p := make([]float32, ch.w*ch.h)
+				p := allocFloatPlane(ch.w*ch.h, poolColor)
 				if fh.doYCbCr && !hdr.bitDepth.FloatSample {
 					convertModularSignedIntRangeToFloat(p, ch.data, hdr.bitDepth)
 				} else {
@@ -2209,9 +2233,10 @@ func decodeSingleFrameCore(
 		if len(ch.data) < ch.w*ch.h {
 			return nil, formatErr("modular", "decoded extra channel data truncated")
 		}
+		poolExtra := extraTemp(e)
 		if useLocalROI && ch.w == codedW && ch.h == codedH {
 			ox, oy := localRect.Min.X, localRect.Min.Y
-			p := make([]float32, workW*workH)
+			p := allocFloatPlane(workW*workH, poolExtra)
 			var ip []int32
 			if preserveInt && !ec.BitDepth.FloatSample {
 				ip = make([]int32, workW*workH)
@@ -2236,7 +2261,7 @@ func decodeSingleFrameCore(
 			}
 			continue
 		}
-		p := make([]float32, ch.w*ch.h)
+		p := allocFloatPlane(ch.w*ch.h, poolExtra)
 		convertModularIntPlaneToFloatInto(p, ch.data, ec.BitDepth)
 		planes[numColor+e] = p
 		ws[numColor+e] = ch.w
@@ -2257,9 +2282,8 @@ func decodeSingleFrameCore(
 	if fh.doYCbCr {
 		upBufs := applyJPEGUpsamplingPooled(planes, ws, hs, fh.jpegUpsampling, workW, workH, allTempColor)
 		for c := range 3 {
-			if upBufs[c] != nil && poolCnt < len(poolBufs) {
-				poolBufs[poolCnt] = upBufs[c]
-				poolCnt++
+			if upBufs[c] != nil {
+				poolBufs = append(poolBufs, upBufs[c])
 			}
 		}
 	}
@@ -2267,12 +2291,14 @@ func decodeSingleFrameCore(
 		gabNonUniformGray := numColor == 1 && fh.restoration.Gaborish && fh.restoration.GabCustom && fh.restoration.EPFIters > 0 &&
 			(fh.restoration.GabWeights[0] != fh.restoration.GabWeights[1] || fh.restoration.GabWeights[0] != fh.restoration.GabWeights[2])
 		if gabNonUniformGray {
-			tmp3 := [][]float32{
-				planes[0],
-				append([]float32(nil), planes[0]...),
-				append([]float32(nil), planes[0]...),
-			}
+			b1 := getFilterBuf(len(planes[0]))
+			b2 := getFilterBuf(len(planes[0]))
+			copy(b1.data, planes[0])
+			copy(b2.data, planes[0])
+			tmp3 := [][]float32{planes[0], b1.data, b2.data}
 			applyRestorationFilters(tmp3, workW, workH, fh.restoration, false, nil, 0, opts.Workers)
+			putFilterBuf(b1)
+			putFilterBuf(b2)
 			planes[0] = tmp3[0]
 		} else {
 			if vd != nil && numColor == 3 {
@@ -2281,11 +2307,13 @@ func decodeSingleFrameCore(
 					sbh := (workH + 7) / 8
 					bx0 := localRect.Min.X / 8
 					by0 := localRect.Min.Y / 8
-					localSigma := make([]float32, sbw*sbh)
+					sigBuf := getFilterBuf(sbw * sbh)
+					localSigma := sigBuf.data
 					for by := range sbh {
 						copy(localSigma[by*sbw:(by+1)*sbw], vd.sigmaMap[(by0+by)*vd.blocksW+bx0:(by0+by)*vd.blocksW+bx0+sbw])
 					}
 					applyRestorationFilters(planes[:3], workW, workH, fh.restoration, true, localSigma, sbw, opts.Workers)
+					putFilterBuf(sigBuf)
 				} else {
 					applyRestorationFilters(planes[:3], workW, workH, fh.restoration, true, vd.sigmaMap, vd.blocksW, opts.Workers)
 				}
@@ -2298,7 +2326,7 @@ func decodeSingleFrameCore(
 		vd.sigmaMap = nil
 	}
 	if fh.lfLevel > 0 {
-		poolCnt = 0
+		poolBufs = nil
 		st.lfFrames[fh.lfLevel-1] = &refFrameBuffer{
 			width:         codedW,
 			height:        codedH,
@@ -2426,23 +2454,19 @@ func decodeSingleFrameCore(
 				rP, outW, outH, rb = applyOrientationPlanePooled(rP, frameW, frameH, hdr.orientation)
 				gP, _, _, gb = applyOrientationPlanePooled(gP, frameW, frameH, hdr.orientation)
 				bP, _, _, bb = applyOrientationPlanePooled(bP, frameW, frameH, hdr.orientation)
-				if rb != nil && poolCnt < len(poolBufs) {
-					poolBufs[poolCnt] = rb
-					poolCnt++
+				if rb != nil {
+					poolBufs = append(poolBufs, rb)
 				}
-				if gb != nil && poolCnt < len(poolBufs) {
-					poolBufs[poolCnt] = gb
-					poolCnt++
+				if gb != nil {
+					poolBufs = append(poolBufs, gb)
 				}
-				if bb != nil && poolCnt < len(poolBufs) {
-					poolBufs[poolCnt] = bb
-					poolCnt++
+				if bb != nil {
+					poolBufs = append(poolBufs, bb)
 				}
 				if aP != nil {
 					aP, _, _, ab = applyOrientationPlanePooled(aP, frameW, frameH, hdr.orientation)
-					if ab != nil && poolCnt < len(poolBufs) {
-						poolBufs[poolCnt] = ab
-						poolCnt++
+					if ab != nil {
+						poolBufs = append(poolBufs, ab)
 					}
 				}
 			}
@@ -4081,11 +4105,15 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 					return nil, false, formatErr("modular", "decoded extra channel count too small")
 				}
 				ch := &gmod.channels[e]
+				if ch.w != dw || ch.h != dh {
+					epBuf := getFilterBuf(ch.w * ch.h)
+					convertModularIntPlaneToFloatInto(epBuf.data, ch.data, hdr.extraChannels[e].BitDepth)
+					allPlanes[3+e] = downsamplePlaneArea(epBuf.data, ch.w, ch.h, dw, dh)
+					putFilterBuf(epBuf)
+					continue
+				}
 				ep := make([]float32, ch.w*ch.h)
 				convertModularIntPlaneToFloatInto(ep, ch.data, hdr.extraChannels[e].BitDepth)
-				if ch.w != dw || ch.h != dh {
-					ep = downsamplePlaneArea(ep, ch.w, ch.h, dw, dh)
-				}
 				allPlanes[3+e] = ep
 			}
 			gmod.releasePoolBufs()
@@ -4266,25 +4294,37 @@ func decodeReducedFast(ctx context.Context, pc *parsedContainer, hdr *codestream
 	} else {
 		for c := range numColor {
 			ch := &gmod.channels[c]
+			if ch.w != dw || ch.h != dh {
+				pBuf := getFilterBuf(ch.w * ch.h)
+				if fh.doYCbCr && !hdr.bitDepth.FloatSample {
+					convertModularSignedIntRangeToFloat(pBuf.data, ch.data, hdr.bitDepth)
+				} else {
+					convertModularIntPlaneToFloatInto(pBuf.data, ch.data, hdr.bitDepth)
+				}
+				allPlanes[c] = downsamplePlaneArea(pBuf.data, ch.w, ch.h, dw, dh)
+				putFilterBuf(pBuf)
+				continue
+			}
 			p := make([]float32, ch.w*ch.h)
 			if fh.doYCbCr && !hdr.bitDepth.FloatSample {
 				convertModularSignedIntRangeToFloat(p, ch.data, hdr.bitDepth)
 			} else {
 				convertModularIntPlaneToFloatInto(p, ch.data, hdr.bitDepth)
 			}
-			if ch.w != dw || ch.h != dh {
-				p = downsamplePlaneArea(p, ch.w, ch.h, dw, dh)
-			}
 			allPlanes[c] = p
 		}
 	}
 	for e := range numExtra {
 		ch := &gmod.channels[numColor+e]
+		if ch.w != dw || ch.h != dh {
+			pBuf := getFilterBuf(ch.w * ch.h)
+			convertModularIntPlaneToFloatInto(pBuf.data, ch.data, hdr.extraChannels[e].BitDepth)
+			allPlanes[numColor+e] = downsamplePlaneArea(pBuf.data, ch.w, ch.h, dw, dh)
+			putFilterBuf(pBuf)
+			continue
+		}
 		p := make([]float32, ch.w*ch.h)
 		convertModularIntPlaneToFloatInto(p, ch.data, hdr.extraChannels[e].BitDepth)
-		if ch.w != dw || ch.h != dh {
-			p = downsamplePlaneArea(p, ch.w, ch.h, dw, dh)
-		}
 		allPlanes[numColor+e] = p
 	}
 	gmod.releasePoolBufs()

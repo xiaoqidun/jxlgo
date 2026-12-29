@@ -3321,20 +3321,12 @@ func inverseRCT(mi *modularImage, tr *modularTransform) error {
 	if maxW := n / 32768; nw > maxW {
 		nw = maxW
 	}
-	var wg sync.WaitGroup
-	wg.Add(nw - 1)
-	for w := 1; w < nw; w++ {
+	runWorkerSlots(nw, func(w int) {
 		s := w * n / nw
 		e := (w + 1) * n / nw
 		args := inverseRCTArgs{c0: &c0[s], c1: &c1[s], c2: &c2[s], o0: &o0[s], o1: &o1[s], o2: &o2[s], n: int64(e - s), typ: typ}
-		go func(a inverseRCTArgs) {
-			inverseRCTSIMD(&a)
-			wg.Done()
-		}(args)
-	}
-	args := inverseRCTArgs{c0: &c0[0], c1: &c1[0], c2: &c2[0], o0: &o0[0], o1: &o1[0], o2: &o2[0], n: int64(n / nw), typ: typ}
-	inverseRCTSIMD(&args)
-	wg.Wait()
+		inverseRCTSIMD(&args)
+	})
 	return nil
 }
 
@@ -3708,18 +3700,11 @@ func vertISqueezeInto(in1, in2 modularChannel, out []int32) modularChannel {
 			if nw <= 1 {
 				vertISqueezeStrip(d1, d2, out, w, h1, h2, 0, w)
 			} else {
-				var wg sync.WaitGroup
-				wg.Add(nw - 1)
-				for i := 1; i < nw; i++ {
+				runWorkerSlots(nw, func(i int) {
 					x0 := (i * blocks / nw) * 64
 					x1 := min(((i+1)*blocks/nw)*64, w)
-					go func(sx, ex int) {
-						vertISqueezeStrip(d1, d2, out, w, h1, h2, sx, ex)
-						wg.Done()
-					}(x0, x1)
-				}
-				vertISqueezeStrip(d1, d2, out, w, h1, h2, 0, min((blocks/nw)*64, w))
-				wg.Wait()
+					vertISqueezeStrip(d1, d2, out, w, h1, h2, x0, x1)
+				})
 			}
 		}
 	}
@@ -3981,7 +3966,7 @@ func decodeModularLFGroupCtx(ctx context.Context, br *bitReader, gmod *modularIm
 	for k, origIdx := range origIdxs {
 		dst := &gmod.channels[origIdx]
 		if dst.data == nil {
-			dst.data = make([]int32, dst.w*dst.h)
+			allocModularChannel(gmod, dst, true)
 		}
 		src := &sub.channels[k]
 		cx, cy := oxs[k], oys[k]
@@ -4121,7 +4106,7 @@ func decodeModularGroupCtx(ctx context.Context, br *bitReader, gmod *modularImag
 	for k, origIdx := range origIdxs {
 		dst := &gmod.channels[origIdx]
 		if dst.data == nil {
-			dst.data = make([]int32, dst.w*dst.h)
+			allocModularChannel(gmod, dst, true)
 		}
 		src := &sub.channels[k]
 		cx, cy := oxs[k], oys[k]

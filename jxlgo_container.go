@@ -948,6 +948,428 @@ func parseContainerInternalCtx(ctx context.Context, data []byte, limits Limits, 
 	return res, nil
 }
 
+// readCodestreamHeaderWithLevelBytes 从只读内存字节切片零拷贝轻量解析JXL码流头与容器声明档次，跳过brob解压与EXIF/XMP/ICC等无关盒
+// 入参: ctx 取消控制Context, data 完整JXL容器或裸码流字节切片, limits 输入与资源上限配置
+// 返回: *codestreamHeader 解析得到的码流头, uint8 容器声明的jxll档次（裸码流或省略时为5）, error 取消、超限或格式错误
+func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits Limits) (*codestreamHeader, uint8, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	limits = normalizeLimits(limits)
+	shouldStopOnParseErr := func(br *bitReader, perr error) bool {
+		if errors.Is(perr, ErrLimit) || errors.Is(perr, ErrUnsupported) || ctx.Err() != nil {
+			return true
+		}
+		if br.overrun > 0 || br.remainingBits() <= 64 || errors.Is(perr, io.EOF) || errors.Is(perr, io.ErrUnexpectedEOF) {
+			return false
+		}
+		var fe *FormatError
+		if errors.As(perr, &fe) && fe.Detail == "unexpected end of bitstream" {
+			return false
+		}
+		return true
+	}
+	parseHeaderAligned := func(br *bitReader) (*codestreamHeader, error) {
+		h, perr := readCodestreamHeaderCtx(ctx, br, limits)
+		if perr != nil {
+			return nil, perr
+		}
+		if zerr := br.zeroPadToByte(); zerr != nil {
+			return nil, zerr
+		}
+		return h, nil
+	}
+	n := uint64(len(data))
+	if n >= 2 && bytes.Equal(data[:2], jxlCodestreamSig) {
+		if err := checkLimitsInput(limits, min(n, 2)); err != nil {
+			return nil, 0, err
+		}
+		viewLen := n
+		capped := false
+		if limitActive(limits.MaxInputBytes) && viewLen > limits.MaxInputBytes {
+			viewLen = limits.MaxInputBytes
+			capped = true
+		}
+		br := newBitReader(data[:viewLen])
+		hdr, perr := parseHeaderAligned(br)
+		if perr == nil {
+			if err := checkLimitsInput(limits, uint64(br.byteOffset())); err != nil {
+				return nil, 0, err
+			}
+			return hdr, 5, nil
+		}
+		if capped && !shouldStopOnParseErr(br, perr) {
+			return nil, 0, limitErr("input", limits.MaxInputBytes, limits.MaxInputBytes+1, "input size exceeds limit")
+		}
+		return nil, 0, perr
+	}
+	if n < uint64(len(jxlContainerSig)) || !bytes.Equal(data[:len(jxlContainerSig)], jxlContainerSig) {
+		return nil, 0, formatErr("container", "unrecognized JXL signature")
+	}
+	off := uint64(len(jxlContainerSig))
+	if err := checkLimitsInput(limits, off); err != nil {
+		return nil, 0, err
+	}
+	boxIdx := 1
+	level := uint8(5)
+	var csBuf []byte
+	var minorVer uint32
+	var hasJxlc bool
+	var hasJxlp bool
+	var hasJxll bool
+	var jxlpEnded bool
+	var expectedJxlpIdx uint32
+	var jxlpParts map[uint32][]byte
+	var jxlpLastIdx uint32
+	var jxlpBuffered uint64
+	for off < n {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, 0, cerr
+		}
+		if n-off < 8 {
+			return nil, 0, formatErr("container", "truncated box header")
+		}
+		rawSize := binary.BigEndian.Uint32(data[off : off+4])
+		var boxType [4]byte
+		copy(boxType[:], data[off+4:off+8])
+		off += 8
+		if err := checkLimitsInput(limits, off); err != nil {
+			return nil, 0, err
+		}
+		unbounded := false
+		var payloadLen uint64
+		switch rawSize {
+		case 0:
+			unbounded = true
+			payloadLen = n - off
+		case 1:
+			if n-off < 8 {
+				return nil, 0, formatErr("container", "truncated extended box size")
+			}
+			extSize := binary.BigEndian.Uint64(data[off : off+8])
+			off += 8
+			if err := checkLimitsInput(limits, off); err != nil {
+				return nil, 0, err
+			}
+			if extSize < 16 {
+				return nil, 0, formatErr("container", "invalid extended box size")
+			}
+			payloadLen = extSize - 16
+		default:
+			if rawSize < 8 {
+				return nil, 0, formatErr("container", "invalid box size")
+			}
+			payloadLen = uint64(rawSize - 8)
+		}
+		if boxIdx == 1 {
+			if boxType != [4]byte{'f', 't', 'y', 'p'} || unbounded || payloadLen < 12 || (payloadLen-8)%4 != 0 {
+				return nil, 0, formatErr("container", "second box must be ftyp")
+			}
+			if memErr := checkLimitsMemory(limits, payloadLen, "streaming ftyp box"); memErr != nil {
+				return nil, 0, memErr
+			}
+			if payloadLen > 1<<20 {
+				return nil, 0, formatErr("container", "ftyp box exceeds maximum size")
+			}
+			if payloadLen > n-off {
+				return nil, 0, formatErr("container", "truncated ftyp box")
+			}
+			if err := checkLimitsInput(limits, off+payloadLen); err != nil {
+				return nil, 0, err
+			}
+			ftyp := data[off : off+payloadLen]
+			if !bytes.Equal(ftyp[:4], []byte("jxl ")) {
+				return nil, 0, formatErr("container", "second box must be ftyp")
+			}
+			minorVer = binary.BigEndian.Uint32(ftyp[4:8])
+			if minorVer > 1 {
+				return nil, 0, unsupportedErr("container", "unsupported ftyp minor version")
+			}
+			hasCompat := false
+			for foff := 8; foff < len(ftyp); foff += 4 {
+				if bytes.Equal(ftyp[foff:foff+4], []byte("jxl ")) {
+					hasCompat = true
+					break
+				}
+			}
+			if !hasCompat {
+				return nil, 0, formatErr("container", "ftyp box missing jxl compatible brand")
+			}
+			off += payloadLen
+			boxIdx++
+			continue
+		}
+		if boxType == [4]byte{'J', 'X', 'L', ' '} || boxType == [4]byte{'f', 't', 'y', 'p'} {
+			return nil, 0, formatErr("container", "duplicate signature or ftyp box")
+		}
+		if boxType == [4]byte{'j', 'x', 'l', 'l'} {
+			if boxIdx != 2 || hasJxll || hasJxlc || hasJxlp || unbounded || payloadLen != 1 {
+				return nil, 0, formatErr("container", "invalid jxll box")
+			}
+			if n-off < 1 {
+				return nil, 0, formatErr("container", "truncated jxll box")
+			}
+			if err := checkLimitsInput(limits, off+1); err != nil {
+				return nil, 0, err
+			}
+			lv := data[off]
+			if lv != 5 && lv != 10 {
+				return nil, 0, unsupportedErr("container", "unsupported jxll level")
+			}
+			level = lv
+			hasJxll = true
+			off++
+			boxIdx++
+			continue
+		}
+		if boxType == [4]byte{'b', 'r', 'o', 'b'} {
+			if !unbounded && payloadLen < 4 {
+				return nil, 0, formatErr("container", "truncated brob box")
+			}
+			if n-off < 4 {
+				return nil, 0, formatErr("container", "truncated brob box")
+			}
+			if err := checkLimitsInput(limits, off+4); err != nil {
+				return nil, 0, err
+			}
+			var innerType [4]byte
+			copy(innerType[:], data[off:off+4])
+			if isForbiddenBrobType(innerType) {
+				return nil, 0, formatErr("container", "forbidden payload box type inside brob")
+			}
+			if unbounded {
+				return nil, 0, formatErr("container", "container missing codestream box")
+			}
+			off += 4
+			payloadLen -= 4
+		}
+		if boxType == [4]byte{'j', 'x', 'l', 'c'} || boxType == [4]byte{'j', 'x', 'l', 'p'} {
+			if boxType == [4]byte{'j', 'x', 'l', 'c'} {
+				if hasJxlc || hasJxlp {
+					return nil, 0, formatErr("container", "duplicate or conflicting jxlc box")
+				}
+				hasJxlc = true
+				avail := min(payloadLen, n-off)
+				viewLen := avail
+				capped := false
+				if limitActive(limits.MaxInputBytes) && limits.MaxInputBytes-off < viewLen {
+					viewLen = limits.MaxInputBytes - off
+					capped = true
+				}
+				br := newBitReader(data[off : off+viewLen])
+				hdr, perr := parseHeaderAligned(br)
+				if perr == nil {
+					if err := checkLimitsInput(limits, off+uint64(br.byteOffset())); err != nil {
+						return nil, 0, err
+					}
+					return hdr, level, nil
+				}
+				if shouldStopOnParseErr(br, perr) {
+					return nil, 0, perr
+				}
+				if capped {
+					return nil, 0, limitErr("input", limits.MaxInputBytes, off+viewLen+1, "input size exceeds limit")
+				}
+				if !unbounded && payloadLen > n-off {
+					return nil, 0, formatErr("container", "box extends past end of file")
+				}
+				return nil, 0, perr
+			}
+			if hasJxlc || (!unbounded && payloadLen < 4) {
+				return nil, 0, formatErr("container", "invalid jxlp box")
+			}
+			hasJxlp = true
+			if n-off < 4 {
+				return nil, 0, formatErr("container", "truncated jxlp index")
+			}
+			idxRaw := binary.BigEndian.Uint32(data[off : off+4])
+			off += 4
+			if err := checkLimitsInput(limits, off); err != nil {
+				return nil, 0, err
+			}
+			isLast := (idxRaw & 0x80000000) != 0
+			idx := idxRaw & 0x7fffffff
+			if !isLast && idx == 0x7fffffff {
+				return nil, 0, formatErr("container", "jxlp index overflow")
+			}
+			if unbounded && !isLast && (minorVer == 0 || !jxlpEnded) {
+				return nil, 0, formatErr("container", "unbounded jxlp box must be terminating")
+			}
+			if !unbounded {
+				payloadLen -= 4
+			} else {
+				payloadLen = n - off
+			}
+			if minorVer == 0 {
+				if jxlpEnded || idx != expectedJxlpIdx {
+					return nil, 0, formatErr("container", "out-of-order jxlp index")
+				}
+				expectedJxlpIdx++
+				if isLast {
+					jxlpEnded = true
+				}
+				avail := min(payloadLen, n-off)
+				viewLen := avail
+				capped := false
+				if limitActive(limits.MaxInputBytes) && limits.MaxInputBytes-off < viewLen {
+					viewLen = limits.MaxInputBytes - off
+					capped = true
+				}
+				part := data[off : off+viewLen]
+				if len(csBuf) == 0 {
+					br := newBitReader(part)
+					hdr, perr := parseHeaderAligned(br)
+					if perr == nil {
+						if err := checkLimitsInput(limits, off+uint64(br.byteOffset())); err != nil {
+							return nil, 0, err
+						}
+						return hdr, level, nil
+					}
+					if shouldStopOnParseErr(br, perr) {
+						return nil, 0, perr
+					}
+					if capped {
+						return nil, 0, limitErr("input", limits.MaxInputBytes, off+viewLen+1, "input size exceeds limit")
+					}
+					if !unbounded && payloadLen > n-off {
+						return nil, 0, formatErr("container", "box extends past end of file")
+					}
+					if jxlpEnded {
+						return nil, 0, perr
+					}
+					if memErr := checkLimitsMemory(limits, uint64(len(part)), "streaming header buffer"); memErr != nil {
+						return nil, 0, memErr
+					}
+					csBuf = append(csBuf, part...)
+				} else {
+					if memErr := checkLimitsMemory(limits, uint64(len(csBuf))+uint64(len(part)), "streaming header buffer"); memErr != nil {
+						return nil, 0, memErr
+					}
+					csBuf = append(csBuf, part...)
+					br := newBitReader(csBuf)
+					hdr, perr := parseHeaderAligned(br)
+					if perr == nil {
+						return hdr, level, nil
+					}
+					if shouldStopOnParseErr(br, perr) {
+						return nil, 0, perr
+					}
+					if capped {
+						return nil, 0, limitErr("input", limits.MaxInputBytes, off+viewLen+1, "input size exceeds limit")
+					}
+					if !unbounded && payloadLen > n-off {
+						return nil, 0, formatErr("container", "box extends past end of file")
+					}
+					if jxlpEnded {
+						return nil, 0, perr
+					}
+				}
+				off += avail
+				boxIdx++
+				continue
+			}
+			if jxlpParts == nil {
+				jxlpParts = make(map[uint32][]byte)
+			}
+			if _, dup := jxlpParts[idx]; idx < expectedJxlpIdx || dup {
+				return nil, 0, formatErr("container", "duplicate jxlp index")
+			}
+			if isLast {
+				if jxlpEnded {
+					return nil, 0, formatErr("container", "duplicate terminating jxlp box")
+				}
+				jxlpEnded = true
+				jxlpLastIdx = idx
+			}
+			if !unbounded && payloadLen > n-off {
+				return nil, 0, formatErr("container", "box extends past end of file")
+			}
+			if limitActive(limits.MaxInputBytes) && payloadLen > limits.MaxInputBytes-off {
+				req, carry := bits.Add64(off, payloadLen, 0)
+				if carry != 0 {
+					req = math.MaxUint64
+				}
+				return nil, 0, limitErr("input", limits.MaxInputBytes, req, "input size exceeds limit")
+			}
+			usedCS, carry := bits.Add64(uint64(len(csBuf)), jxlpBuffered, 0)
+			if carry != 0 {
+				usedCS = math.MaxUint64
+			}
+			mapBytes := uint64(len(jxlpParts)+1) * 40
+			usedWithMap, cMap := bits.Add64(usedCS, mapBytes, 0)
+			if cMap != 0 {
+				usedWithMap = math.MaxUint64
+			}
+			if memErr := checkLimitsMemory(limits, usedWithMap, "streaming jxlp map"); memErr != nil {
+				return nil, 0, memErr
+			}
+			part := data[off : off+payloadLen]
+			off += payloadLen
+			jxlpParts[idx] = part
+			jxlpBuffered += uint64(len(part))
+			if len(csBuf) == 0 && expectedJxlpIdx == 0 {
+				if p0, ok := jxlpParts[0]; ok {
+					br := newBitReader(p0)
+					if hdr, perr := parseHeaderAligned(br); perr == nil {
+						return hdr, level, nil
+					} else if shouldStopOnParseErr(br, perr) {
+						return nil, 0, perr
+					}
+				}
+			}
+			for {
+				nextPart, ok := jxlpParts[expectedJxlpIdx]
+				if !ok {
+					break
+				}
+				if memErr := checkLimitsMemory(limits, uint64(len(csBuf))+uint64(len(nextPart)), "streaming header buffer"); memErr != nil {
+					return nil, 0, memErr
+				}
+				csBuf = append(csBuf, nextPart...)
+				jxlpBuffered -= uint64(len(nextPart))
+				delete(jxlpParts, expectedJxlpIdx)
+				expectedJxlpIdx++
+			}
+			if len(csBuf) > 0 {
+				br := newBitReader(csBuf)
+				hdr, perr := parseHeaderAligned(br)
+				if perr == nil {
+					return hdr, level, nil
+				}
+				if shouldStopOnParseErr(br, perr) {
+					return nil, 0, perr
+				}
+			}
+			if jxlpEnded && expectedJxlpIdx == jxlpLastIdx+1 && len(jxlpParts) == 0 {
+				br := newBitReader(csBuf)
+				hdr, perr := parseHeaderAligned(br)
+				return hdr, level, perr
+			}
+			boxIdx++
+			continue
+		}
+		if unbounded {
+			return nil, 0, formatErr("container", "container missing codestream box")
+		}
+		if payloadLen > math.MaxInt64 {
+			return nil, 0, formatErr("container", "box extends past end of file")
+		}
+		if limitActive(limits.MaxInputBytes) && payloadLen > limits.MaxInputBytes-off {
+			req, carry := bits.Add64(off, payloadLen, 0)
+			if carry != 0 {
+				req = math.MaxUint64
+			}
+			return nil, 0, limitErr("input", limits.MaxInputBytes, req, "input size exceeds limit")
+		}
+		if payloadLen > n-off {
+			return nil, 0, formatErr("container", "box extends past end of file")
+		}
+		off += payloadLen
+		boxIdx++
+	}
+	return nil, 0, formatErr("container", "container missing codestream box")
+}
+
 // readCodestreamHeaderWithLevelStreaming 仅从流中按需读取最小前缀字节并解析JXL码流头与容器声明档次
 // 入参: ctx 取消控制Context, r 输入字节流读取器, limits 输入与资源上限配置
 // 返回: *codestreamHeader 解析得到的码流头, uint8 容器声明的jxll档次（裸码流或省略时为5）, error 读取、取消、超限或格式错误

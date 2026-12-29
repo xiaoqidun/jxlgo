@@ -618,54 +618,49 @@ func runGaborishOnly(fp *filterPlan, planes [][]float32, workers int) {
 	starts[nw] = h
 	seamBuf := getFilterBuf((nw - 1) * w * nCh)
 	defer putFilterBuf(seamBuf)
-	var b1, wg sync.WaitGroup
+	var b1 sync.WaitGroup
 	b1.Add(nw)
-	wg.Add(nw)
-	for t := range nw {
-		go func(tid int) {
-			defer wg.Done()
-			y0, y1 := starts[tid], starts[tid+1]
-			func() {
-				defer b1.Done()
-				if tid > 0 {
-					base := (tid - 1) * w * nCh
-					for c := range nCh {
-						if !fp.gabActive[c] {
-							continue
-						}
-						off := base + c*w
-						gaborishRowDirect(planes[c], w, h, y0, fp.wc[c], fp.wa[c], fp.wd[c], seamBuf.data[off:off+w])
-					}
-				}
-			}()
-			b1.Wait()
-			rowBuf := getFilterBuf(2 * w)
-			defer putFilterBuf(rowBuf)
-			r0, r1 := rowBuf.data[:w], rowBuf.data[w:2*w]
-			ys := y0
+	runWorkerSlots(nw, func(tid int) {
+		y0, y1 := starts[tid], starts[tid+1]
+		func() {
+			defer b1.Done()
 			if tid > 0 {
-				ys = y0 + 1
-			}
-			if ys >= y1 {
-				return
-			}
-			for c := range nCh {
-				if !fp.gabActive[c] {
-					continue
+				base := (tid - 1) * w * nCh
+				for c := range nCh {
+					if !fp.gabActive[c] {
+						continue
+					}
+					off := base + c*w
+					gaborishRowDirect(planes[c], w, h, y0, fp.wc[c], fp.wa[c], fp.wd[c], seamBuf.data[off:off+w])
 				}
-				src := planes[c]
-				wc, wa, wd := fp.wc[c], fp.wa[c], fp.wd[c]
-				gaborishRowDirect(src, w, h, ys, wc, wa, wd, r0)
-				for y := ys + 1; y < y1; y++ {
-					gaborishRowDirect(src, w, h, y, wc, wa, wd, r1)
-					copy(src[(y-1)*w:y*w], r0)
-					r0, r1 = r1, r0
-				}
-				copy(src[(y1-1)*w:y1*w], r0)
 			}
-		}(t)
-	}
-	wg.Wait()
+		}()
+		b1.Wait()
+		rowBuf := getFilterBuf(2 * w)
+		defer putFilterBuf(rowBuf)
+		r0, r1 := rowBuf.data[:w], rowBuf.data[w:2*w]
+		ys := y0
+		if tid > 0 {
+			ys = y0 + 1
+		}
+		if ys >= y1 {
+			return
+		}
+		for c := range nCh {
+			if !fp.gabActive[c] {
+				continue
+			}
+			src := planes[c]
+			wc, wa, wd := fp.wc[c], fp.wa[c], fp.wd[c]
+			gaborishRowDirect(src, w, h, ys, wc, wa, wd, r0)
+			for y := ys + 1; y < y1; y++ {
+				gaborishRowDirect(src, w, h, y, wc, wa, wd, r1)
+				copy(src[(y-1)*w:y*w], r0)
+				r0, r1 = r1, r0
+			}
+			copy(src[(y1-1)*w:y1*w], r0)
+		}
+	})
 	for tid := 1; tid < nw; tid++ {
 		y0 := starts[tid]
 		base := (tid - 1) * w * nCh
@@ -709,40 +704,35 @@ func runFilterNarrow(fp *filterPlan, planes [][]float32, workers int) {
 	seamElem := (nw - 1) * r * w * nCh
 	seamBuf := getFilterBuf(seamElem)
 	defer putFilterBuf(seamBuf)
-	var b1, wg sync.WaitGroup
+	var b1 sync.WaitGroup
 	b1.Add(nw)
-	wg.Add(nw)
-	for t := range nw {
-		go func(tid int) {
-			defer wg.Done()
-			y0, y1 := starts[tid], starts[tid+1]
-			ps := getFilterPipeState()
-			defer putFilterPipeState(ps)
-			func() {
-				defer b1.Done()
-				ps.init(fp, &src, 0, w)
-				if tid > 0 {
-					base := (tid - 1) * r * w * nCh
-					ps.resetForStart(y0)
-					for dy := range r {
-						var dst [3][]float32
-						for c := range nCh {
-							off := base + (c*r+dy)*w
-							dst[c] = seamBuf.data[off : off+w]
-						}
-						ps.stepOutputRowInto(y0+dy, dst, 0)
+	runWorkerSlots(nw, func(tid int) {
+		y0, y1 := starts[tid], starts[tid+1]
+		ps := getFilterPipeState()
+		defer putFilterPipeState(ps)
+		func() {
+			defer b1.Done()
+			ps.init(fp, &src, 0, w)
+			if tid > 0 {
+				base := (tid - 1) * r * w * nCh
+				ps.resetForStart(y0)
+				for dy := range r {
+					var dst [3][]float32
+					for c := range nCh {
+						off := base + (c*r+dy)*w
+						dst[c] = seamBuf.data[off : off+w]
 					}
+					ps.stepOutputRowInto(y0+dy, dst, 0)
 				}
-			}()
-			b1.Wait()
-			if tid == 0 {
-				ps.runRangeInPlace(y0, y1, planes)
-			} else {
-				ps.continueRangeInPlace(y0+r, y1, planes)
 			}
-		}(t)
-	}
-	wg.Wait()
+		}()
+		b1.Wait()
+		if tid == 0 {
+			ps.runRangeInPlace(y0, y1, planes)
+		} else {
+			ps.continueRangeInPlace(y0+r, y1, planes)
+		}
+	})
 	for tid := 1; tid < nw; tid++ {
 		y0 := starts[tid]
 		base := (tid - 1) * r * w * nCh
@@ -922,10 +912,9 @@ func runFilterWideTiled(fp *filterPlan, planes [][]float32, workers int) {
 		nw := min(availW, totalTiles)
 		var nextTile atomic.Int64
 		var nextSeamIdx atomic.Int64
-		var b1, wg sync.WaitGroup
+		var b1 sync.WaitGroup
 		b1.Add(nw)
-		wg.Add(nw - 1)
-		workerRun := func() {
+		workerRun := func(_ int) {
 			ps := getFilterPipeState()
 			defer putFilterPipeState(ps)
 			func() {
@@ -985,14 +974,7 @@ func runFilterWideTiled(fp *filterPlan, planes [][]float32, workers int) {
 				}
 			}
 		}
-		for range nw - 1 {
-			go func() {
-				defer wg.Done()
-				workerRun()
-			}()
-		}
-		workerRun()
-		wg.Wait()
+		runWorkerSlots(nw, workerRun)
 		prevSeam, nextSeam = nextSeam, prevSeam
 	}
 }
