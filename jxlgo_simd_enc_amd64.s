@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1284,5 +1284,196 @@ hfsq_res_loop:
 	JL hfsq_res_loop
 hfsq_res_done:
 	MOVQ AX, ret+8(FP)
+	VZEROUPPER
+	RET
+
+TEXT ·fdctCol4F64AVX2(SB), NOSPLIT, $0-8
+	MOVQ args+0(FP), DI
+	MOVQ 0(DI), SI
+	MOVQ 8(DI), DX
+	MOVQ 16(DI), R15
+	MOVQ 24(DI), R8
+	MOVQ 32(DI), BX
+	MOVQ 40(DI), R10
+	TESTQ BX, BX
+	JLE fdct4_f64_done
+	VBROADCASTSD 496(R15), Y10
+	VBROADCASTSD 0(R15), Y11
+	VBROADCASTSD 8(R15), Y12
+	VBROADCASTSD 16(R15), Y13
+	VBROADCASTSD 24(R15), Y14
+	VBROADCASTSD 32(R15), Y15
+fdct4_f64_loop:
+	MOVQ SI, R12
+	VMOVUPD (R12), Y0
+	ADDQ R8, R12
+	VMOVUPD (R12), Y1
+	ADDQ R8, R12
+	VMOVUPD (R12), Y2
+	ADDQ R8, R12
+	VMOVUPD (R12), Y3
+	VADDPD Y3, Y0, Y4
+	VSUBPD Y3, Y0, Y5
+	VADDPD Y2, Y1, Y6
+	VSUBPD Y2, Y1, Y7
+	VADDPD Y6, Y4, Y0
+	VSUBPD Y6, Y4, Y2
+	TESTQ R10, R10
+	JNZ fdct4_f64_unscaled
+	VMULPD Y10, Y0, Y0
+	VMULPD Y10, Y0, Y0
+	VMULPD Y10, Y2, Y2
+	VMULPD Y10, Y2, Y2
+	VMULPD Y14, Y5, Y1
+	VMULPD Y15, Y7, Y8
+	VADDPD Y8, Y1, Y1
+	VADDPD Y1, Y1, Y1
+	VMULPD Y15, Y5, Y3
+	VMULPD Y14, Y7, Y8
+	VSUBPD Y8, Y3, Y3
+	VADDPD Y3, Y3, Y3
+	JMP fdct4_f64_store
+fdct4_f64_unscaled:
+	VMULPD Y11, Y2, Y2
+	VMULPD Y12, Y5, Y1
+	VMULPD Y13, Y7, Y8
+	VADDPD Y8, Y1, Y1
+	VMULPD Y13, Y5, Y3
+	VMULPD Y12, Y7, Y8
+	VSUBPD Y8, Y3, Y3
+fdct4_f64_store:
+	MOVQ DX, R12
+	VMOVUPD Y0, (R12)
+	ADDQ R8, R12
+	VMOVUPD Y1, (R12)
+	ADDQ R8, R12
+	VMOVUPD Y2, (R12)
+	ADDQ R8, R12
+	VMOVUPD Y3, (R12)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	SUBQ $4, BX
+	JG fdct4_f64_loop
+fdct4_f64_done:
+	VZEROUPPER
+	RET
+
+DATA fdctHalfF64<>(SB)/8, $0x3fe0000000000000
+GLOBL fdctHalfF64<>(SB), RODATA|NOPTR, $8
+
+TEXT ·fdctLeeSplitF64AVX2(SB), NOSPLIT, $0-8
+	MOVQ args+0(FP), DI
+	MOVQ 0(DI), R8
+	MOVQ 8(DI), R9
+	MOVQ 16(DI), R10
+	MOVQ 24(DI), R11
+	MOVQ 32(DI), CX
+	MOVQ 40(DI), R12
+	MOVQ 48(DI), R15
+	CMPQ CX, $0
+	JLE fdct_lee_split_done
+	MOVQ R12, R13
+	SHLQ $3, R13
+	MOVQ CX, AX
+	SHLQ $1, AX
+	DECQ AX
+	IMULQ R13, AX
+	LEAQ (R8)(AX*1), R14
+	VBROADCASTSD fdctHalfF64<>(SB), Y5
+	TESTQ R15, R15
+	JNZ fdct_lee_split_unscaled_outer
+fdct_lee_split_scaled_outer:
+	VBROADCASTSD (R11), Y4
+	XORQ AX, AX
+fdct_lee_split_scaled_inner:
+	VMOVUPD (R8)(AX*1), Y0
+	VMOVUPD (R14)(AX*1), Y1
+	VADDPD Y1, Y0, Y2
+	VSUBPD Y1, Y0, Y3
+	VMULPD Y5, Y2, Y2
+	VMULPD Y4, Y3, Y3
+	VMOVUPD Y2, (R9)(AX*1)
+	VMOVUPD Y3, (R10)(AX*1)
+	ADDQ $32, AX
+	CMPQ AX, R13
+	JL fdct_lee_split_scaled_inner
+	ADDQ R13, R8
+	SUBQ R13, R14
+	ADDQ R13, R9
+	ADDQ R13, R10
+	ADDQ $8, R11
+	DECQ CX
+	JNZ fdct_lee_split_scaled_outer
+	JMP fdct_lee_split_done
+fdct_lee_split_unscaled_outer:
+	VBROADCASTSD (R11), Y4
+	XORQ AX, AX
+fdct_lee_split_unscaled_inner:
+	VMOVUPD (R8)(AX*1), Y0
+	VMOVUPD (R14)(AX*1), Y1
+	VADDPD Y1, Y0, Y2
+	VSUBPD Y1, Y0, Y3
+	VMULPD Y4, Y3, Y3
+	VMOVUPD Y2, (R9)(AX*1)
+	VMOVUPD Y3, (R10)(AX*1)
+	ADDQ $32, AX
+	CMPQ AX, R13
+	JL fdct_lee_split_unscaled_inner
+	ADDQ R13, R8
+	SUBQ R13, R14
+	ADDQ R13, R9
+	ADDQ R13, R10
+	ADDQ $8, R11
+	DECQ CX
+	JNZ fdct_lee_split_unscaled_outer
+fdct_lee_split_done:
+	VZEROUPPER
+	RET
+
+TEXT ·fdctLeeMergeF64AVX2(SB), NOSPLIT, $0-8
+	MOVQ args+0(FP), DI
+	MOVQ 0(DI), R8
+	MOVQ 8(DI), R9
+	MOVQ 16(DI), R10
+	MOVQ 24(DI), CX
+	MOVQ 32(DI), R12
+	CMPQ CX, $0
+	JLE fdct_lee_merge_done
+	MOVQ R12, R13
+	SHLQ $3, R13
+	LEAQ (R9)(R13*1), R14
+	DECQ CX
+	JZ fdct_lee_merge_last
+fdct_lee_merge_outer:
+	LEAQ (R10)(R13*1), R11
+	XORQ AX, AX
+fdct_lee_merge_inner:
+	VMOVUPD (R8)(AX*1), Y0
+	VMOVUPD (R9)(AX*1), Y1
+	VMOVUPD (R14)(AX*1), Y2
+	VADDPD Y2, Y1, Y1
+	VMOVUPD Y0, (R10)(AX*1)
+	VMOVUPD Y1, (R11)(AX*1)
+	ADDQ $32, AX
+	CMPQ AX, R13
+	JL fdct_lee_merge_inner
+	ADDQ R13, R8
+	ADDQ R13, R9
+	ADDQ R13, R14
+	LEAQ (R11)(R13*1), R10
+	DECQ CX
+	JNZ fdct_lee_merge_outer
+fdct_lee_merge_last:
+	LEAQ (R10)(R13*1), R11
+	XORQ AX, AX
+fdct_lee_merge_last_inner:
+	VMOVUPD (R8)(AX*1), Y0
+	VMOVUPD (R9)(AX*1), Y1
+	VMOVUPD Y0, (R10)(AX*1)
+	VMOVUPD Y1, (R11)(AX*1)
+	ADDQ $32, AX
+	CMPQ AX, R13
+	JL fdct_lee_merge_last_inner
+fdct_lee_merge_done:
 	VZEROUPPER
 	RET

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1544,4 +1544,51 @@ clut4d_neon_next:
 	SUBS $1, R8
 	BGT clut4d_neon_loop
 clut4d_neon_done:
+	RET
+
+DATA packRGB8ShuffleArm<>(SB)/4, $0x04020100
+DATA packRGB8ShuffleArm<>+4(SB)/4, $0x09080605
+DATA packRGB8ShuffleArm<>+8(SB)/4, $0x0e0d0c0a
+DATA packRGB8ShuffleArm<>+12(SB)/4, $0xffffffff
+GLOBL packRGB8ShuffleArm<>(SB), RODATA|NOPTR, $16
+
+TEXT ·packFloat32ToRGB8NEON(SB), NOSPLIT, $0-16
+	MOVD args+0(FP), R0
+	MOVD 0(R0), R1
+	MOVD 8(R0), R2
+	MOVD 16(R0), R3
+	MOVD 32(R0), R5
+	MOVD 40(R0), R6
+	MOVD $0, R8
+	AND $-4, R6, R9
+	CMP R9, R8
+	BGE packrgb8_neon_done
+	MOVD $·packFloatF64Consts(SB), R10
+	VLD1R (R10), [V16.D2]
+	ADD $8, R10, R11; VLD1R (R11), [V17.D2]
+	ADD $16, R10, R11; VLD1R (R11), [V18.D2]
+	ADD $32, R10, R11; VLD1R (R11), [V19.D2]
+	MOVD $packRGB8ShuffleArm<>(SB), R11
+	VLD1 (R11), [V27.B16]
+packrgb8_neon_loop:
+	PACK_F32X4_NEON(R1, V0)
+	PACK_F32X4_NEON(R2, V1)
+	PACK_F32X4_NEON(R3, V2)
+	VSHL $8, V1.S4, V1.S4
+	VORR V1.B16, V0.B16, V0.B16
+	VSHL $16, V2.S4, V2.S4
+	VORR V2.B16, V0.B16, V0.B16
+	VTBL V27.B16, [V0.B16], V0.B16
+	FMOVD F0, (R5)
+	VMOV V0.S[2], R14
+	MOVW R14, 8(R5)
+	ADD $16, R1
+	ADD $16, R2
+	ADD $16, R3
+	ADD $12, R5
+	ADD $4, R8
+	CMP R9, R8
+	BLT packrgb8_neon_loop
+packrgb8_neon_done:
+	MOVD R8, ret+8(FP)
 	RET

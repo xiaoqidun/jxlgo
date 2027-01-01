@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -40,6 +40,7 @@ var (
 	defaultQuantOnce      [17]sync.Once
 	defaultQuantCached    [17][3][]float64
 	defaultQuantCachedF32 [17][3][]float32
+	defaultInvQuantCached [17][3][]float64
 	defaultQuantErr       [17]error
 
 	vardctWorkPool   sync.Pool
@@ -96,6 +97,7 @@ type lfChannelCorr struct {
 // dequantMatrices 保存17种VarDCT变换类型的三通道反量化矩阵及原始8x8整数表
 type dequantMatrices struct {
 	mats    [17][3][]float64
+	invMats [17][3][]float64
 	matsF32 [17][3][]float32
 	rawMats [3][64]int32
 	hasRaw  bool
@@ -895,10 +897,15 @@ func getDefaultQuantMatrix(idx int) ([3][]float64, error) {
 		defaultQuantCached[idx] = m
 		for c := range 3 {
 			mf := make([]float32, len(m[c]))
+			mi := make([]float64, len(m[c]))
 			for i, v := range m[c] {
 				mf[i] = float32(v)
+				if v > 0 {
+					mi[i] = 1.0 / v
+				}
 			}
 			defaultQuantCachedF32[idx][c] = mf
+			defaultInvQuantCached[idx][c] = mi
 		}
 	})
 	if defaultQuantErr[idx] != nil {
@@ -2176,9 +2183,8 @@ func reconstructVarDCTPlanesROIPooled(ctx context.Context, vd *vardctFrameData, 
 		qmScale[2] = math.Pow(0.8, float64(int(fh.bQMScale)-2))
 	}
 	oim := hdr.opsinMatrix
-	biasLUT32, biasLUT64 := buildVarDCTBiasLUT(oim)
+	biasLUT32, _ := buildVarDCTBiasLUT(oim)
 	qbnF32 := float32(oim.QuantBiasNumerator)
-	qbnF64 := float64(oim.QuantBiasNumerator)
 	invColourFactor := 1.0 / float64(vd.corr.colourFactor)
 	rf := fh.restoration
 	err := runWorkers(ctx, workers, numGroups, func(_ context.Context, g int) error {
@@ -2241,7 +2247,7 @@ func reconstructVarDCTPlanesROIPooled(ctx context.Context, vd *vardctFrameData, 
 					}
 				}
 				mulBase := invGS / float64(meta.hfMul)
-				if dt == dct8x8 || dt == dct2x2 || dt == dct4x4 || dt == dct4x8 || dt == dct8x4 {
+				if !info.isLargeDCT || dt == dct8x8 {
 					var active [3]bool
 					var hasAC [3]bool
 					var yLastPos int
@@ -2513,143 +2519,6 @@ func reconstructVarDCTPlanesROIPooled(ctx context.Context, vd *vardctFrameData, 
 						copyBlockF32(planes[c], pw, ph, px0, py0, info.rows, info.cols, samples32)
 					}
 					continue
-				}
-				var dCoeffs [3][]float64
-				var yMaxX, yMaxY int
-				yHasAC := false
-				for c := range 3 {
-					chHS := vd.chanHShift[c]
-					chVS := vd.chanVShift[c]
-					if (bx&((1<<chHS)-1)) != 0 || (by&((1<<chVS)-1)) != 0 {
-						continue
-					}
-					gcx := gbx >> chHS
-					gcy := gby >> chVS
-					blkIdx := gcy*vd.lfBlocksW[c] + gcx
-					qArr := vd.blockCoeffs[c][blkIdx]
-					if cap(work.dcBuf[c]) < size {
-						work.dcBuf[c] = make([]float64, size)
-					}
-					dc := work.dcBuf[c][:size]
-					clear(dc)
-					if qArr != nil {
-						b := vd.blockBounds[c][blkIdx]
-						maxX := int(b & 0xff)
-						maxY := int(b >> 8)
-						if c == 1 {
-							yMaxX, yMaxY = maxX, maxY
-							yHasAC = true
-						}
-						dqMat := vd.dequant.matrix(info.quantIdx, c)
-						mulC := mulBase * qmScale[c]
-						lut := &biasLUT64[c]
-						cCols := info.coeffCols
-						for y := 0; y <= maxY; y++ {
-							rOff := y * cCols
-							xStart := 0
-							if y < cy {
-								xStart = cx
-							}
-							for x := xStart; x <= maxX; x++ {
-								pos := rOff + x
-								qv := qArr[pos]
-								if qv == 0 {
-									continue
-								}
-								var qf float64
-								if uint32(qv+64) <= 128 {
-									qf = lut[qv+64]
-								} else {
-									f := float64(qv)
-									qf = f - qbnF64/f
-								}
-								dc[pos] = qf * mulC * dqMat[pos]
-							}
-						}
-					}
-					dCoeffs[c] = dc
-				}
-				if !vd.anySub && yHasAC && dCoeffs[1] != nil && (dCoeffs[0] != nil || dCoeffs[2] != nil) {
-					cflX := dCoeffs[0] != nil
-					cflB := dCoeffs[2] != nil
-					cIdx := (gby/8)*vd.corrW + (gbx / 8)
-					kX := float64(vd.corr.baseCorrX) + float64(vd.xFromY[cIdx])*invColourFactor
-					kB := float64(vd.corr.baseCorrB) + float64(vd.bFromY[cIdx])*invColourFactor
-					dcY := dCoeffs[1]
-					dcX := dCoeffs[0]
-					dcB := dCoeffs[2]
-					cCols := info.coeffCols
-					for y := 0; y <= yMaxY; y++ {
-						rOff := y * cCols
-						xStart := 0
-						if y < cy {
-							xStart = cx
-						}
-						for x := xStart; x <= yMaxX; x++ {
-							pos := rOff + x
-							if yv := dcY[pos]; yv != 0 {
-								if cflX {
-									dcX[pos] += kX * yv
-								}
-								if cflB {
-									dcB[pos] += kB * yv
-								}
-							}
-						}
-					}
-				}
-				lfN := info.coveredX * info.coveredY
-				if cap(work.lfBuf) < lfN {
-					work.lfBuf = make([]float64, lfN)
-				}
-				lfBlk := work.lfBuf[:lfN]
-				if cap(work.sampBuf) < size {
-					work.sampBuf = make([]float64, size)
-				}
-				samples := work.sampBuf[:size]
-				if size > 64 && cap(work.dctScratch) < 2*size {
-					work.dctScratch = make([]float64, 2*size)
-				}
-				for c := range 3 {
-					if dCoeffs[c] == nil {
-						continue
-					}
-					chHS := vd.chanHShift[c]
-					chVS := vd.chanVShift[c]
-					gcx := gbx >> chHS
-					gcy := gby >> chVS
-					for dy := range info.coveredY {
-						for dx := range info.coveredX {
-							lfBlk[dy*info.coveredX+dx] = vd.lfPlanes[c][(gcy+dy)*vd.lfBlocksW[c]+(gcx+dx)]
-						}
-					}
-					computeLLF(lfBlk, dt, dCoeffs[c])
-					transformCoeffsToSamplesInto(dCoeffs[c], samples, dt, work.dctScratch)
-					pw, ph := ws[c], hs[c]
-					px0 := gcx*8 - oxCh[c]
-					py0 := gcy*8 - oyCh[c]
-					dst := planes[c]
-					for dy := range info.rows {
-						ty := py0 + dy
-						if ty < 0 {
-							continue
-						}
-						if ty >= ph {
-							break
-						}
-						dRow := dst[ty*pw:]
-						sRow := samples[dy*info.cols:]
-						for dx := range info.cols {
-							tx := px0 + dx
-							if tx < 0 {
-								continue
-							}
-							if tx >= pw {
-								break
-							}
-							dRow[tx] = float32(sRow[dx])
-						}
-					}
 				}
 			}
 		}
@@ -3076,4 +2945,27 @@ func (dm *dequantMatrices) matrixF32(idx, c int) []float32 {
 	}
 	_, _ = getDefaultQuantMatrix(idx)
 	return defaultQuantCachedF32[idx][c]
+}
+
+// invMatrix 按需返回指定变换类型编号与通道的反量化步长倒数矩阵，用于编码端无除法量化查表
+// 入参: idx 量化矩阵类型编号（0至16）, c 通道索引（0至2）
+// 返回: []float64 对应反量化步长倒数矩阵切片
+func (dm *dequantMatrices) invMatrix(idx, c int) []float64 {
+	if dm != nil {
+		if m := dm.invMats[idx][c]; m != nil {
+			return m
+		}
+		if src := dm.mats[idx][c]; src != nil {
+			inv := make([]float64, len(src))
+			for i, v := range src {
+				if v > 0 {
+					inv[i] = 1.0 / v
+				}
+			}
+			dm.invMats[idx][c] = inv
+			return inv
+		}
+	}
+	_, _ = getDefaultQuantMatrix(idx)
+	return defaultInvQuantCached[idx][c]
 }

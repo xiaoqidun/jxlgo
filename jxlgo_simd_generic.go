@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -339,4 +339,34 @@ func clut3DTetraF64SIMD(args *clut3DF64Args) {
 // 入参: args 四输入三或四输出通道指针、CLUT表指针、网格尺寸与步长参数结构体
 func clut4DF64SIMD(args *clut4DF64Args) {
 	clut4DF64Go(args)
+}
+
+// xybToSRGBFusedSIMD 回退至纯Go标量单趟XYB至sRGB转换实现
+// 入参: args 三通道切片指针、长度、偏置与已缩放Opsin逆矩阵参数结构体
+func xybToSRGBFusedSIMD(args *xybRowArgs) {
+	xybToSRGBFusedGo(args)
+}
+
+// packFloat32ToRGB8SIMD 回退至纯Go标量单精度三通道到24位RGB或BGR行打包实现
+// 入参: args 源三通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToRGB8SIMD(args *packFloat32RowArgs) {
+	packFloat32ToRGB8Go(args)
+}
+
+// fdctCol4F64SIMD 回退至纯Go标量双精度4行逐列正向DCT实现
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol4F64SIMD(args *fdctColF64Args) {
+	fdctCol4F64Go(args)
+}
+
+// fdctLeeSplitF64SIMD 回退至纯Go标量双精度Lee偶奇行分解实现
+// 入参: args 源矩阵、偶奇目标矩阵、余弦缩放表、半行数、列数与未归一化标志参数结构体
+func fdctLeeSplitF64SIMD(args *fdctLeeSplitF64Args) {
+	fdctLeeSplitF64Go(args)
+}
+
+// fdctLeeMergeF64SIMD 回退至纯Go标量双精度Lee偶奇行合并实现
+// 入参: args 偶奇输入矩阵、目标矩阵、半行数与列数参数结构体
+func fdctLeeMergeF64SIMD(args *fdctLeeMergeF64Args) {
+	fdctLeeMergeF64Go(args)
 }

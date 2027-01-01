@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -17,6 +17,14 @@ package jxlgo
 import (
 	"context"
 	"math"
+	"sync"
+)
+
+// splineTrig64Once、splineCos64与splineSin64保存样条64点单位圆三角查找表及懒初始化状态
+var (
+	splineTrig64Once sync.Once
+	splineCos64      [64]float64
+	splineSin64      [64]float64
 )
 
 // patchBlend 表示单个补丁通道组的混合模式、透明度通道索引与钳位标志
@@ -77,6 +85,46 @@ type refFrameBuffer struct {
 	widths        []int
 	heights       []int
 	planes        [][]float32
+}
+
+// patchChanPlan 保存补丁单个扩展通道在位置级预解析后的混合参数与平面索引
+type patchChanPlan struct {
+	mode   BlendMode
+	swap   bool
+	clamp  bool
+	premul bool
+	isA    bool
+	ac     int
+	ch     int
+	rch    int
+}
+
+// splineSplat 表示样条重采样点评估完成后的待绘制高斯核参数与裁剪包围盒
+type splineSplat struct {
+	x           float64
+	y           float64
+	vx          float64
+	vy          float64
+	vb          float64
+	invSigmaH   float64
+	offInvSigma float64
+	scale       float64
+	minX        int
+	maxX        int
+	minY        int
+	maxY        int
+}
+
+// noiseBandView 封装当前噪声行带与上下邻带缓冲，避免逐行闭包分配
+type noiseBandView struct {
+	cur    [3][]float32
+	prev   [3][]float32
+	next   [3][]float32
+	w      int
+	h      int
+	y0     int
+	nextY0 int
+	full   bool
 }
 
 // upsampleExtraChannelWithHeader 按帧级ecUpsampling与通道级dimShift合并后的总倍率对扩展通道执行单级或级联非分离卷积上采样
@@ -501,6 +549,238 @@ func blendSample(mode BlendMode, oldS, newS, oldA, newA float64, premul, isAlpha
 	}
 }
 
+// clamp01F32 将单精度浮点数钳位至[0,1]闭区间
+// 入参: v 待钳位单精度数值
+// 返回: float32 钳位后的单精度数值
+func clamp01F32(v float32) float32 {
+	if v > 0 {
+		if v < 1 {
+			return v
+		}
+		return 1
+	}
+	return 0
+}
+
+// blendSampleF32 按指定混合模式执行纯单精度背景与前景样本合成
+// 入参: mode 混合模式, oldS 背景样本值, newS 前景样本值, oldA 背景透明度, newA 前景透明度, premul 是否为预乘透明度, isAlphaChan 当前是否为对应透明度通道本身, clamp 是否钳位权重或乘数至[0,1]
+// 返回: float32 混合后的单精度样本值
+func blendSampleF32(mode BlendMode, oldS, newS, oldA, newA float32, premul, isAlphaChan, clamp bool) float32 {
+	if clamp {
+		if mode == BlendMul {
+			newS = clamp01F32(newS)
+		} else if mode == BlendBlend || mode == BlendMulAdd {
+			newA = clamp01F32(newA)
+		}
+	}
+	switch mode {
+	case BlendReplace:
+		return newS
+	case BlendAdd:
+		return oldS + newS
+	case BlendMul:
+		return oldS * newS
+	case BlendMulAdd:
+		if isAlphaChan {
+			return oldA
+		}
+		return oldS + newA*newS
+	case BlendBlend:
+		alpha := oldA + newA*(1.0-oldA)
+		if isAlphaChan {
+			return alpha
+		}
+		if premul {
+			return newS + oldS*(1.0-newA)
+		}
+		if alpha <= 0 {
+			return 0
+		}
+		return (newA*newS + oldA*oldS*(1.0-newA)) / alpha
+	default:
+		return newS
+	}
+}
+
+// renderPatchColorNoAlpha 按预解析模式对单个无Alpha依赖的颜色通道执行纯单精度分带并发混合
+// 入参: dst 目标通道平面, src 参考帧源通道平面, w 目标帧宽度, rbW 参考帧宽度, sx0 源起始横坐标, sy0 源起始纵坐标, dx0 目标起始横坐标, dy0 目标起始纵坐标, visW 可见宽度, visH 可见高度, mode 有效混合模式, swap 是否交换前景与背景, clamp 是否钳位
+func renderPatchColorNoAlpha(dst, src []float32, w, rbW, sx0, sy0, dx0, dy0, visW, visH int, mode BlendMode, swap, clamp bool) {
+	if mode == BlendReplace && swap {
+		return
+	}
+	parallelRows(visW, visH, func(ry0, ry1 int) {
+		switch mode {
+		case BlendReplace:
+			for iy := ry0; iy < ry1; iy++ {
+				sOff := (sy0+iy)*rbW + sx0
+				dOff := (dy0+iy)*w + dx0
+				copy(dst[dOff:dOff+visW], src[sOff:sOff+visW])
+			}
+		case BlendAdd:
+			for iy := ry0; iy < ry1; iy++ {
+				sRow := src[(sy0+iy)*rbW+sx0 : (sy0+iy)*rbW+sx0+visW]
+				dRow := dst[(dy0+iy)*w+dx0 : (dy0+iy)*w+dx0+visW]
+				for ix := range visW {
+					dRow[ix] += sRow[ix]
+				}
+			}
+		case BlendMul:
+			if !clamp {
+				for iy := ry0; iy < ry1; iy++ {
+					sRow := src[(sy0+iy)*rbW+sx0 : (sy0+iy)*rbW+sx0+visW]
+					dRow := dst[(dy0+iy)*w+dx0 : (dy0+iy)*w+dx0+visW]
+					for ix := range visW {
+						dRow[ix] *= sRow[ix]
+					}
+				}
+			} else if !swap {
+				for iy := ry0; iy < ry1; iy++ {
+					sRow := src[(sy0+iy)*rbW+sx0 : (sy0+iy)*rbW+sx0+visW]
+					dRow := dst[(dy0+iy)*w+dx0 : (dy0+iy)*w+dx0+visW]
+					for ix := range visW {
+						dRow[ix] *= clamp01F32(sRow[ix])
+					}
+				}
+			} else {
+				for iy := ry0; iy < ry1; iy++ {
+					sRow := src[(sy0+iy)*rbW+sx0 : (sy0+iy)*rbW+sx0+visW]
+					dRow := dst[(dy0+iy)*w+dx0 : (dy0+iy)*w+dx0+visW]
+					for ix := range visW {
+						dRow[ix] = clamp01F32(dRow[ix]) * sRow[ix]
+					}
+				}
+			}
+		default:
+			for iy := ry0; iy < ry1; iy++ {
+				sRow := src[(sy0+iy)*rbW+sx0 : (sy0+iy)*rbW+sx0+visW]
+				dRow := dst[(dy0+iy)*w+dx0 : (dy0+iy)*w+dx0+visW]
+				if swap {
+					for ix := range visW {
+						dRow[ix] = blendSampleF32(mode, sRow[ix], dRow[ix], 0, 0, false, false, clamp)
+					}
+				} else {
+					for ix := range visW {
+						dRow[ix] = blendSampleF32(mode, dRow[ix], sRow[ix], 0, 0, false, false, clamp)
+					}
+				}
+			}
+		}
+	})
+}
+
+// renderPatchColorWithAlpha 对仅涉及主颜色通道与单一Alpha通道的补丁执行纯单精度分带并发混合
+// 入参: planes 目标通道平面切片, rb 参考帧缓冲, numColor 主颜色通道数, refNumColor 参考帧主颜色通道数, w 目标帧宽度, sx0 源起始横坐标, sy0 源起始纵坐标, dx0 目标起始横坐标, dy0 目标起始纵坐标, visW 可见宽度, visH 可见高度, mode 有效混合模式（BlendBlend或BlendMulAdd）, swap 是否交换前景与背景, clamp 是否钳位Alpha, premul 是否预乘Alpha, ac Alpha扩展通道序号
+func renderPatchColorWithAlpha(planes [][]float32, rb *refFrameBuffer, numColor, refNumColor, w, sx0, sy0, dx0, dy0, visW, visH int, mode BlendMode, swap, clamp, premul bool, ac int) {
+	rbW := rb.width
+	dstACh := numColor + ac
+	srcACh := refNumColor + ac
+	hasDstA := dstACh < len(planes)
+	hasSrcA := srcACh < len(rb.planes)
+	var dstAPlane, srcAPlane []float32
+	if hasDstA {
+		dstAPlane = planes[dstACh]
+	}
+	if hasSrcA {
+		srcAPlane = rb.planes[srcACh]
+	}
+	updateAlpha := mode == BlendBlend && hasDstA
+	parallelRows(visW, visH, func(ry0, ry1 int) {
+		for iy := ry0; iy < ry1; iy++ {
+			sOff := (sy0+iy)*rbW + sx0
+			dOff := (dy0+iy)*w + dx0
+			for ix := range visW {
+				si := sOff + ix
+				di := dOff + ix
+				var oa, na float32
+				if hasDstA && hasSrcA && di < len(dstAPlane) && si < len(srcAPlane) {
+					oa = dstAPlane[di]
+					na = srcAPlane[si]
+				}
+				effOA, effNA := oa, na
+				if swap {
+					effOA, effNA = na, oa
+				}
+				if clamp {
+					effNA = clamp01F32(effNA)
+				}
+				if mode == BlendMulAdd {
+					for cc := range numColor {
+						srcC := cc
+						if srcC >= refNumColor {
+							srcC = 0
+						}
+						if srcC >= len(rb.planes) {
+							continue
+						}
+						os := planes[cc][di]
+						ns := rb.planes[srcC][si]
+						if swap {
+							planes[cc][di] = ns + effNA*os
+						} else {
+							planes[cc][di] = os + effNA*ns
+						}
+					}
+					continue
+				}
+				oneMinusNA := 1.0 - effNA
+				alpha := effOA + effNA*(1.0-effOA)
+				if premul {
+					for cc := range numColor {
+						srcC := cc
+						if srcC >= refNumColor {
+							srcC = 0
+						}
+						if srcC >= len(rb.planes) {
+							continue
+						}
+						os := planes[cc][di]
+						ns := rb.planes[srcC][si]
+						if swap {
+							planes[cc][di] = os + ns*oneMinusNA
+						} else {
+							planes[cc][di] = ns + os*oneMinusNA
+						}
+					}
+				} else if alpha <= 0 {
+					for cc := range numColor {
+						srcC := cc
+						if srcC >= refNumColor {
+							srcC = 0
+						}
+						if srcC >= len(rb.planes) {
+							continue
+						}
+						planes[cc][di] = 0
+					}
+				} else {
+					invAlpha := 1.0 / alpha
+					wOld := effOA * oneMinusNA * invAlpha
+					wNew := effNA * invAlpha
+					for cc := range numColor {
+						srcC := cc
+						if srcC >= refNumColor {
+							srcC = 0
+						}
+						if srcC >= len(rb.planes) {
+							continue
+						}
+						os := planes[cc][di]
+						ns := rb.planes[srcC][si]
+						if swap {
+							planes[cc][di] = wNew*os + wOld*ns
+						} else {
+							planes[cc][di] = wNew*ns + wOld*os
+						}
+					}
+				}
+				if updateAlpha && di < len(dstAPlane) {
+					dstAPlane[di] = alpha
+				}
+			}
+		}
+	})
+}
+
 // renderPatchesPadded 按包含VarDCT块填充边界的尺寸校验补丁矩形并将可见区域混合渲染到当前帧平面
 // 入参: planes 目标帧通道平面切片, numColor 当前阶段颜色通道数, w 目标帧有效宽度, h 目标帧有效高度, paddedW 允许校验的填充宽度, paddedH 允许校验的填充高度, patches 补丁条目列表, refs 四个参考帧缓冲槽位, hdr 码流头配置
 // 返回: error 越界或缺失参考帧错误
@@ -513,8 +793,7 @@ func renderPatchesPadded(planes [][]float32, numColor, w, h, paddedW, paddedH in
 			break
 		}
 	}
-	oldAlphas := make([]float64, numExtra)
-	newAlphas := make([]float64, numExtra)
+	var extraPlansBuf [8]patchChanPlan
 	for _, p := range patches {
 		rb := refs[p.ref]
 		if rb == nil {
@@ -534,6 +813,8 @@ func renderPatchesPadded(planes [][]float32, numColor, w, h, paddedW, paddedH in
 		if refNumColor <= 0 {
 			refNumColor = numColor
 		}
+		sx0i := int(sx0)
+		sy0i := int(sy0)
 		for _, pos := range p.positions {
 			dx0 := int64(pos.x)
 			dy0 := int64(pos.y)
@@ -542,106 +823,182 @@ func renderPatchesPadded(planes [][]float32, numColor, w, h, paddedW, paddedH in
 			}
 			visH := min(int(ph), max(0, h-int(dy0)))
 			visW := min(int(pw), max(0, w-int(dx0)))
-			for iy := range visH {
-				sOff := (int(sy0)+iy)*rb.width + int(sx0)
-				dOff := (int(dy0)+iy)*w + int(dx0)
-				for ix := range visW {
-					si := sOff + ix
-					di := dOff + ix
-					for e := range numExtra {
-						if numColor+e < len(planes) && refNumColor+e < len(rb.planes) && di < len(planes[numColor+e]) && si < len(rb.planes[refNumColor+e]) {
-							oldAlphas[e] = float64(planes[numColor+e][di])
-							newAlphas[e] = float64(rb.planes[refNumColor+e][si])
+			if visW <= 0 || visH <= 0 {
+				continue
+			}
+			dx0i := int(dx0)
+			dy0i := int(dy0)
+			extraPlans := extraPlansBuf[:0]
+			for cIdx := 1; cIdx <= numExtra; cIdx++ {
+				pb := pos.blending[cIdx]
+				if pb.mode == 0 {
+					continue
+				}
+				ch := numColor + cIdx - 1
+				rch := refNumColor + cIdx - 1
+				if ch >= len(planes) || rch >= len(rb.planes) {
+					continue
+				}
+				cMode, swap := patchBlendMode(pb.mode)
+				ac := int(pb.alphaChannel)
+				premul := false
+				if cMode == BlendBlend || cMode == BlendMulAdd {
+					if ac < numExtra {
+						premul = hdr.extraChannels[ac].AlphaAssociated
+					} else if !hasAlpha {
+						if cMode == BlendBlend {
+							cMode = BlendReplace
+							swap = false
 						} else {
-							oldAlphas[e] = 0
-							newAlphas[e] = 0
+							cMode = BlendAdd
+							swap = false
 						}
 					}
-					for cIdx := 1; cIdx <= numExtra; cIdx++ {
-						pb := pos.blending[cIdx]
-						if pb.mode == 0 {
+				}
+				isA := (cMode == BlendBlend || cMode == BlendMulAdd) && ac == cIdx-1
+				extraPlans = append(extraPlans, patchChanPlan{
+					mode:   cMode,
+					swap:   swap,
+					clamp:  pb.clamp,
+					premul: premul,
+					isA:    isA,
+					ac:     ac,
+					ch:     ch,
+					rch:    rch,
+				})
+			}
+			pb0 := pos.blending[0]
+			hasColor := pb0.mode != 0
+			var cMode0 BlendMode
+			var swap0, premul0 bool
+			ac0 := int(pb0.alphaChannel)
+			if hasColor {
+				cMode0, swap0 = patchBlendMode(pb0.mode)
+				if !hasAlpha {
+					if cMode0 == BlendBlend {
+						cMode0 = BlendReplace
+						swap0 = false
+					} else if cMode0 == BlendMulAdd {
+						cMode0 = BlendAdd
+						swap0 = false
+					}
+				} else if (cMode0 == BlendBlend || cMode0 == BlendMulAdd) && ac0 < numExtra {
+					premul0 = hdr.extraChannels[ac0].AlphaAssociated
+				}
+			}
+			if len(extraPlans) == 0 {
+				if !hasColor {
+					continue
+				}
+				if !hasAlpha || (cMode0 != BlendBlend && cMode0 != BlendMulAdd) {
+					for cc := range numColor {
+						srcC := cc
+						if srcC >= refNumColor {
+							srcC = 0
+						}
+						if srcC >= len(rb.planes) {
 							continue
 						}
-						cMode, swap := patchBlendMode(pb.mode)
-						var oa, na float64
-						var premul bool
-						if cMode == BlendBlend || cMode == BlendMulAdd {
-							ac := int(pb.alphaChannel)
-							if ac < numExtra {
-								oa = oldAlphas[ac]
-								na = newAlphas[ac]
-								premul = hdr.extraChannels[ac].AlphaAssociated
-							} else if !hasAlpha {
-								if cMode == BlendBlend {
-									cMode = BlendReplace
-									swap = false
+						renderPatchColorNoAlpha(planes[cc], rb.planes[srcC], w, rb.width, sx0i, sy0i, dx0i, dy0i, visW, visH, cMode0, swap0, pb0.clamp)
+					}
+					continue
+				}
+				if ac0 < numExtra {
+					renderPatchColorWithAlpha(planes, rb, numColor, refNumColor, w, sx0i, sy0i, dx0i, dy0i, visW, visH, cMode0, swap0, pb0.clamp, premul0, ac0)
+					continue
+				}
+			}
+			rbW := rb.width
+			needAlphaSnap := false
+			for _, ep := range extraPlans {
+				if ep.mode == BlendBlend || ep.mode == BlendMulAdd {
+					needAlphaSnap = true
+					break
+				}
+			}
+			if !needAlphaSnap && hasColor && hasAlpha && (cMode0 == BlendBlend || cMode0 == BlendMulAdd) {
+				needAlphaSnap = true
+			}
+			updateColorAlpha := hasColor && hasAlpha && cMode0 == BlendBlend && ac0 < numExtra && numColor+ac0 < len(planes)
+			parallelRows(visW, visH, func(ry0, ry1 int) {
+				var oldAStack, newAStack [16]float32
+				var oldAlphas, newAlphas []float32
+				if needAlphaSnap {
+					if numExtra <= len(oldAStack) {
+						oldAlphas = oldAStack[:numExtra]
+						newAlphas = newAStack[:numExtra]
+					} else {
+						oldAlphas = make([]float32, numExtra)
+						newAlphas = make([]float32, numExtra)
+					}
+				}
+				for iy := ry0; iy < ry1; iy++ {
+					sOff := (sy0i+iy)*rbW + sx0i
+					dOff := (dy0i+iy)*w + dx0i
+					for ix := range visW {
+						si := sOff + ix
+						di := dOff + ix
+						if needAlphaSnap {
+							for e := range numExtra {
+								if numColor+e < len(planes) && refNumColor+e < len(rb.planes) && di < len(planes[numColor+e]) && si < len(rb.planes[refNumColor+e]) {
+									oldAlphas[e] = planes[numColor+e][di]
+									newAlphas[e] = rb.planes[refNumColor+e][si]
 								} else {
-									cMode = BlendAdd
-									swap = false
+									oldAlphas[e] = 0
+									newAlphas[e] = 0
 								}
 							}
 						}
-						ch := numColor + cIdx - 1
-						rch := refNumColor + cIdx - 1
-						if ch >= len(planes) || rch >= len(rb.planes) || di >= len(planes[ch]) || si >= len(rb.planes[rch]) {
-							continue
-						}
-						os := float64(planes[ch][di])
-						ns := float64(rb.planes[rch][si])
-						isA := (cMode == BlendBlend || cMode == BlendMulAdd) && int(pb.alphaChannel) == cIdx-1
-						if swap {
-							planes[ch][di] = float32(blendSample(cMode, ns, os, na, oa, premul, isA, pb.clamp))
-						} else {
-							planes[ch][di] = float32(blendSample(cMode, os, ns, oa, na, premul, isA, pb.clamp))
-						}
-					}
-					pb0 := pos.blending[0]
-					if pb0.mode != 0 {
-						cMode, swap := patchBlendMode(pb0.mode)
-						var oa, na float64
-						var premul bool
-						ac := int(pb0.alphaChannel)
-						if !hasAlpha {
-							if cMode == BlendBlend {
-								cMode = BlendReplace
-								swap = false
-							} else if cMode == BlendMulAdd {
-								cMode = BlendAdd
-								swap = false
-							}
-						} else if cMode == BlendBlend || cMode == BlendMulAdd {
-							if ac < numExtra {
-								oa = oldAlphas[ac]
-								na = newAlphas[ac]
-								premul = hdr.extraChannels[ac].AlphaAssociated
-							}
-						}
-						for cc := range numColor {
-							srcC := cc
-							if srcC >= refNumColor {
-								srcC = 0
-							}
-							if srcC >= len(rb.planes) {
+						for _, ep := range extraPlans {
+							if di >= len(planes[ep.ch]) || si >= len(rb.planes[ep.rch]) {
 								continue
 							}
-							os := float64(planes[cc][di])
-							ns := float64(rb.planes[srcC][si])
-							if swap {
-								planes[cc][di] = float32(blendSample(cMode, ns, os, na, oa, premul, false, pb0.clamp))
+							var oa, na float32
+							if (ep.mode == BlendBlend || ep.mode == BlendMulAdd) && ep.ac < numExtra {
+								oa = oldAlphas[ep.ac]
+								na = newAlphas[ep.ac]
+							}
+							os := planes[ep.ch][di]
+							ns := rb.planes[ep.rch][si]
+							if ep.swap {
+								planes[ep.ch][di] = blendSampleF32(ep.mode, ns, os, na, oa, ep.premul, ep.isA, ep.clamp)
 							} else {
-								planes[cc][di] = float32(blendSample(cMode, os, ns, oa, na, premul, false, pb0.clamp))
+								planes[ep.ch][di] = blendSampleF32(ep.mode, os, ns, oa, na, ep.premul, ep.isA, ep.clamp)
 							}
 						}
-						if hasAlpha && cMode == BlendBlend && ac < numExtra && numColor+ac < len(planes) && di < len(planes[numColor+ac]) {
-							if swap {
-								planes[numColor+ac][di] = float32(blendSample(BlendBlend, na, oa, na, oa, premul, true, pb0.clamp))
-							} else {
-								planes[numColor+ac][di] = float32(blendSample(BlendBlend, oa, na, oa, na, premul, true, pb0.clamp))
+						if hasColor {
+							var oa, na float32
+							if hasAlpha && (cMode0 == BlendBlend || cMode0 == BlendMulAdd) && ac0 < numExtra {
+								oa = oldAlphas[ac0]
+								na = newAlphas[ac0]
+							}
+							for cc := range numColor {
+								srcC := cc
+								if srcC >= refNumColor {
+									srcC = 0
+								}
+								if srcC >= len(rb.planes) {
+									continue
+								}
+								os := planes[cc][di]
+								ns := rb.planes[srcC][si]
+								if swap0 {
+									planes[cc][di] = blendSampleF32(cMode0, ns, os, na, oa, premul0, false, pb0.clamp)
+								} else {
+									planes[cc][di] = blendSampleF32(cMode0, os, ns, oa, na, premul0, false, pb0.clamp)
+								}
+							}
+							if updateColorAlpha && di < len(planes[numColor+ac0]) {
+								if swap0 {
+									planes[numColor+ac0][di] = blendSampleF32(BlendBlend, na, oa, na, oa, premul0, true, pb0.clamp)
+								} else {
+									planes[numColor+ac0][di] = blendSampleF32(BlendBlend, oa, na, oa, na, premul0, true, pb0.clamp)
+								}
 							}
 						}
 					}
 				}
-			}
+			})
 		}
 	}
 	return nil
@@ -826,16 +1183,138 @@ func dequantizeSplines(sd *splinesData, baseCorrX, baseCorrB float64) {
 	}
 }
 
-// continuousIDCT32 在连续位置t处计算32点一维逆离散余弦变换值
-// 入参: dct 32点DCT系数数组, t 连续插值参数
-// 返回: float64 逆变换采样值
-func continuousIDCT32(dct [32]float64, t float64) float64 {
-	sum := dct[0]
-	const piOver32 = math.Pi / 32.0
-	for k := 1; k < 32; k++ {
-		sum += math.Sqrt2 * dct[k] * math.Cos(float64(k)*piOver32*(t+0.5))
+// initSplineTrig64 懒初始化样条32点连续IDCT使用的精确对称64点单位圆三角查找表
+func initSplineTrig64() {
+	splineTrig64Once.Do(func() {
+		for i := range 16 {
+			ang := (math.Pi / 32.0) * float64(i)
+			s, c := math.Sincos(ang)
+			splineCos64[i] = c
+			splineSin64[i] = s
+			splineCos64[16+i] = -s
+			splineSin64[16+i] = c
+			splineCos64[32+i] = -c
+			splineSin64[32+i] = -s
+			splineCos64[48+i] = s
+			splineSin64[48+i] = -c
+		}
+	})
+}
+
+// continuousIDCT32x4 以单次小角三角调用、64点精确对称单位圆锚表与定期单位圆校正递推同时计算样条四通道32点连续IDCT值（误差低于1e-15）
+// 入参: sp 样条反量化系数条目指针, t 连续插值参数, isGray 是否仅计算单通道颜色
+// 返回: float64 宽度sigma, float64 X通道值, float64 Y通道值, float64 B通道值
+func continuousIDCT32x4(sp *splineEntry, t float64, isGray bool) (sigma, vx, vy, vb float64) {
+	initSplineTrig64()
+	u := t + 0.5
+	m := int(math.Round(u))
+	alpha := (math.Pi / 32.0) * (u - float64(m))
+	s1, c1 := math.Sincos(alpha)
+	oneMinusC := (s1 * s1) / (1.0 + c1)
+	ck, sk := 1.0, 0.0
+	dS := &sp.dctSigma
+	dX := &sp.dctX
+	var acS, acX, acY, acB float64
+	if isGray {
+		idx := 0
+		for k := 1; k < 32; k++ {
+			nc := ck - (oneMinusC*ck + s1*sk)
+			ns := sk + (s1*ck - oneMinusC*sk)
+			if k&7 == 0 {
+				inv := 1.5 - 0.5*(nc*nc+ns*ns)
+				nc *= inv
+				ns *= inv
+			}
+			ck, sk = nc, ns
+			idx = (idx + m) & 63
+			cosK := splineCos64[idx]*ck - splineSin64[idx]*sk
+			acS += dS[k] * cosK
+			acX += dX[k] * cosK
+		}
+		return dS[0] + math.Sqrt2*acS, dX[0] + math.Sqrt2*acX, 0, 0
 	}
-	return sum
+	dY := &sp.dctY
+	dB := &sp.dctB
+	idx := 0
+	for k := 1; k < 32; k++ {
+		nc := ck - (oneMinusC*ck + s1*sk)
+		ns := sk + (s1*ck - oneMinusC*sk)
+		if k&7 == 0 {
+			inv := 1.5 - 0.5*(nc*nc+ns*ns)
+			nc *= inv
+			ns *= inv
+		}
+		ck, sk = nc, ns
+		idx = (idx + m) & 63
+		cosK := splineCos64[idx]*ck - splineSin64[idx]*sk
+		acS += dS[k] * cosK
+		acX += dX[k] * cosK
+		acY += dY[k] * cosK
+		acB += dB[k] * cosK
+	}
+	return dS[0] + math.Sqrt2*acS, dX[0] + math.Sqrt2*acX, dY[0] + math.Sqrt2*acY, dB[0] + math.Sqrt2*acB
+}
+
+// flushSplineSplats 按非重叠行带并发将一批样条高斯核有序叠加到目标平面
+// 入参: planes 目标XYB通道平面切片, w 平面宽度, h 平面高度, isGray 是否为单通道灰度, splats 待绘制的样条核批次
+func flushSplineSplats(planes [][]float32, w, h int, isGray bool, splats []splineSplat) {
+	if len(splats) == 0 {
+		return
+	}
+	p0 := planes[0]
+	var p1, p2 []float32
+	if !isGray {
+		p1 = planes[1]
+		p2 = planes[2]
+	}
+	parallelRows(w, h, func(y0, y1 int) {
+		if isGray {
+			for i := range splats {
+				s := &splats[i]
+				if s.maxY < y0 || s.minY >= y1 {
+					continue
+				}
+				ys := max(s.minY, y0)
+				ye := min(s.maxY, y1-1)
+				for y := ys; y <= ye; y++ {
+					dy := float64(y) - s.y
+					dy2 := dy * dy
+					rowOff := y * w
+					for x := s.minX; x <= s.maxX; x++ {
+						dx := float64(x) - s.x
+						dInv := math.Sqrt(dx*dx+dy2) * s.invSigmaH
+						f := math.Erf(dInv+s.offInvSigma) - math.Erf(dInv-s.offInvSigma)
+						wgt := s.scale * f * f
+						p0[rowOff+x] += float32(s.vx * wgt)
+					}
+				}
+			}
+			return
+		}
+		for i := range splats {
+			s := &splats[i]
+			if s.maxY < y0 || s.minY >= y1 {
+				continue
+			}
+			ys := max(s.minY, y0)
+			ye := min(s.maxY, y1-1)
+			for y := ys; y <= ye; y++ {
+				dy := float64(y) - s.y
+				dy2 := dy * dy
+				rowOff := y * w
+				for x := s.minX; x <= s.maxX; x++ {
+					dx := float64(x) - s.x
+					dInv := math.Sqrt(dx*dx+dy2) * s.invSigmaH
+					f := math.Erf(dInv+s.offInvSigma) - math.Erf(dInv-s.offInvSigma)
+					wgt := s.scale * f * f
+					idx := rowOff + x
+					p0[idx] += float32(s.vx * wgt)
+					p1[idx] += float32(s.vy * wgt)
+					p2[idx] += float32(s.vb * wgt)
+				}
+			}
+		}
+	})
 }
 
 // renderSplines 通过向心Catmull-Rom细分、弧长重采样与高斯误差函数核将样条叠加渲染到XYB平面
@@ -847,20 +1326,35 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 		y   float64
 		len float64
 	}
+	const splineFlushBatch = 8192
 	sqrtOneEighth := math.Sqrt(0.125)
 	areaBudget := max(int64(w)*int64(h)*1024, int64(1<<26))
 	var areaUsed int64
-	for _, sp := range sd.splines {
+	isGray := len(planes) == 1
+	maxSamples := min(1<<22, max(w+h, 1024)*256)
+	var ext [][2]float64
+	var upsampled [][2]float64
+	var samples []arcSample
+	var splats []splineSplat
+	for si := range sd.splines {
+		sp := &sd.splines[si]
 		pts := sp.points
 		if len(pts) < 2 {
 			continue
 		}
-		ext := make([][2]float64, 0, len(pts)+2)
+		ext = ext[:0]
+		if cap(ext) < len(pts)+2 {
+			ext = make([][2]float64, 0, len(pts)+2)
+		}
 		ext = append(ext, [2]float64{2*pts[0][0] - pts[1][0], 2*pts[0][1] - pts[1][1]})
 		ext = append(ext, pts...)
 		n := len(pts)
 		ext = append(ext, [2]float64{2*pts[n-1][0] - pts[n-2][0], 2*pts[n-1][1] - pts[n-2][1]})
-		var upsampled [][2]float64
+		needUp := (len(ext)-3)*16 + 1
+		upsampled = upsampled[:0]
+		if cap(upsampled) < needUp {
+			upsampled = make([][2]float64, 0, needUp)
+		}
 		for i := 0; i < len(ext)-3; i++ {
 			p := ext[i : i+4]
 			upsampled = append(upsampled, p[1])
@@ -868,10 +1362,10 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 			for k := 1; k < 4; k++ {
 				dx := p[k][0] - p[k-1][0]
 				dy := p[k][1] - p[k-1][1]
-				t[k] = t[k-1] + math.Pow(dx*dx+dy*dy, 0.25)
+				t[k] = t[k-1] + math.Sqrt(math.Sqrt(dx*dx+dy*dy))
 			}
 			for step := 1; step < 16; step++ {
-				knot := t[1] + (float64(step)/16.0)*(t[2]-t[1])
+				knot := t[1] + (float64(step)*(1.0/16.0))*(t[2]-t[1])
 				var a [3][2]float64
 				for k := range 3 {
 					denom := t[k+1] - t[k]
@@ -904,8 +1398,7 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 			}
 		}
 		upsampled = append(upsampled, pts[len(pts)-1])
-		var samples []arcSample
-		maxSamples := min(1<<22, max(w+h, 1024)*256)
+		samples = samples[:0]
 		cur := upsampled[0]
 		next := 0
 		samples = append(samples, arcSample{x: cur[0], y: cur[1], len: 1.0})
@@ -942,24 +1435,19 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 		if !(totalArc > 0) {
 			continue
 		}
-		isGray := len(planes) == 1
+		invTotalArc := 1.0 / totalArc
 		for i, smp := range samples {
 			if math.IsNaN(smp.x) || math.IsNaN(smp.y) || math.IsInf(smp.x, 0) || math.IsInf(smp.y, 0) {
 				continue
 			}
-			afs := min(1.0, float64(i)/totalArc)
-			tVal := 31.0 * afs
-			sigma := continuousIDCT32(sp.dctSigma, tVal)
+			afs := min(1.0, float64(i)*invTotalArc)
+			sigma, vx, vy, vb := continuousIDCT32x4(sp, 31.0*afs, isGray)
 			absSigma := math.Abs(sigma)
 			if absSigma < 1e-6 || math.IsNaN(absSigma) || math.IsInf(absSigma, 0) {
 				continue
 			}
-			vx := continuousIDCT32(sp.dctX, tVal)
-			var vy, vb float64
 			maxMag := math.Abs(vx)
 			if !isGray {
-				vy = continuousIDCT32(sp.dctY, tVal)
-				vb = continuousIDCT32(sp.dctB, tVal)
 				maxMag = max(maxMag, max(math.Abs(vy), math.Abs(vb)))
 			}
 			if maxMag*smp.len*absSigma < 1e-7 {
@@ -983,24 +1471,27 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 				return formatErr("splines", "spline rendered area exceeds limit")
 			}
 			invSigma := 1.0 / sigma
-			scale := smp.len * sigma * 0.25
-			for y := minY; y <= maxY; y++ {
-				dy := float64(y) - smp.y
-				rowOff := y * w
-				for x := minX; x <= maxX; x++ {
-					dx := float64(x) - smp.x
-					d := math.Hypot(dx, dy)
-					f := math.Erf((d*0.5+sqrtOneEighth)*invSigma) - math.Erf((d*0.5-sqrtOneEighth)*invSigma)
-					wgt := scale * f * f
-					planes[0][rowOff+x] += float32(vx * wgt)
-					if !isGray {
-						planes[1][rowOff+x] += float32(vy * wgt)
-						planes[2][rowOff+x] += float32(vb * wgt)
-					}
-				}
+			splats = append(splats, splineSplat{
+				x:           smp.x,
+				y:           smp.y,
+				vx:          vx,
+				vy:          vy,
+				vb:          vb,
+				invSigmaH:   0.5 * invSigma,
+				offInvSigma: sqrtOneEighth * invSigma,
+				scale:       smp.len * sigma * 0.25,
+				minX:        minX,
+				maxX:        maxX,
+				minY:        minY,
+				maxY:        maxY,
+			})
+			if len(splats) >= splineFlushBatch {
+				flushSplineSplats(planes, w, h, isGray, splats)
+				splats = splats[:0]
 			}
 		}
 	}
+	flushSplineSplats(planes, w, h, isGray, splats)
 	return nil
 }
 
@@ -1280,6 +1771,216 @@ func splitMix64(z uint64) uint64 {
 	return z ^ (z >> 31)
 }
 
+// lookupNoiseLUTF32 按已钳位8点噪声查找表对单精度亮度索引执行线性插值
+// 入参: lut 已钳位至[0,1]的8点查找表, diff 相邻表项差分数组, inV 亮度索引值
+// 返回: float32 插值后的噪声调幅系数
+func lookupNoiseLUTF32(lut *[8]float32, diff *[7]float32, inV float32) float32 {
+	if !(inV > 0) {
+		return lut[0]
+	}
+	if inV >= 7.0 {
+		return lut[7]
+	}
+	idx := int(inV)
+	return lut[idx] + (inV-float32(idx))*diff[idx]
+}
+
+// applyNoiseBandRows 使用可分离5x5盒式高通滤波与纯单精度向量循环并发将噪声行带叠加到目标平面
+// 入参: planes 目标通道平面切片, view 噪声行带视图, gh 当前行带高度, lut 已钳位8点查找表, diff 查找表相邻差分, isGray 是否单通道灰度, baseCorrX Y到X相关系数, baseCorrB Y到B相关系数
+func applyNoiseBandRows(planes [][]float32, view *noiseBandView, gh int, lut *[8]float32, diff *[7]float32, isGray bool, baseCorrX, baseCorrB float32) {
+	w := view.w
+	h := view.h
+	y0 := view.y0
+	const (
+		c1      float32 = 1.0 / 128.0
+		c2      float32 = 127.0 / 128.0
+		kBox    float32 = 0.16
+		kCenter float32 = 4.0
+		kGain   float32 = 0.22
+	)
+	sgGray := lut[0]
+	p0 := planes[0]
+	var p1, p2 []float32
+	if !isGray {
+		p1 = planes[1]
+		p2 = planes[2]
+	}
+	parallelRows(w, gh, func(ry0, ry1 int) {
+		vsBuf := getFilterBuf(3 * w)
+		defer putFilterBuf(vsBuf)
+		vs0 := vsBuf.data[0:w]
+		vs1 := vsBuf.data[w : 2*w]
+		vs2 := vsBuf.data[2*w : 3*w]
+		for ry := ry0; ry < ry1; ry++ {
+			y := y0 + ry
+			my0 := mirrorCoord(y-2, h)
+			my1 := mirrorCoord(y-1, h)
+			my2 := y
+			my3 := mirrorCoord(y+1, h)
+			my4 := mirrorCoord(y+2, h)
+			r00, r01, r02, r03, r04 := view.rowSlice(0, my0), view.rowSlice(0, my1), view.rowSlice(0, my2), view.rowSlice(0, my3), view.rowSlice(0, my4)
+			r10, r11, r12, r13, r14 := view.rowSlice(1, my0), view.rowSlice(1, my1), view.rowSlice(1, my2), view.rowSlice(1, my3), view.rowSlice(1, my4)
+			r20, r21, r22, r23, r24 := view.rowSlice(2, my0), view.rowSlice(2, my1), view.rowSlice(2, my2), view.rowSlice(2, my3), view.rowSlice(2, my4)
+			_ = vs0[w-1]
+			_ = vs1[w-1]
+			_ = vs2[w-1]
+			for x := range w {
+				vs0[x] = r00[x] + r01[x] + r02[x] + r03[x] + r04[x]
+				vs1[x] = r10[x] + r11[x] + r12[x] + r13[x] + r14[x]
+				vs2[x] = r20[x] + r21[x] + r22[x] + r23[x] + r24[x]
+			}
+			rowOff := y * w
+			inStart := min(2, w)
+			inEnd := max(inStart, w-2)
+			if isGray {
+				for x := range inStart {
+					x0, x1, x3, x4 := mirrorCoord(x-2, w), mirrorCoord(x-1, w), mirrorCoord(x+1, w), mirrorCoord(x+2, w)
+					f0 := (kBox*(vs0[x0]+vs0[x1]+vs0[x]+vs0[x3]+vs0[x4]) - kCenter*r02[x]) * kGain
+					f1 := (kBox*(vs1[x0]+vs1[x1]+vs1[x]+vs1[x3]+vs1[x4]) - kCenter*r12[x]) * kGain
+					f2 := (kBox*(vs2[x0]+vs2[x1]+vs2[x]+vs2[x3]+vs2[x4]) - kCenter*r22[x]) * kGain
+					idx := rowOff + x
+					sr := lookupNoiseLUTF32(lut, diff, p0[idx]*6.0)
+					nr := (c1*f0 + c2*f2) * sr
+					ng := (c1*f1 + c2*f2) * sgGray
+					p0[idx] += baseCorrX*(nr+ng) + nr - ng
+				}
+				for x := inStart; x < inEnd; x++ {
+					f0 := (kBox*(vs0[x-2]+vs0[x-1]+vs0[x]+vs0[x+1]+vs0[x+2]) - kCenter*r02[x]) * kGain
+					f1 := (kBox*(vs1[x-2]+vs1[x-1]+vs1[x]+vs1[x+1]+vs1[x+2]) - kCenter*r12[x]) * kGain
+					f2 := (kBox*(vs2[x-2]+vs2[x-1]+vs2[x]+vs2[x+1]+vs2[x+2]) - kCenter*r22[x]) * kGain
+					idx := rowOff + x
+					sr := lookupNoiseLUTF32(lut, diff, p0[idx]*6.0)
+					nr := (c1*f0 + c2*f2) * sr
+					ng := (c1*f1 + c2*f2) * sgGray
+					p0[idx] += baseCorrX*(nr+ng) + nr - ng
+				}
+				for x := inEnd; x < w; x++ {
+					x0, x1, x3, x4 := mirrorCoord(x-2, w), mirrorCoord(x-1, w), mirrorCoord(x+1, w), mirrorCoord(x+2, w)
+					f0 := (kBox*(vs0[x0]+vs0[x1]+vs0[x]+vs0[x3]+vs0[x4]) - kCenter*r02[x]) * kGain
+					f1 := (kBox*(vs1[x0]+vs1[x1]+vs1[x]+vs1[x3]+vs1[x4]) - kCenter*r12[x]) * kGain
+					f2 := (kBox*(vs2[x0]+vs2[x1]+vs2[x]+vs2[x3]+vs2[x4]) - kCenter*r22[x]) * kGain
+					idx := rowOff + x
+					sr := lookupNoiseLUTF32(lut, diff, p0[idx]*6.0)
+					nr := (c1*f0 + c2*f2) * sr
+					ng := (c1*f1 + c2*f2) * sgGray
+					p0[idx] += baseCorrX*(nr+ng) + nr - ng
+				}
+				continue
+			}
+			for x := range inStart {
+				x0, x1, x3, x4 := mirrorCoord(x-2, w), mirrorCoord(x-1, w), mirrorCoord(x+1, w), mirrorCoord(x+2, w)
+				f0 := (kBox*(vs0[x0]+vs0[x1]+vs0[x]+vs0[x3]+vs0[x4]) - kCenter*r02[x]) * kGain
+				f1 := (kBox*(vs1[x0]+vs1[x1]+vs1[x]+vs1[x3]+vs1[x4]) - kCenter*r12[x]) * kGain
+				f2 := (kBox*(vs2[x0]+vs2[x1]+vs2[x]+vs2[x3]+vs2[x4]) - kCenter*r22[x]) * kGain
+				idx := rowOff + x
+				xv := p0[idx]
+				yv := p1[idx]
+				sr := lookupNoiseLUTF32(lut, diff, (yv+xv)*3.0)
+				sg := lookupNoiseLUTF32(lut, diff, (yv-xv)*3.0)
+				nr := (c1*f0 + c2*f2) * sr
+				ng := (c1*f1 + c2*f2) * sg
+				sumRG := nr + ng
+				p0[idx] = xv + baseCorrX*sumRG + nr - ng
+				p1[idx] = yv + sumRG
+				p2[idx] += baseCorrB * sumRG
+			}
+			for x := inStart; x < inEnd; x++ {
+				f0 := (kBox*(vs0[x-2]+vs0[x-1]+vs0[x]+vs0[x+1]+vs0[x+2]) - kCenter*r02[x]) * kGain
+				f1 := (kBox*(vs1[x-2]+vs1[x-1]+vs1[x]+vs1[x+1]+vs1[x+2]) - kCenter*r12[x]) * kGain
+				f2 := (kBox*(vs2[x-2]+vs2[x-1]+vs2[x]+vs2[x+1]+vs2[x+2]) - kCenter*r22[x]) * kGain
+				idx := rowOff + x
+				xv := p0[idx]
+				yv := p1[idx]
+				sr := lookupNoiseLUTF32(lut, diff, (yv+xv)*3.0)
+				sg := lookupNoiseLUTF32(lut, diff, (yv-xv)*3.0)
+				nr := (c1*f0 + c2*f2) * sr
+				ng := (c1*f1 + c2*f2) * sg
+				sumRG := nr + ng
+				p0[idx] = xv + baseCorrX*sumRG + nr - ng
+				p1[idx] = yv + sumRG
+				p2[idx] += baseCorrB * sumRG
+			}
+			for x := inEnd; x < w; x++ {
+				x0, x1, x3, x4 := mirrorCoord(x-2, w), mirrorCoord(x-1, w), mirrorCoord(x+1, w), mirrorCoord(x+2, w)
+				f0 := (kBox*(vs0[x0]+vs0[x1]+vs0[x]+vs0[x3]+vs0[x4]) - kCenter*r02[x]) * kGain
+				f1 := (kBox*(vs1[x0]+vs1[x1]+vs1[x]+vs1[x3]+vs1[x4]) - kCenter*r12[x]) * kGain
+				f2 := (kBox*(vs2[x0]+vs2[x1]+vs2[x]+vs2[x3]+vs2[x4]) - kCenter*r22[x]) * kGain
+				idx := rowOff + x
+				xv := p0[idx]
+				yv := p1[idx]
+				sr := lookupNoiseLUTF32(lut, diff, (yv+xv)*3.0)
+				sg := lookupNoiseLUTF32(lut, diff, (yv-xv)*3.0)
+				nr := (c1*f0 + c2*f2) * sr
+				ng := (c1*f1 + c2*f2) * sg
+				sumRG := nr + ng
+				p0[idx] = xv + baseCorrX*sumRG + nr - ng
+				p1[idx] = yv + sumRG
+				p2[idx] += baseCorrB * sumRG
+			}
+		}
+	})
+}
+
+// genNoiseBand 按帧分组横块并行生成单条行带的三通道Xorshift128+原始噪声平面
+// 入参: w 平面宽度, groupDim 帧分组边长像素数, seed0 帧序号种子, y0 行带起始纵坐标, gh 行带高度, dst 三通道输出缓冲
+func genNoiseBand(w, groupDim int, seed0 uint64, y0, gh int, dst [3][]float32) {
+	numGX := (w + groupDim - 1) / groupDim
+	fillGroup := func(gx int) {
+		x0 := gx * groupDim
+		gw := min(groupDim, w-x0)
+		seed1 := (uint64(x0) << 32) | uint64(y0)
+		var s0, s1 [8]uint64
+		s0[0] = splitMix64(seed0 + 0x9E3779B97F4A7C15)
+		s1[0] = splitMix64(seed1 + 0x9E3779B97F4A7C15)
+		for i := 1; i < 8; i++ {
+			s0[i] = splitMix64(s0[i-1])
+			s1[i] = splitMix64(s1[i-1])
+		}
+		for c := range 3 {
+			dc := dst[c]
+			for ry := range gh {
+				rowOff := ry*w + x0
+				for rx := 0; rx < gw; rx += 16 {
+					var batch [8]uint64
+					for i := range 8 {
+						s1v := s0[i]
+						s0v := s1[i]
+						batch[i] = s1v + s0v
+						s0[i] = s0v
+						s1v ^= s1v << 23
+						s1[i] = s1v ^ s0v ^ (s1v >> 18) ^ (s0v >> 5)
+					}
+					rem := min(16, gw-rx)
+					for j := range rem {
+						var b32 uint32
+						if j&1 == 0 {
+							b32 = uint32(batch[j>>1])
+						} else {
+							b32 = uint32(batch[j>>1] >> 32)
+						}
+						dc[rowOff+rx+j] = math.Float32frombits((b32 >> 9) | 0x3F800000)
+					}
+				}
+			}
+		}
+	}
+	nw := normalizeWorkers(0)
+	if numGX <= 1 || nw <= 1 || w*gh < 32768 {
+		for gx := range numGX {
+			fillGroup(gx)
+		}
+		return
+	}
+	if nw > numGX {
+		nw = numGX
+	}
+	runWorkerSlots(nw, func(slot int) {
+		for gx := slot; gx < numGX; gx += nw {
+			fillGroup(gx)
+		}
+	})
+}
+
 // renderNoise 按帧分组行带流式生成Xorshift128+伪随机噪声并经5x5高通滤波与亮度查找表调幅后叠加到单通道或三通道平面
 // 入参: planes 目标通道平面切片（长度1或至少3）, w 平面宽度, h 平面高度, groupDim 帧分组边长像素数, np 噪声参数, visFrameIdx 可见帧序号, invisFrameIdx 不可见帧序号, baseCorrX Y到X通道基础相关系数, baseCorrB Y到B通道基础相关系数
 func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFrameIdx, invisFrameIdx uint64, baseCorrX, baseCorrB float64) {
@@ -1300,157 +2001,77 @@ func renderNoise(planes [][]float32, w, h, groupDim int, np noiseParams, visFram
 		groupDim = 256
 	}
 	seed0 := (visFrameIdx << 32) | invisFrameIdx
-	genBand := func(y0, gh int, dst [3][]float32) {
-		for x0 := 0; x0 < w; x0 += groupDim {
-			gw := min(groupDim, w-x0)
-			seed1 := (uint64(x0) << 32) | uint64(y0)
-			var s0, s1 [8]uint64
-			s0[0] = splitMix64(seed0 + 0x9E3779B97F4A7C15)
-			s1[0] = splitMix64(seed1 + 0x9E3779B97F4A7C15)
-			for i := 1; i < 8; i++ {
-				s0[i] = splitMix64(s0[i-1])
-				s1[i] = splitMix64(s1[i-1])
-			}
-			for c := range 3 {
-				dc := dst[c]
-				for ry := range gh {
-					rowOff := ry*w + x0
-					for rx := 0; rx < gw; rx += 16 {
-						var batch [8]uint64
-						for i := range 8 {
-							s1v := s0[i]
-							s0v := s1[i]
-							batch[i] = s1v + s0v
-							s0[i] = s0v
-							s1v ^= s1v << 23
-							s1[i] = s1v ^ s0v ^ (s1v >> 18) ^ (s0v >> 5)
-						}
-						rem := min(16, gw-rx)
-						for j := range rem {
-							var b32 uint32
-							if j&1 == 0 {
-								b32 = uint32(batch[j>>1])
-							} else {
-								b32 = uint32(batch[j>>1] >> 32)
-							}
-							dc[rowOff+rx+j] = math.Float32frombits((b32 >> 9) | 0x3F800000)
-						}
-					}
-				}
-			}
-		}
+	var lut [8]float32
+	for i := range 8 {
+		lut[i] = clamp01F32(np.lut[i])
 	}
-	lut := np.lut
-	const c1 = 1.0 / 128.0
-	const c2 = 127.0 / 128.0
+	var diff [7]float32
+	for i := range 7 {
+		diff[i] = lut[i+1] - lut[i]
+	}
 	isGray := len(planes) < 3
-	lutLookup := func(inV float64) float64 {
-		if !(inV > 0) {
-			return clamp01(float64(lut[0]))
-		}
-		if inV >= 7.0 {
-			return clamp01(float64(lut[7]))
-		}
-		idx := int(math.Floor(inV))
-		frac := inV - float64(idx)
-		return clamp01(float64(lut[idx])*(1.0-frac) + float64(lut[idx+1])*frac)
-	}
-	applyRow := func(y int, rowAt func(c, ry int) []float32) {
-		var rows [3][5][]float32
-		for dy := range 5 {
-			my := mirrorCoord(y+dy-2, h)
-			for c := range 3 {
-				rows[c][dy] = rowAt(c, my)
-			}
-		}
-		rowOff := y * w
-		for x := range w {
-			var xs [5]int
-			for dx := range 5 {
-				xs[dx] = mirrorCoord(x+dx-2, w)
-			}
-			var filt [3]float64
-			for c := range 3 {
-				var sum float64
-				for dy := range 5 {
-					r := rows[c][dy]
-					for dx := range 5 {
-						sum += float64(r[xs[dx]])
-					}
-				}
-				center := float64(rows[c][2][x])
-				filt[c] = (0.16*sum - 4.0*center) * 0.22
-			}
-			idx := rowOff + x
-			if isGray {
-				v := float64(planes[0][idx])
-				sr := lutLookup(v * 6.0)
-				sg := lutLookup(0)
-				nr := c1*filt[0]*sr + c2*filt[2]*sr
-				ng := c1*filt[1]*sg + c2*filt[2]*sg
-				planes[0][idx] += float32(baseCorrX*(nr+ng) + nr - ng)
-			} else {
-				xv := float64(planes[0][idx])
-				yv := float64(planes[1][idx])
-				sr := lutLookup((yv + xv) * 3.0)
-				sg := lutLookup((yv - xv) * 3.0)
-				nr := c1*filt[0]*sr + c2*filt[2]*sr
-				ng := c1*filt[1]*sg + c2*filt[2]*sg
-				planes[0][idx] += float32(baseCorrX*(nr+ng) + nr - ng)
-				planes[1][idx] += float32(nr + ng)
-				planes[2][idx] += float32(baseCorrB * (nr + ng))
-			}
-		}
-	}
+	bx32 := float32(baseCorrX)
+	bb32 := float32(baseCorrB)
 	if h <= groupDim || groupDim < 4 {
+		var rawBufs [3]*float32Buf
 		var raw [3][]float32
 		for c := range 3 {
-			raw[c] = make([]float32, w*h)
+			rawBufs[c] = getFilterBuf(w * h)
+			raw[c] = rawBufs[c].data
 		}
+		defer func() {
+			for c := range 3 {
+				putFilterBuf(rawBufs[c])
+			}
+		}()
 		for y0 := 0; y0 < h; y0 += groupDim {
 			gh := min(groupDim, h-y0)
 			var sliceDst [3][]float32
 			for c := range 3 {
 				sliceDst[c] = raw[c][y0*w : (y0+gh)*w]
 			}
-			genBand(y0, gh, sliceDst)
+			genNoiseBand(w, groupDim, seed0, y0, gh, sliceDst)
 		}
-		for y := range h {
-			applyRow(y, func(c, ry int) []float32 {
-				return raw[c][ry*w : (ry+1)*w]
-			})
-		}
+		view := noiseBandView{cur: raw, w: w, h: h, full: true}
+		applyNoiseBandRows(planes, &view, h, &lut, &diff, isGray, bx32, bb32)
 		return
 	}
+	var curBufs, nextBufs, prevBufs [3]*float32Buf
 	var curBand, nextBand, prevTail [3][]float32
 	for c := range 3 {
-		curBand[c] = make([]float32, groupDim*w)
-		nextBand[c] = make([]float32, groupDim*w)
-		prevTail[c] = make([]float32, 2*w)
+		curBufs[c] = getFilterBuf(groupDim * w)
+		nextBufs[c] = getFilterBuf(groupDim * w)
+		prevBufs[c] = getFilterBuf(2 * w)
+		curBand[c] = curBufs[c].data
+		nextBand[c] = nextBufs[c].data
+		prevTail[c] = prevBufs[c].data
 	}
-	genBand(0, groupDim, curBand)
+	defer func() {
+		for c := range 3 {
+			putFilterBuf(curBufs[c])
+			putFilterBuf(nextBufs[c])
+			putFilterBuf(prevBufs[c])
+		}
+	}()
+	genNoiseBand(w, groupDim, seed0, 0, groupDim, curBand)
 	for y0 := 0; y0 < h; y0 += groupDim {
 		gh := min(groupDim, h-y0)
 		nextY0 := y0 + gh
 		nextGH := 0
 		if nextY0 < h {
 			nextGH = min(groupDim, h-nextY0)
-			genBand(nextY0, nextGH, nextBand)
+			genNoiseBand(w, groupDim, seed0, nextY0, nextGH, nextBand)
 		}
-		for ry := range gh {
-			applyRow(y0+ry, func(c, my int) []float32 {
-				if my >= y0 && my < nextY0 {
-					off := (my - y0) * w
-					return curBand[c][off : off+w]
-				}
-				if my < y0 {
-					off := (my - (y0 - 2)) * w
-					return prevTail[c][off : off+w]
-				}
-				off := (my - nextY0) * w
-				return nextBand[c][off : off+w]
-			})
+		view := noiseBandView{
+			cur:    curBand,
+			prev:   prevTail,
+			next:   nextBand,
+			w:      w,
+			h:      h,
+			y0:     y0,
+			nextY0: nextY0,
 		}
+		applyNoiseBandRows(planes, &view, gh, &lut, &diff, isGray, bx32, bb32)
 		if nextGH > 0 {
 			for c := range 3 {
 				copy(prevTail[c], curBand[c][(gh-2)*w:gh*w])
@@ -1594,6 +2215,142 @@ func blendFrameToCanvas(framePlanes [][]float32, fh *frameHeader, hdr *codestrea
 	cPrep.mode = cm
 	spanW := endX - startX
 	spanH := endY - startY
+	srcX0 := startX - x0
+	if numExtra == 0 {
+		cmode := cPrep.mode
+		cclamp := cPrep.clamp
+		parallelRows(spanW, spanH, func(ry0, ry1 int) {
+			switch cmode {
+			case BlendAdd:
+				for ry := ry0; ry < ry1; ry++ {
+					y := startY + ry
+					dstOff := y*imgW + startX
+					srcOff := (y-y0)*fw + srcX0
+					for cc := range numColor {
+						dRow := out[cc][dstOff : dstOff+spanW]
+						sRow := framePlanes[cc][srcOff : srcOff+spanW]
+						for i := range spanW {
+							dRow[i] = float32(float64(dRow[i]) + float64(sRow[i]))
+						}
+					}
+				}
+			case BlendMul:
+				for ry := ry0; ry < ry1; ry++ {
+					y := startY + ry
+					dstOff := y*imgW + startX
+					srcOff := (y-y0)*fw + srcX0
+					if cclamp {
+						for cc := range numColor {
+							dRow := out[cc][dstOff : dstOff+spanW]
+							sRow := framePlanes[cc][srcOff : srcOff+spanW]
+							for i := range spanW {
+								dRow[i] = float32(float64(dRow[i]) * clamp01(float64(sRow[i])))
+							}
+						}
+					} else {
+						for cc := range numColor {
+							dRow := out[cc][dstOff : dstOff+spanW]
+							sRow := framePlanes[cc][srcOff : srcOff+spanW]
+							for i := range spanW {
+								dRow[i] = float32(float64(dRow[i]) * float64(sRow[i]))
+							}
+						}
+					}
+				}
+			default:
+				for ry := ry0; ry < ry1; ry++ {
+					y := startY + ry
+					dstOff := y*imgW + startX
+					srcOff := (y-y0)*fw + srcX0
+					for cc := range numColor {
+						copy(out[cc][dstOff:dstOff+spanW], framePlanes[cc][srcOff:srcOff+spanW])
+					}
+				}
+			}
+		})
+		return out, nil
+	}
+	if numExtra == 1 && hasAlpha && cPrep.needAlpha && cPrep.ac == 0 && cPrep.mode == BlendBlend && numColor == 3 {
+		dstR, dstG, dstB, dstA := out[0], out[1], out[2], out[3]
+		srcR, srcG, srcB, srcA := framePlanes[0], framePlanes[1], framePlanes[2], framePlanes[3]
+		premul := cPrep.premul
+		cclamp := cPrep.clamp
+		parallelRows(spanW, spanH, func(ry0, ry1 int) {
+			for ry := ry0; ry < ry1; ry++ {
+				y := startY + ry
+				dstOff := y*imgW + startX
+				srcOff := (y-y0)*fw + srcX0
+				dR := dstR[dstOff : dstOff+spanW]
+				dG := dstG[dstOff : dstOff+spanW]
+				dB := dstB[dstOff : dstOff+spanW]
+				dA := dstA[dstOff : dstOff+spanW]
+				sR := srcR[srcOff : srcOff+spanW]
+				sG := srcG[srcOff : srcOff+spanW]
+				sB := srcB[srcOff : srcOff+spanW]
+				sA := srcA[srcOff : srcOff+spanW]
+				if premul {
+					for i := range spanW {
+						oldA := float64(dA[i])
+						newA := float64(sA[i])
+						if cclamp {
+							newA = clamp01(newA)
+						}
+						if newA == 1.0 && oldA >= 0 && oldA <= 1.0 {
+							dR[i] = sR[i]
+							dG[i] = sG[i]
+							dB[i] = sB[i]
+							dA[i] = 1.0
+							continue
+						}
+						oneMinusNewA := 1.0 - newA
+						dR[i] = float32(float64(sR[i]) + float64(dR[i])*oneMinusNewA)
+						dG[i] = float32(float64(sG[i]) + float64(dG[i])*oneMinusNewA)
+						dB[i] = float32(float64(sB[i]) + float64(dB[i])*oneMinusNewA)
+						dA[i] = float32(oldA + newA*(1.0-oldA))
+					}
+				} else {
+					for i := range spanW {
+						oldA := float64(dA[i])
+						newA := float64(sA[i])
+						if cclamp {
+							newA = clamp01(newA)
+						}
+						if newA == 0 {
+							if oldA > 0 && oldA <= 1.0 {
+								continue
+							}
+							if oldA <= 0 {
+								dR[i] = 0
+								dG[i] = 0
+								dB[i] = 0
+								continue
+							}
+						}
+						if newA == 1.0 && oldA >= 0 && oldA <= 1.0 {
+							dR[i] = sR[i]
+							dG[i] = sG[i]
+							dB[i] = sB[i]
+							dA[i] = 1.0
+							continue
+						}
+						alpha := oldA + newA*(1.0-oldA)
+						dA[i] = float32(alpha)
+						if alpha <= 0 {
+							dR[i] = 0
+							dG[i] = 0
+							dB[i] = 0
+							continue
+						}
+						oldW := oldA * (1.0 - newA)
+						dR[i] = float32((newA*float64(sR[i]) + oldW*float64(dR[i])) / alpha)
+						dG[i] = float32((newA*float64(sG[i]) + oldW*float64(dG[i])) / alpha)
+						dB[i] = float32((newA*float64(sB[i]) + oldW*float64(dB[i])) / alpha)
+					}
+				}
+			}
+		})
+		return out, nil
+	}
 	parallelRows(spanW, spanH, func(ry0, ry1 int) {
 		var oldAlphasBuf [8]float64
 		var oldAlphas []float64
@@ -1738,4 +2495,24 @@ func patchBlendMode(mode uint32) (BlendMode, bool) {
 	default:
 		return BlendReplace, false
 	}
+}
+
+// rowSlice 按全局镜像行号零分配返回目标通道对应的源行切片
+// 入参: c 噪声通道序号（0至2）, my 经边界镜像后的全局行号
+// 返回: []float32 长度为w的源噪声行切片
+func (v *noiseBandView) rowSlice(c, my int) []float32 {
+	if v.full {
+		off := my * v.w
+		return v.cur[c][off : off+v.w]
+	}
+	if my >= v.y0 && my < v.nextY0 {
+		off := (my - v.y0) * v.w
+		return v.cur[c][off : off+v.w]
+	}
+	if my < v.y0 {
+		off := (my - (v.y0 - 2)) * v.w
+		return v.prev[c][off : off+v.w]
+	}
+	off := (my - v.nextY0) * v.w
+	return v.next[c][off : off+v.w]
 }

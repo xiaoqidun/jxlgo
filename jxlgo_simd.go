@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -361,6 +361,26 @@ type fdctConstF64 struct {
 	s2Sec32Div32 [16]float64
 	eighth       float64
 	half         float64
+}
+
+// fdctLeeSplitF64Args 封装双精度大尺寸正向DCT的Lee偶奇行分解SIMD参数
+type fdctLeeSplitF64Args struct {
+	src      *float64
+	ev       *float64
+	od       *float64
+	sec      *float64
+	half     int64
+	cols     int64
+	unscaled int64
+}
+
+// fdctLeeMergeF64Args 封装双精度大尺寸正向DCT的Lee偶奇行合并SIMD参数
+type fdctLeeMergeF64Args struct {
+	ev   *float64
+	od   *float64
+	dst  *float64
+	half int64
+	cols int64
 }
 
 // fdctColF64Args 封装双精度SIMD列正向DCT与8x8二维正向DCT参数
@@ -2813,5 +2833,138 @@ func clut4DF64Go(args *clut4DF64Args) {
 				out3[i] = res
 			}
 		}
+	}
+}
+
+// xybToSRGBFusedGo 纯Go参考实现，单趟执行XYB至线性sRGB与sRGB光电传递函数转换
+// 入参: args 三通道切片指针、长度、偏置与已缩放Opsin逆矩阵参数结构体
+func xybToSRGBFusedGo(args *xybRowArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	xybToLinearSRGBGo(args)
+	tab := getSRGBOETFTable()
+	linearToSRGBRange(unsafe.Slice(args.x, n), tab)
+	linearToSRGBRange(unsafe.Slice(args.y, n), tab)
+	linearToSRGBRange(unsafe.Slice(args.b, n), tab)
+}
+
+// fdctCol4F64Go 纯Go参考实现，对双精度矩阵执行4行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol4F64Go(args *fdctColF64Args) {
+	stride := int(args.strideBytes >> 3)
+	cols := int(args.cols)
+	if cols <= 0 {
+		return
+	}
+	unscaled := args.unscaled != 0
+	src := unsafe.Slice(args.src, 4*stride)
+	dst := unsafe.Slice(args.dst, 4*stride)
+	c := &args.c.base
+	for col := range cols {
+		x0 := src[col]
+		x1 := src[stride+col]
+		x2 := src[2*stride+col]
+		x3 := src[3*stride+col]
+		e0 := x0 + x3
+		e1 := x1 + x2
+		o0 := x0 - x3
+		o1 := x1 - x2
+		if unscaled {
+			dst[col] = e0 + e1
+			dst[stride+col] = o0*c[1] + o1*c[2]
+			dst[2*stride+col] = (e0 - e1) * c[0]
+			dst[3*stride+col] = o0*c[2] - o1*c[1]
+		} else {
+			dst[col] = (e0 + e1) * 0.25
+			t1 := o0*c[3] + o1*c[4]
+			dst[stride+col] = t1 + t1
+			dst[2*stride+col] = (e0 - e1) * 0.25
+			t3 := o0*c[4] - o1*c[3]
+			dst[3*stride+col] = t3 + t3
+		}
+	}
+}
+
+// fdctLeeSplitF64Go 纯Go参考实现，执行双精度大尺寸正向DCT的Lee偶奇行分解
+// 入参: args 源矩阵、偶奇目标矩阵、余弦缩放表、半行数、列数与未归一化标志参数结构体
+func fdctLeeSplitF64Go(args *fdctLeeSplitF64Args) {
+	half := int(args.half)
+	cols := int(args.cols)
+	if half <= 0 || cols <= 0 {
+		return
+	}
+	src := unsafe.Slice(args.src, 2*half*cols)
+	ev := unsafe.Slice(args.ev, half*cols)
+	od := unsafe.Slice(args.od, half*cols)
+	sec := unsafe.Slice(args.sec, half)
+	unscaled := args.unscaled != 0
+	for r := range half {
+		sTop := src[r*cols : (r+1)*cols]
+		sBot := src[(2*half-1-r)*cols : (2*half-r)*cols]
+		eRow := ev[r*cols : (r+1)*cols]
+		oRow := od[r*cols : (r+1)*cols]
+		s := sec[r]
+		if unscaled {
+			for c := range cols {
+				a, b := sTop[c], sBot[c]
+				eRow[c] = a + b
+				oRow[c] = (a - b) * s
+			}
+		} else {
+			for c := range cols {
+				a, b := sTop[c], sBot[c]
+				eRow[c] = (a + b) * 0.5
+				oRow[c] = (a - b) * s
+			}
+		}
+	}
+}
+
+// fdctLeeMergeF64Go 纯Go参考实现，执行双精度大尺寸正向DCT的Lee偶奇行合并
+// 入参: args 偶奇输入矩阵、目标矩阵、半行数与列数参数结构体
+func fdctLeeMergeF64Go(args *fdctLeeMergeF64Args) {
+	half := int(args.half)
+	cols := int(args.cols)
+	if half <= 0 || cols <= 0 {
+		return
+	}
+	ev := unsafe.Slice(args.ev, half*cols)
+	od := unsafe.Slice(args.od, half*cols)
+	dst := unsafe.Slice(args.dst, 2*half*cols)
+	for r := range half - 1 {
+		copy(dst[2*r*cols:(2*r+1)*cols], ev[r*cols:(r+1)*cols])
+		oCur := od[r*cols : (r+1)*cols]
+		oNext := od[(r+1)*cols : (r+2)*cols]
+		dOdd := dst[(2*r+1)*cols : (2*r+2)*cols]
+		for c := range cols {
+			dOdd[c] = oCur[c] + oNext[c]
+		}
+	}
+	copy(dst[(2*half-2)*cols:(2*half-1)*cols], ev[(half-1)*cols:half*cols])
+	copy(dst[(2*half-1)*cols:2*half*cols], od[(half-1)*cols:half*cols])
+}
+
+// packFloat32ToRGB8Go 纯Go参考实现，将单精度三通道行精确量化打包为24位RGB或BGR字节行
+// 入参: args 源三通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToRGB8Go(args *packFloat32RowArgs) {
+	n := int(args.n)
+	if n <= 0 {
+		return
+	}
+	rp := unsafe.Slice(args.r, n)
+	gp := unsafe.Slice(args.g, n)
+	bp := unsafe.Slice(args.b, n)
+	dst := unsafe.Slice(args.dst, n*3)
+	_ = rp[n-1]
+	_ = gp[n-1]
+	_ = bp[n-1]
+	_ = dst[n*3-1]
+	for x := range n {
+		o := x * 3
+		dst[o] = floatToUint8(rp[x])
+		dst[o+1] = floatToUint8(gp[x])
+		dst[o+2] = floatToUint8(bp[x])
 	}
 }

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -64,7 +64,9 @@ func EncodeContext(ctx context.Context, w io.Writer, m image.Image, opts *Encode
 	if err := checkCanvasMemoryLimit(o.Limits, limW, limH, 4, "encoder raster buffer"); err != nil {
 		return err
 	}
-	r, err := RasterFromImage(m)
+	wantIntOnly := (o.Lossless || o.Modular || (o.Quality >= 100 && o.Distance == 0)) &&
+		!o.ModularXYB && o.ChromaSubsampling == ChromaSubsamplingNone && !o.PremultiplyAlpha && (!o.DiscardInvisible || o.Lossless)
+	r, err := rasterFromImageMode(m, !wantIntOnly, wantIntOnly)
 	if err != nil {
 		return err
 	}
@@ -105,9 +107,13 @@ func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *Encode
 	if err := checkCanvasMemoryLimit(o.Limits, limW, limH, totalCh, "encoder raster buffer"); err != nil {
 		return err
 	}
-	raster = ensureFloatPlanes(raster)
-	raster = prepareRasterForEncode(raster, o)
 	useModular := shouldUseModular(raster, o)
+	useXYB := shouldUseXYB(raster, o, useModular)
+	needFloat := !useModular || useXYB || o.ChromaSubsampling != ChromaSubsamplingNone || o.PremultiplyAlpha || (o.DiscardInvisible && !o.Lossless && !(o.Distance == 0 && o.Quality >= 100))
+	if needFloat {
+		raster = ensureFloatPlanes(raster)
+	}
+	raster = prepareRasterForEncode(raster, o)
 	var cs []byte
 	var hdr *codestreamHeader
 	var err error
@@ -197,7 +203,7 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 	if err := validateEncodeOptions(o); err != nil {
 		return err
 	}
-	rasters := make([]*Raster, len(anim.Frames))
+	metas := make([]*Raster, len(anim.Frames))
 	var protoAlpha *ExtraChannelInfo
 	protoAlphaIdx := -1
 	for i, f := range anim.Frames {
@@ -205,7 +211,14 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			return err
 		}
 		if f.Raster != nil {
-			rasters[i] = f.Raster
+			if err := validateRasterForEncode(f.Raster); err != nil {
+				return err
+			}
+			m := *f.Raster
+			m.Planes = nil
+			m.IntPlanes = nil
+			m.ExtraChannels = append([]ExtraChannelInfo(nil), f.Raster.ExtraChannels...)
+			metas[i] = &m
 		} else if f.Image != nil {
 			fb := f.Image.Bounds()
 			if fb.Dx() <= 0 || fb.Dy() <= 0 {
@@ -217,30 +230,41 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			if err := checkCanvasMemoryLimit(o.Limits, uint64(fb.Dx()), uint64(fb.Dy()), 4, "animation frame raster"); err != nil {
 				return err
 			}
-			r, err := RasterFromImage(f.Image)
+			m, err := inspectImageMeta(f.Image)
 			if err != nil {
 				return err
 			}
-			rasters[i] = r
+			metas[i] = m
 		} else {
 			return formatErrf("encoder", "frame %d has neither Raster nor Image", i)
 		}
-		if err := validateRasterForEncode(rasters[i]); err != nil {
-			return err
-		}
-		rasters[i] = ensureFloatPlanes(rasters[i])
-		if ai := rasters[i].AlphaIndex(); ai >= 0 && protoAlpha == nil {
-			ec := rasters[i].ExtraChannels[ai]
+		if ai := metas[i].AlphaIndex(); ai >= 0 && protoAlpha == nil {
+			ec := metas[i].ExtraChannels[ai]
 			protoAlpha = &ec
 			protoAlphaIdx = ai
 		}
 	}
 	if protoAlpha != nil {
-		for i, r := range rasters {
-			if r.AlphaIndex() >= 0 {
+		for i, m := range metas {
+			if m.AlphaIndex() >= 0 {
 				continue
 			}
-			rasters[i] = insertOpaqueAlpha(r, protoAlphaIdx, *protoAlpha, r.BitDepth)
+			ec := *protoAlpha
+			if ec.BitDepth.BitsPerSample == 0 {
+				ec.BitDepth = m.BitDepth
+				if ec.BitDepth.BitsPerSample == 0 {
+					ec.BitDepth = BitDepth{BitsPerSample: 8}
+				}
+			}
+			idx := protoAlphaIdx
+			if idx < 0 || idx > len(m.ExtraChannels) {
+				idx = len(m.ExtraChannels)
+			}
+			ex := make([]ExtraChannelInfo, len(m.ExtraChannels)+1)
+			copy(ex[:idx], m.ExtraChannels[:idx])
+			ex[idx] = ec
+			copy(ex[idx+1:], m.ExtraChannels[idx:])
+			metas[i].ExtraChannels = ex
 		}
 	}
 	normBD := func(bd BitDepth) BitDepth {
@@ -249,16 +273,16 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 		}
 		return bd
 	}
-	baseBD := normBD(rasters[0].BitDepth)
-	for i := 1; i < len(rasters); i++ {
-		if rasters[i].ColorChannels != rasters[0].ColorChannels || len(rasters[i].ExtraChannels) != len(rasters[0].ExtraChannels) {
+	baseBD := normBD(metas[0].BitDepth)
+	for i := 1; i < len(metas); i++ {
+		if metas[i].ColorChannels != metas[0].ColorChannels || len(metas[i].ExtraChannels) != len(metas[0].ExtraChannels) {
 			return formatErrf("encoder", "frame %d channel layout mismatch", i)
 		}
-		if normBD(rasters[i].BitDepth) != baseBD {
+		if normBD(metas[i].BitDepth) != baseBD {
 			return formatErrf("encoder", "frame %d bit depth mismatch", i)
 		}
-		for e, ec := range rasters[i].ExtraChannels {
-			ec0 := rasters[0].ExtraChannels[e]
+		for e, ec := range metas[i].ExtraChannels {
+			ec0 := metas[0].ExtraChannels[e]
 			if ec.Type != ec0.Type || ec.AlphaAssociated != ec0.AlphaAssociated || ec.DimShift != ec0.DimShift {
 				return formatErrf("encoder", "frame %d extra channel %d metadata mismatch", i, e)
 			}
@@ -268,19 +292,23 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 		}
 	}
 	frameOpts := make([]EncodeOptions, len(anim.Frames))
-	for i, r := range rasters {
+	for i, m := range metas {
 		frameOpts[i] = mergeFrameEncodeOptions(o, anim.Frames[i].Options)
 		if err := validateEncodeOptions(frameOpts[i]); err != nil {
 			return err
 		}
-		rasters[i] = prepareRasterForEncode(r, frameOpts[i])
+		if frameOpts[i].PremultiplyAlpha {
+			if ai := m.AlphaIndex(); ai >= 0 {
+				m.ExtraChannels[ai].AlphaAssociated = true
+			}
+		}
 	}
 	canvasW := anim.Info.Width
 	canvasH := anim.Info.Height
 	if canvasW <= 0 || canvasH <= 0 {
 		up0 := resolveUpsampling(frameOpts[0].Upsampling)
-		canvasW = rasters[0].Width
-		canvasH = rasters[0].Height
+		canvasW = metas[0].Width
+		canvasH = metas[0].Height
 		if frameOpts[0].AlreadyDownsampled && up0 > 1 {
 			canvasW *= int(up0)
 			canvasH *= int(up0)
@@ -289,19 +317,19 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 	if err := checkLimitsPixels(o.Limits, uint64(canvasW), uint64(canvasH)); err != nil {
 		return err
 	}
-	totalCh := uint64(rasters[0].ColorChannels + len(rasters[0].ExtraChannels))
+	totalCh := uint64(metas[0].ColorChannels + len(metas[0].ExtraChannels))
 	if err := checkCanvasMemoryLimit(o.Limits, uint64(canvasW), uint64(canvasH), totalCh, "encoder animation canvas"); err != nil {
 		return err
 	}
-	useModular := shouldUseModular(rasters[0], frameOpts[0])
-	useXYB := shouldUseXYB(rasters[0], frameOpts[0], useModular)
-	for i := 1; i < len(rasters) && useXYB; i++ {
-		fMod := shouldUseModular(rasters[i], frameOpts[i])
-		if !shouldUseXYB(rasters[i], frameOpts[i], fMod) {
+	useModular := shouldUseModular(metas[0], frameOpts[0])
+	useXYB := shouldUseXYB(metas[0], frameOpts[0], useModular)
+	for i := 1; i < len(metas) && useXYB; i++ {
+		fMod := shouldUseModular(metas[i], frameOpts[i])
+		if !shouldUseXYB(metas[i], frameOpts[i], fMod) {
 			useXYB = false
 		}
 	}
-	hdr := buildCodestreamHeaderFromRaster(rasters[0], o, useXYB)
+	hdr := buildCodestreamHeaderFromRaster(metas[0], o, useXYB)
 	hdr.width = uint32(canvasW)
 	hdr.height = uint32(canvasH)
 	anyAnimTiming := false
@@ -341,7 +369,7 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 	frameBlend := make([]BlendingInfo, nFrames)
 	frameECBlend := make([][]BlendingInfo, nFrames)
 	frameSaveRef := make([]uint8, nFrames)
-	alphaIdx := rasters[0].AlphaIndex()
+	alphaIdx := metas[0].AlphaIndex()
 	numExtra := len(hdr.extraChannels)
 	var userLockedSlot [4]bool
 	var savedSlot [4]bool
@@ -402,7 +430,7 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 		return bi, nil
 	}
 	for i, f := range anim.Frames {
-		r := rasters[i]
+		r := metas[i]
 		foUp := resolveUpsampling(frameOpts[i].Upsampling)
 		effW, effH := r.Width, r.Height
 		if frameOpts[i].AlreadyDownsampled && foUp > 1 {
@@ -474,19 +502,38 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 	var prevOffset uint64
 	var accDur uint64
 	var accFrames uint64
+	anyExceedsL5 := false
+	var invisPixels uint64
 	for i, f := range anim.Frames {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		bw.zeroPadToByte()
 		frameOffset := uint64(len(bw.data))
-		r := rasters[i]
+		fo := frameOpts[i]
+		frameUseModular := resolveFrameUseModular(metas[i], fo, hdr, useModular)
+		needFloat := !frameUseModular || hdr.xybEncoded || fo.ChromaSubsampling != ChromaSubsamplingNone || fo.PremultiplyAlpha || (fo.DiscardInvisible && !fo.Lossless && !(fo.Distance == 0 && fo.Quality >= 100))
+		var r *Raster
+		if f.Raster != nil {
+			r = f.Raster
+		} else {
+			var err error
+			r, err = rasterFromImageMode(f.Image, needFloat, !needFloat)
+			if err != nil {
+				return err
+			}
+		}
+		if protoAlpha != nil && r.AlphaIndex() < 0 {
+			r = insertOpaqueAlpha(r, protoAlphaIdx, *protoAlpha, r.BitDepth)
+		}
+		if needFloat {
+			r = ensureFloatPlanes(r)
+		}
+		r = prepareRasterForEncode(r, fo)
 		isLast := i == nFrames-1
 		haveCrop := frameCrop[i]
 		blend := frameBlend[i]
 		saveRef := frameSaveRef[i]
-		fo := frameOpts[i]
-		frameUseModular := resolveFrameUseModular(r, fo, hdr, useModular)
 		fh := buildFrameHeaderForRaster(r, hdr, fo, frameUseModular, isLast, f.Duration, f.Timecode, f.Name, blend, haveCrop, int32(f.X0), int32(f.Y0), saveRef)
 		if len(frameECBlend[i]) > 0 {
 			fh.ecBlendingInfo = frameECBlend[i]
@@ -544,6 +591,28 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 				return err
 			}
 		}
+		up := resolveUpsampling(fo.Upsampling)
+		effW, effH := uint64(r.Width), uint64(r.Height)
+		if fo.AlreadyDownsampled && up > 1 {
+			effW *= uint64(up)
+			effH *= uint64(up)
+		}
+		_, framePix := bits.Mul64(effW, effH)
+		if streamFrameExceedsLevel5(effW, effH, f.Name, frameUseModular, fo, hdr, f.Duration) {
+			anyExceedsL5 = true
+		}
+		if f.Duration == 0 && i < nFrames-1 {
+			nextInvis, carry := bits.Add64(invisPixels, framePix, 0)
+			if carry != 0 || nextInvis > 1<<28 {
+				anyExceedsL5 = true
+			} else {
+				invisPixels = nextInvis
+			}
+		} else {
+			invisPixels = 0
+		}
+		r = nil
+		metas[i] = nil
 		if o.IncludeIndex && hdr.haveAnimation {
 			isVisible := f.Duration > 0 || isLast
 			if i == 0 || (isVisible && accFrames > 0 && isKeyCandidate(i)) {
@@ -572,32 +641,6 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			TNum:    hdr.animation.TPSDenominator,
 			TDen:    hdr.animation.TPSNumerator,
 			Entries: idxEntries,
-		}
-	}
-	anyExceedsL5 := false
-	var invisPixels uint64
-	for i := range nFrames {
-		fo := frameOpts[i]
-		frameUseModular := resolveFrameUseModular(rasters[i], fo, hdr, useModular)
-		up := resolveUpsampling(fo.Upsampling)
-		effW, effH := uint64(rasters[i].Width), uint64(rasters[i].Height)
-		if fo.AlreadyDownsampled && up > 1 {
-			effW *= uint64(up)
-			effH *= uint64(up)
-		}
-		_, framePix := bits.Mul64(effW, effH)
-		if streamFrameExceedsLevel5(effW, effH, anim.Frames[i].Name, frameUseModular, fo, hdr, anim.Frames[i].Duration) {
-			anyExceedsL5 = true
-		}
-		if anim.Frames[i].Duration == 0 && i < nFrames-1 {
-			nextInvis, carry := bits.Add64(invisPixels, framePix, 0)
-			if carry != 0 || nextInvis > 1<<28 {
-				anyExceedsL5 = true
-			} else {
-				invisPixels = nextInvis
-			}
-		} else {
-			invisPixels = 0
 		}
 	}
 	return writeEncodedOutput(w, bw.bytes(), hdr, fi, o, anyExceedsL5)
@@ -918,7 +961,7 @@ func resolveFrameUseModular(r *Raster, fo EncodeOptions, hdr *codestreamHeader, 
 // 返回: *Raster 预处理后的光栅图像（无需修改时直接返回原指针）
 func prepareRasterForEncode(raster *Raster, opts EncodeOptions) *Raster {
 	ai := raster.AlphaIndex()
-	if ai < 0 || raster.ColorChannels+ai >= len(raster.Planes) {
+	if ai < 0 {
 		return raster
 	}
 	needPremul := opts.PremultiplyAlpha && !raster.ExtraChannels[ai].AlphaAssociated
@@ -926,6 +969,12 @@ func prepareRasterForEncode(raster *Raster, opts EncodeOptions) *Raster {
 	needDiscard := opts.DiscardInvisible && !isLossless
 	if !needPremul && !needDiscard {
 		return raster
+	}
+	if raster.ColorChannels+ai >= len(raster.Planes) {
+		raster = ensureFloatPlanes(raster)
+		if raster.ColorChannels+ai >= len(raster.Planes) {
+			return raster
+		}
 	}
 	cp := raster.Clone()
 	cp.IntPlanes = nil
@@ -2144,6 +2193,8 @@ func encodeModularFrameSections(
 		if err != nil {
 			return nil, err
 		}
+		defer globalEE.release()
+		defer lzSyms.release()
 		lfgBW.writeBool(true)
 		lfgBW.writeBool(true)
 		if err := lfgBW.writeU32(uint32(len(globalTransforms)), 0, 0, 1, 0, 2, 4, 18, 8); err != nil {
@@ -2157,7 +2208,7 @@ func encodeModularFrameSections(
 		symOff := 0
 		if activeGlobal > 0 {
 			if lzSyms != nil {
-				globalEE.encodeRawSyms(lfgBW, lzSyms[0])
+				globalEE.encodeRawSyms(lfgBW, lzSyms.streams[0])
 			} else {
 				globalEE.encodeStream(lfgBW, globalTokens)
 			}
@@ -2173,7 +2224,7 @@ func encodeModularFrameSections(
 			}
 			if len(taskTokens[ti]) > 0 {
 				if lzSyms != nil {
-					globalEE.encodeRawSyms(gbw, lzSyms[symOff+ti])
+					globalEE.encodeRawSyms(gbw, lzSyms.streams[symOff+ti])
 				} else {
 					globalEE.encodeStream(gbw, taskTokens[ti])
 				}
@@ -2913,20 +2964,22 @@ func insertOpaqueAlpha(r *Raster, idx int, ec ExtraChannelInfo, fallbackBD BitDe
 		idx = len(cp.ExtraChannels)
 	}
 	nPix := cp.Width * cp.Height
-	ap := make([]float32, nPix)
-	for k := range nPix {
-		ap[k] = 1.0
-	}
 	cp.ExtraChannels = append(cp.ExtraChannels, ExtraChannelInfo{})
 	copy(cp.ExtraChannels[idx+1:], cp.ExtraChannels[idx:])
 	cp.ExtraChannels[idx] = ec
 	pPos := cp.ColorChannels + idx
-	if pPos <= len(cp.Planes) {
-		cp.Planes = append(cp.Planes, nil)
-		copy(cp.Planes[pPos+1:], cp.Planes[pPos:])
-		cp.Planes[pPos] = ap
-	} else {
-		cp.Planes = append(cp.Planes, ap)
+	if len(cp.Planes) > 0 {
+		ap := make([]float32, nPix)
+		for k := range nPix {
+			ap[k] = 1.0
+		}
+		if pPos <= len(cp.Planes) {
+			cp.Planes = append(cp.Planes, nil)
+			copy(cp.Planes[pPos+1:], cp.Planes[pPos:])
+			cp.Planes[pPos] = ap
+		} else {
+			cp.Planes = append(cp.Planes, ap)
+		}
 	}
 	if len(cp.IntPlanes) == cp.ColorChannels+len(cp.ExtraChannels)-1 && !ec.BitDepth.FloatSample {
 		ai := make([]int32, nPix)

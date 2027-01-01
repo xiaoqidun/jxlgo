@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,6 +24,7 @@ import (
 	"math/bits"
 	"runtime"
 	"sync"
+	"sync/atomic"
 )
 
 // hlgA等常量定义ITU-R BT.2100 HLG传递函数、ScaledXYB缩放参数及分段多项式幂函数查找表参数
@@ -97,6 +98,12 @@ var (
 	bt709OETFTab  *powPolyTable
 )
 
+// fastLogExpOnce与fastLogExpTab控制双精度256桶对数与指数只读查找表的懒初始化
+var (
+	fastLogExpOnce sync.Once
+	fastLogExpTab  *fastLogExpTable
+)
+
 // powPolyTable 保存按IEEE-754指数与尾数分段的双精度与单精度二次多项式幂函数查找表
 type powPolyTable struct {
 	expScale   [powLUTExpCount]float64
@@ -122,6 +129,13 @@ type iccMatrixTRC struct {
 	isGray    bool
 	iccToSRGB mat3
 	trc       [3]iccCurve
+}
+
+// fastLogExpTable 保存双精度快速对数与指数查表所需的固定256桶只读表
+type fastLogExpTable struct {
+	invC    [256]float64
+	log2C   [256]float64
+	exp2Tab [256]float64
 }
 
 // ParseGainMapMetadata 解析ISO/IEC 21496-1二进制HDR增益图元数据载荷
@@ -487,16 +501,18 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 		}
 	}
 	if premulAlpha != nil {
-		for i := range nPix {
-			a := premulAlpha[i]
-			if a > 1e-6 {
-				r[i] /= a
-				g[i] /= a
-				b[i] /= a
-			} else {
-				r[i], g[i], b[i] = 0, 0, 0
+		parallelRangeColor(nPix, 0, func(s, e int) {
+			for i := s; i < e; i++ {
+				a := premulAlpha[i]
+				if a > 1e-6 {
+					r[i] /= a
+					g[i] /= a
+					b[i] /= a
+				} else {
+					r[i], g[i], b[i] = 0, 0, 0
+				}
 			}
-		}
+		})
 	}
 	baseNits := float32(255.0)
 	baseScale := float32(1.0)
@@ -532,11 +548,13 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 		xybToLinearSRGB(r, g, b, oim, xybNits)
 		if xybNits != 255.0 {
 			sc := xybNits / 255.0
-			for i := range nPix {
-				r[i] *= sc
-				g[i] *= sc
-				b[i] *= sc
-			}
+			parallelRangeColor(nPix, 0, func(s, e int) {
+				for i := s; i < e; i++ {
+					r[i] *= sc
+					g[i] *= sc
+					b[i] *= sc
+				}
+			})
 		}
 		workCE = defaultColorEncoding(false)
 		baseInLinearSRGB = true
@@ -583,11 +601,13 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 				}
 				applyTransferEOTF(r, g, b, cicpCE, cicpNits)
 				if cicpScale != 1.0 {
-					for i := range nPix {
-						r[i] *= cicpScale
-						g[i] *= cicpScale
-						b[i] *= cicpScale
-					}
+					parallelRangeColor(nPix, 0, func(s, e int) {
+						for i := s; i < e; i++ {
+							r[i] *= cicpScale
+							g[i] *= cicpScale
+							b[i] *= cicpScale
+						}
+					})
 				}
 				workCE = cicpCE
 			} else {
@@ -677,11 +697,13 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 		} else {
 			applyTransferEOTF(r, g, b, base.ColorEncoding, baseNits)
 			if baseScale != 1.0 {
-				for i := range nPix {
-					r[i] *= baseScale
-					g[i] *= baseScale
-					b[i] *= baseScale
-				}
+				parallelRangeColor(nPix, 0, func(s, e int) {
+					for i := s; i < e; i++ {
+						r[i] *= baseScale
+						g[i] *= baseScale
+						b[i] *= baseScale
+					}
+				})
 			}
 		}
 	}
@@ -784,75 +806,277 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 	} else if baseMTRC != nil && !baseMTRC.isGray && !baseInLinearSRGB && base.ColorChannels == 3 {
 		workCE = linearColorEncodingFromSRGBMatrix(baseMTRC.iccToSRGB)
 	}
-	sampleGM := func(plane []float32, x, y int) float64 {
-		if gw == w && gh == h {
-			return float64(plane[y*gw+x])
-		}
-		fx := (float64(x)+0.5)*float64(gw)/float64(w) - 0.5
-		fy := (float64(y)+0.5)*float64(gh)/float64(h) - 0.5
-		x0 := int(math.Floor(fx))
-		y0 := int(math.Floor(fy))
-		tx := fx - float64(x0)
-		ty := fy - float64(y0)
-		x1 := min(gw-1, max(0, x0+1))
-		y1 := min(gh-1, max(0, y0+1))
-		x0 = min(gw-1, max(0, x0))
-		y0 = min(gh-1, max(0, y0))
-		v00 := float64(plane[y0*gw+x0])
-		v10 := float64(plane[y0*gw+x1])
-		v01 := float64(plane[y1*gw+x0])
-		v11 := float64(plane[y1*gw+x1])
-		return (v00*(1-tx)+v10*tx)*(1-ty) + (v01*(1-tx)+v11*tx)*ty
-	}
 	if weight > 0 {
 		signedWeight := weight
 		if meta.BackwardDirection {
 			signedWeight = -weight
 		}
-		outColor := [3][]float32{r, g, b}
-		for c := range 3 {
-			gmCh := 0
-			metaCh := 0
-			if meta.MultiChannel {
-				metaCh = c
-				gmCh = c
+		tab := getFastLogExpTable()
+		sameSize := gw == w && gh == h
+		var x0Arr, x1Arr []int
+		var txArr []float64
+		if !sameSize {
+			x0Arr = make([]int, w)
+			x1Arr = make([]int, w)
+			txArr = make([]float64, w)
+			scaleX := float64(gw) / float64(w)
+			for x := range w {
+				fx := (float64(x)+0.5)*scaleX - 0.5
+				ix0 := int(math.Floor(fx))
+				txArr[x] = fx - float64(ix0)
+				x1Arr[x] = min(gw-1, max(0, ix0+1))
+				x0Arr[x] = min(gw-1, max(0, ix0))
 			}
-			gmPlane := gmPlanes[gmCh]
+		}
+		scaleY := float64(gh) / float64(h)
+		var cancelErr atomic.Bool
+		evalGain := func(baseV float32, gvRaw, invGamma, gMin, gSpan, bOff, aOff float64) float32 {
+			gv := clamp01(gvRaw)
+			gvPow := gv
+			if invGamma != 1.0 {
+				if gv > 0 && gv < 1 {
+					gvPow = fastExp2F64(invGamma*fastLog2PosF64(gv, tab), tab)
+				} else {
+					gvPow = math.Pow(gv, invGamma)
+				}
+			}
+			logBoost := gMin + gSpan*gvPow
+			boost := fastExp2F64(logBoost*signedWeight, tab)
+			val := (float64(baseV)+bOff)*boost - aOff
+			if aOff == 0 || math.Abs(val) >= 1e-2*math.Abs(aOff) {
+				if out, ok := f64ExactToF32(val, 0x10000); ok {
+					return out
+				}
+			}
+			if invGamma != 1.0 {
+				gv = math.Pow(gv, invGamma)
+			}
+			return float32((float64(baseV)+bOff)*math.Exp2((gMin+gSpan*gv)*signedWeight) - aOff)
+		}
+		if !meta.MultiChannel {
+			gmPlane := gmPlanes[0]
 			invGamma := 1.0
-			if meta.Gamma[metaCh] > 0 {
-				invGamma = 1.0 / meta.Gamma[metaCh]
+			if meta.Gamma[0] > 0 {
+				invGamma = 1.0 / meta.Gamma[0]
 			}
-			gMin := meta.GainMapMin[metaCh]
-			gSpan := meta.GainMapMax[metaCh] - gMin
-			bOff := meta.BaseOffset[metaCh]
-			aOff := meta.AltOffset[metaCh]
-			dst := outColor[c]
-			for y := range h {
-				if y&63 == 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
+			gMin := meta.GainMapMin[0]
+			gSpan := meta.GainMapMax[0] - gMin
+			bOff := meta.BaseOffset[0]
+			aOff := meta.AltOffset[0]
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					if y&63 == 0 {
+						if cancelErr.Load() || ctx.Err() != nil {
+							cancelErr.Store(true)
+							return
+						}
+					}
+					row := y * w
+					if sameSize {
+						gmRow := gmPlane[row : row+w]
+						rRow := r[row : row+w]
+						gRow := g[row : row+w]
+						bRow := b[row : row+w]
+						for x := range w {
+							gvRaw := float64(gmRow[x])
+							gv := clamp01(gvRaw)
+							gvPow := gv
+							if invGamma != 1.0 {
+								if gv > 0 && gv < 1 {
+									gvPow = fastExp2F64(invGamma*fastLog2PosF64(gv, tab), tab)
+								} else {
+									gvPow = math.Pow(gv, invGamma)
+								}
+							}
+							boost := fastExp2F64((gMin+gSpan*gvPow)*signedWeight, tab)
+							vr := (float64(rRow[x])+bOff)*boost - aOff
+							vg := (float64(gRow[x])+bOff)*boost - aOff
+							vb := (float64(bRow[x])+bOff)*boost - aOff
+							rOut, rOK := f64ExactToF32(vr, 0x10000)
+							gOut, gOK := f64ExactToF32(vg, 0x10000)
+							bOut, bOK := f64ExactToF32(vb, 0x10000)
+							if aOff != 0 {
+								thr := 1e-2 * math.Abs(aOff)
+								if math.Abs(vr) < thr {
+									rOK = false
+								}
+								if math.Abs(vg) < thr {
+									gOK = false
+								}
+								if math.Abs(vb) < thr {
+									bOK = false
+								}
+							}
+							if rOK && gOK && bOK {
+								rRow[x], gRow[x], bRow[x] = rOut, gOut, bOut
+								continue
+							}
+							gvExact := gv
+							if invGamma != 1.0 {
+								gvExact = math.Pow(gvExact, invGamma)
+							}
+							boostExact := math.Exp2((gMin + gSpan*gvExact) * signedWeight)
+							if rOK {
+								rRow[x] = rOut
+							} else {
+								rRow[x] = float32((float64(rRow[x])+bOff)*boostExact - aOff)
+							}
+							if gOK {
+								gRow[x] = gOut
+							} else {
+								gRow[x] = float32((float64(gRow[x])+bOff)*boostExact - aOff)
+							}
+							if bOK {
+								bRow[x] = bOut
+							} else {
+								bRow[x] = float32((float64(bRow[x])+bOff)*boostExact - aOff)
+							}
+						}
+						continue
+					}
+					fy := (float64(y)+0.5)*scaleY - 0.5
+					iy0 := int(math.Floor(fy))
+					ty := fy - float64(iy0)
+					iy1 := min(gh-1, max(0, iy0+1))
+					iy0 = min(gh-1, max(0, iy0))
+					gmRow0 := gmPlane[iy0*gw : (iy0+1)*gw]
+					gmRow1 := gmPlane[iy1*gw : (iy1+1)*gw]
+					rRow := r[row : row+w]
+					gRow := g[row : row+w]
+					bRow := b[row : row+w]
+					oneMinusTY := 1.0 - ty
+					for x := range w {
+						ix0, ix1, tx := x0Arr[x], x1Arr[x], txArr[x]
+						gvRaw := (float64(gmRow0[ix0])*(1.0-tx)+float64(gmRow0[ix1])*tx)*oneMinusTY + (float64(gmRow1[ix0])*(1.0-tx)+float64(gmRow1[ix1])*tx)*ty
+						gv := clamp01(gvRaw)
+						gvPow := gv
+						if invGamma != 1.0 {
+							if gv > 0 && gv < 1 {
+								gvPow = fastExp2F64(invGamma*fastLog2PosF64(gv, tab), tab)
+							} else {
+								gvPow = math.Pow(gv, invGamma)
+							}
+						}
+						boost := fastExp2F64((gMin+gSpan*gvPow)*signedWeight, tab)
+						vr := (float64(rRow[x])+bOff)*boost - aOff
+						vg := (float64(gRow[x])+bOff)*boost - aOff
+						vb := (float64(bRow[x])+bOff)*boost - aOff
+						rOut, rOK := f64ExactToF32(vr, 0x10000)
+						gOut, gOK := f64ExactToF32(vg, 0x10000)
+						bOut, bOK := f64ExactToF32(vb, 0x10000)
+						if aOff != 0 {
+							thr := 1e-2 * math.Abs(aOff)
+							if math.Abs(vr) < thr {
+								rOK = false
+							}
+							if math.Abs(vg) < thr {
+								gOK = false
+							}
+							if math.Abs(vb) < thr {
+								bOK = false
+							}
+						}
+						if rOK && gOK && bOK {
+							rRow[x], gRow[x], bRow[x] = rOut, gOut, bOut
+							continue
+						}
+						gvExact := gv
+						if invGamma != 1.0 {
+							gvExact = math.Pow(gvExact, invGamma)
+						}
+						boostExact := math.Exp2((gMin + gSpan*gvExact) * signedWeight)
+						if rOK {
+							rRow[x] = rOut
+						} else {
+							rRow[x] = float32((float64(rRow[x])+bOff)*boostExact - aOff)
+						}
+						if gOK {
+							gRow[x] = gOut
+						} else {
+							gRow[x] = float32((float64(gRow[x])+bOff)*boostExact - aOff)
+						}
+						if bOK {
+							bRow[x] = bOut
+						} else {
+							bRow[x] = float32((float64(bRow[x])+bOff)*boostExact - aOff)
+						}
 					}
 				}
-				row := y * w
-				for x := range w {
-					gv := clamp01(sampleGM(gmPlane, x, y))
-					if invGamma != 1.0 {
-						gv = math.Pow(gv, invGamma)
+			})
+			if cancelErr.Load() {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			outColor := [3][]float32{r, g, b}
+			var invGamma [3]float64
+			var gMin, gSpan, bOff, aOff [3]float64
+			for c := range 3 {
+				invGamma[c] = 1.0
+				if meta.Gamma[c] > 0 {
+					invGamma[c] = 1.0 / meta.Gamma[c]
+				}
+				gMin[c] = meta.GainMapMin[c]
+				gSpan[c] = meta.GainMapMax[c] - gMin[c]
+				bOff[c] = meta.BaseOffset[c]
+				aOff[c] = meta.AltOffset[c]
+			}
+			parallelRows(w, h, func(y0, y1 int) {
+				for y := y0; y < y1; y++ {
+					if y&63 == 0 {
+						if cancelErr.Load() || ctx.Err() != nil {
+							cancelErr.Store(true)
+							return
+						}
 					}
-					logBoost := gMin + gSpan*gv
-					val := (float64(dst[row+x])+bOff)*math.Exp2(logBoost*signedWeight) - aOff
-					dst[row+x] = float32(val)
+					row := y * w
+					if sameSize {
+						for c := range 3 {
+							gmRow := gmPlanes[c][row : row+w]
+							dstRow := outColor[c][row : row+w]
+							ig, mn, sp, bo, ao := invGamma[c], gMin[c], gSpan[c], bOff[c], aOff[c]
+							for x := range w {
+								dstRow[x] = evalGain(dstRow[x], float64(gmRow[x]), ig, mn, sp, bo, ao)
+							}
+						}
+						continue
+					}
+					fy := (float64(y)+0.5)*scaleY - 0.5
+					iy0 := int(math.Floor(fy))
+					ty := fy - float64(iy0)
+					iy1 := min(gh-1, max(0, iy0+1))
+					iy0 = min(gh-1, max(0, iy0))
+					oneMinusTY := 1.0 - ty
+					for c := range 3 {
+						gmRow0 := gmPlanes[c][iy0*gw : (iy0+1)*gw]
+						gmRow1 := gmPlanes[c][iy1*gw : (iy1+1)*gw]
+						dstRow := outColor[c][row : row+w]
+						ig, mn, sp, bo, ao := invGamma[c], gMin[c], gSpan[c], bOff[c], aOff[c]
+						for x := range w {
+							ix0, ix1, tx := x0Arr[x], x1Arr[x], txArr[x]
+							gvRaw := (float64(gmRow0[ix0])*(1.0-tx)+float64(gmRow0[ix1])*tx)*oneMinusTY + (float64(gmRow1[ix0])*(1.0-tx)+float64(gmRow1[ix1])*tx)*ty
+							dstRow[x] = evalGain(dstRow[x], gvRaw, ig, mn, sp, bo, ao)
+						}
+					}
+				}
+			})
+			if cancelErr.Load() {
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
 			}
 		}
 	}
 	if premulAlpha != nil {
-		for i := range nPix {
-			a := premulAlpha[i]
-			r[i] *= a
-			g[i] *= a
-			b[i] *= a
-		}
+		parallelRangeColor(nPix, 0, func(s, e int) {
+			for i := s; i < e; i++ {
+				a := premulAlpha[i]
+				r[i] *= a
+				g[i] *= a
+				b[i] *= a
+			}
+		})
 	}
 	numColor := base.ColorChannels
 	if numColor != 1 || meta.MultiChannel || (!meta.UseBaseColorSpace && workCE.ColorSpace != ColorSpaceGray) {
@@ -2639,10 +2863,232 @@ func linearToHLGChannel(x float64) float64 {
 	return hlgA*math.Log(12.0*x-hlgB) + hlgC
 }
 
+// getFastLogExpTable 懒初始化并返回双精度256桶对数与指数查表只读实例
+// 返回: *fastLogExpTable 只读查表指针
+func getFastLogExpTable() *fastLogExpTable {
+	fastLogExpOnce.Do(func() {
+		t := &fastLogExpTable{}
+		for i := range 256 {
+			c := 1.0 + (float64(i)+0.5)*(1.0/256.0)
+			t.invC[i] = 1.0 / c
+			t.log2C[i] = math.Log2(c)
+			t.exp2Tab[i] = math.Exp2(float64(i) * (1.0 / 256.0))
+		}
+		fastLogExpTab = t
+	})
+	return fastLogExpTab
+}
+
+// fastLog2PosF64 以256桶倒数查表与6阶无除法多项式计算正双精度数的以2为底对数
+// 入参: x 正双精度输入值, tab 只读对数指数查找表
+// 返回: float64 满精度近似log2(x)
+func fastLog2PosF64(x float64, tab *fastLogExpTable) float64 {
+	ub := math.Float64bits(x)
+	expRaw := int((ub >> 52) & 0x7ff)
+	if expRaw == 0 || expRaw == 0x7ff {
+		return math.Log2(x)
+	}
+	idx := (ub >> 44) & 0xff
+	m := math.Float64frombits((ub & 0x000fffffffffffff) | 0x3ff0000000000000)
+	d := m*tab.invC[idx] - 1.0
+	const invLn2 = 1.0 / math.Ln2
+	p := ((((((-1.0/6.0)*d+0.2)*d-0.25)*d+(1.0/3.0))*d-0.5)*d + 1.0) * d * invLn2
+	return float64(expRaw-1023) + tab.log2C[idx] + p
+}
+
+// fastExp2F64 以256桶查表与5阶泰勒多项式计算双精度以2为底指数值
+// 入参: z 双精度指数输入, tab 只读对数指数查找表
+// 返回: float64 满精度近似2^z
+func fastExp2F64(z float64, tab *fastLogExpTable) float64 {
+	if !(z >= -1000.0 && z <= 1000.0) {
+		return math.Exp2(z)
+	}
+	t := z * 256.0
+	var k int
+	if t >= 0 {
+		k = int(t + 0.5)
+	} else {
+		k = int(t - 0.5)
+	}
+	r := z - float64(k)*(1.0/256.0)
+	n := k >> 8
+	idx := k & 255
+	const (
+		c1 = math.Ln2
+		c2 = math.Ln2 * math.Ln2 / 2.0
+		c3 = math.Ln2 * math.Ln2 * math.Ln2 / 6.0
+		c4 = math.Ln2 * math.Ln2 * math.Ln2 * math.Ln2 / 24.0
+		c5 = math.Ln2 * math.Ln2 * math.Ln2 * math.Ln2 * math.Ln2 / 120.0
+	)
+	poly := ((((c5*r+c4)*r+c3)*r+c2)*r+c1)*r + 1.0
+	scale := math.Float64frombits(uint64(n+1023) << 52)
+	return scale * tab.exp2Tab[idx] * poly
+}
+
+// f64ExactToF32 执行Ziv中点防卫检验以判断近似双精度值舍入到单精度是否保证0ULP精确一致
+// 入参: y 近似双精度计算结果, guard 距离单精度舍入中点的双精度ULP安全边界宽度
+// 返回: float32 保证精确的单精度结果, bool 是否通过0ULP安全检验
+func f64ExactToF32(y float64, guard uint64) (float32, bool) {
+	ub := math.Float64bits(y)
+	exp := (ub >> 52) & 0x7ff
+	if exp <= 1023-125 || exp >= 1023+127 {
+		return 0, false
+	}
+	low29 := ub & 0x1fffffff
+	if low29-(0x10000000-guard) <= 2*guard {
+		return 0, false
+	}
+	return float32(y), true
+}
+
+// parallelRangeColor 将一维像素区间按parallelRows或指定并发度分片并行执行
+// 入参: n 总像素数, workers 指定并发度（<=0时自动接入parallelRows调度）, fn 处理闭开像素区间[s,e)的工作函数
+func parallelRangeColor(n, workers int, fn func(s, e int)) {
+	if n <= 0 {
+		return
+	}
+	if workers <= 0 {
+		const chunk = 1024
+		blocks := (n + chunk - 1) / chunk
+		parallelRows(chunk, blocks, func(b0, b1 int) {
+			s := b0 * chunk
+			e := min(b1*chunk, n)
+			if s < e {
+				fn(s, e)
+			}
+		})
+		return
+	}
+	nw := normalizeWorkers(workers)
+	if nw <= 1 || n < 65536 {
+		fn(0, n)
+		return
+	}
+	if maxW := n / 32768; nw > maxW {
+		nw = maxW
+	}
+	runWorkerSlots(nw, func(w int) {
+		s := w * n / nw
+		e := (w + 1) * n / nw
+		fn(s, e)
+	})
+}
+
+// linearToPQFastF32 使用查表多项式与Ziv0ULP检验将单精度线性光样本精确转换为PQ编码值
+// 入参: v 单精度线性光样本, it 目标峰值亮度（尼特）, tab 只读对数指数查找表
+// 返回: float32 与float32(linearToPQ(float64(v),it))逐比特0ULP一致的结果
+func linearToPQFastF32(v float32, it float64, tab *fastLogExpTable) float32 {
+	x := float64(v)
+	if x == 0 || math.IsNaN(x) {
+		return 0
+	}
+	neg := x < 0
+	if neg {
+		x = -x
+	}
+	l := x * it / 10000.0
+	if !(l > 1e-30 && l < 1e20) {
+		return float32(linearToPQ(float64(v), it))
+	}
+	const (
+		m1 = 2610.0 / 16384.0
+		m2 = 2523.0 / 32.0
+		c1 = 3424.0 / 4096.0
+		c2 = 2413.0 / 128.0
+		c3 = 2392.0 / 128.0
+	)
+	lm1 := fastExp2F64(m1*fastLog2PosF64(l, tab), tab)
+	y := fastExp2F64(m2*fastLog2PosF64((c1+c2*lm1)/(1.0+c3*lm1), tab), tab)
+	if res, ok := f64ExactToF32(y, 0x10000); ok {
+		if neg {
+			return -res
+		}
+		return res
+	}
+	return float32(linearToPQ(float64(v), it))
+}
+
+// pqToLinearFastF32 使用查表多项式与Ziv0ULP检验将单精度PQ编码值精确转换为线性光样本
+// 入参: v 单精度PQ样本, it 目标峰值亮度（尼特）, tab 只读对数指数查找表
+// 返回: float32 与float32(pqToLinear(float64(v),it))逐比特0ULP一致的结果
+func pqToLinearFastF32(v float32, it float64, tab *fastLogExpTable) float32 {
+	x := float64(v)
+	if x == 0 || math.IsNaN(x) {
+		return 0
+	}
+	neg := x < 0
+	if neg {
+		x = -x
+	}
+	if x >= 1.0 {
+		res := float32(10000.0 / it)
+		if neg {
+			return -res
+		}
+		return res
+	}
+	if x <= 6.72e-7 {
+		return float32(pqToLinear(float64(v), it))
+	}
+	const (
+		invM1 = 16384.0 / 2610.0
+		invM2 = 32.0 / 2523.0
+		c1    = 3424.0 / 4096.0
+		c2    = 2413.0 / 128.0
+		c3    = 2392.0 / 128.0
+	)
+	xp := fastExp2F64(invM2*fastLog2PosF64(x, tab), tab)
+	num := xp - c1
+	den := c2 - c3*xp
+	if num <= 1e-4 || den <= 1e-4 {
+		return float32(pqToLinear(float64(v), it))
+	}
+	y := fastExp2F64(invM1*fastLog2PosF64(num/den, tab), tab) * 10000.0 / it
+	guard := uint64(0x10000)
+	if num < 1e-2 {
+		guard = 0x100000
+	}
+	if res, ok := f64ExactToF32(y, guard); ok {
+		if neg {
+			return -res
+		}
+		return res
+	}
+	return float32(pqToLinear(float64(v), it))
+}
+
+// linearToHLGChannelFast 使用查表对数计算单通道HLG光电传递函数近似值
+// 入参: x 场景线性光样本值, tab 只读对数指数查找表
+// 返回: float64 近似HLG非线性样本值
+func linearToHLGChannelFast(x float64, tab *fastLogExpTable) float64 {
+	if x < 0 {
+		return -linearToHLGChannelFast(-x, tab)
+	}
+	if x <= 1.0/12.0 {
+		return math.Sqrt(3.0 * x)
+	}
+	return hlgA*(fastLog2PosF64(12.0*x-hlgB, tab)*math.Ln2) + hlgC
+}
+
+// hlgChannelToSceneFast 使用查表指数计算单通道HLG逆光电传递函数近似值
+// 入参: x HLG非线性样本值, tab 只读对数指数查找表
+// 返回: float64 近似场景线性光样本值
+func hlgChannelToSceneFast(x float64, tab *fastLogExpTable) float64 {
+	if x < 0 {
+		return -hlgChannelToSceneFast(-x, tab)
+	}
+	if x <= 0.5 {
+		return x * x / 3.0
+	}
+	const invLn2 = 1.0 / math.Ln2
+	return (fastExp2F64(((x-hlgC)/hlgA)*invLn2, tab) + hlgB) / 12.0
+}
+
 // applyTransferOETFPlane 对单个通道平面就地应用非HLG光电传递函数或伽马编码
 // 入参: plane 待就地转换的单精度平面切片, ce 目标色彩编码配置, it 目标峰值亮度（尼特）
 func applyTransferOETFPlane(plane []float32, ce ColorEncoding, it float64) {
-	if len(plane) == 0 {
+	n := len(plane)
+	if n == 0 {
 		return
 	}
 	if ce.HaveGamma {
@@ -2650,14 +3096,38 @@ func applyTransferOETFPlane(plane []float32, ce ColorEncoding, it float64) {
 		if gExp <= 0 {
 			return
 		}
-		for i, v := range plane {
-			fv := float64(v)
-			if fv < 0 {
-				plane[i] = float32(-math.Pow(-fv, gExp))
-			} else {
-				plane[i] = float32(math.Pow(fv, gExp))
+		tab := getFastLogExpTable()
+		parallelRangeColor(n, 0, func(s, e int) {
+			seg := plane[s:e]
+			for i, v := range seg {
+				fv := float64(v)
+				if fv == 0 || math.IsNaN(fv) || math.IsInf(fv, 0) {
+					if fv < 0 {
+						seg[i] = float32(-math.Pow(-fv, gExp))
+					} else {
+						seg[i] = float32(math.Pow(fv, gExp))
+					}
+					continue
+				}
+				neg := fv < 0
+				afv := fv
+				if neg {
+					afv = -afv
+				}
+				y := fastExp2F64(gExp*fastLog2PosF64(afv, tab), tab)
+				if res, ok := f64ExactToF32(y, 0x10000); ok {
+					if neg {
+						seg[i] = -res
+					} else {
+						seg[i] = res
+					}
+				} else if neg {
+					seg[i] = float32(-math.Pow(afv, gExp))
+				} else {
+					seg[i] = float32(math.Pow(afv, gExp))
+				}
 			}
-		}
+		})
 		return
 	}
 	switch ce.TransferFunction {
@@ -2666,19 +3136,47 @@ func applyTransferOETFPlane(plane []float32, ce ColorEncoding, it float64) {
 	case Transfer709:
 		linearTo709Slice(plane)
 	case TransferPQ:
-		for i, v := range plane {
-			plane[i] = float32(linearToPQ(float64(v), it))
-		}
+		tab := getFastLogExpTable()
+		parallelRangeColor(n, 0, func(s, e int) {
+			seg := plane[s:e]
+			for i, v := range seg {
+				seg[i] = linearToPQFastF32(v, it, tab)
+			}
+		})
 	case TransferDCI:
 		const inv26 = 1.0 / 2.6
-		for i, v := range plane {
-			fv := float64(v)
-			if fv < 0 {
-				plane[i] = float32(-math.Pow(-fv, inv26))
-			} else {
-				plane[i] = float32(math.Pow(fv, inv26))
+		tab := getFastLogExpTable()
+		parallelRangeColor(n, 0, func(s, e int) {
+			seg := plane[s:e]
+			for i, v := range seg {
+				fv := float64(v)
+				if fv == 0 || math.IsNaN(fv) || math.IsInf(fv, 0) {
+					if fv < 0 {
+						seg[i] = float32(-math.Pow(-fv, inv26))
+					} else {
+						seg[i] = float32(math.Pow(fv, inv26))
+					}
+					continue
+				}
+				neg := fv < 0
+				afv := fv
+				if neg {
+					afv = -afv
+				}
+				y := fastExp2F64(inv26*fastLog2PosF64(afv, tab), tab)
+				if res, ok := f64ExactToF32(y, 0x10000); ok {
+					if neg {
+						seg[i] = -res
+					} else {
+						seg[i] = res
+					}
+				} else if neg {
+					seg[i] = float32(-math.Pow(afv, inv26))
+				} else {
+					seg[i] = float32(math.Pow(afv, inv26))
+				}
 			}
-		}
+		})
 	}
 }
 
@@ -2710,39 +3208,61 @@ func applyTransferOETF(rPlane, gPlane, bPlane []float32, ce ColorEncoding, inten
 	if !ce.HaveGamma && ce.TransferFunction == TransferHLG {
 		gamma := 1.2 * math.Pow(1.111, math.Log2(it/1000.0))
 		invGamma := 1.0 / gamma
+		expM1 := invGamma - 1.0
+		tab := getFastLogExpTable()
 		if gPlane != nil && bPlane != nil {
 			wr, wg, wb := hlgLumaWeights(ce)
-			for i := range n {
-				r := float64(rPlane[i])
-				g := float64(gPlane[i])
-				b := float64(bPlane[i])
-				y := wr*r + wg*g + wb*b
-				if y > 1e-12 {
-					s := math.Pow(y, invGamma-1.0)
-					if invGamma < 1.0 && s > 1e6 {
-						s = 1e6
+			parallelRangeColor(n, 0, func(s, e int) {
+				for i := s; i < e; i++ {
+					r := float64(rPlane[i])
+					g := float64(gPlane[i])
+					b := float64(bPlane[i])
+					y := wr*r + wg*g + wb*b
+					if y > 1e-12 {
+						sc := fastExp2F64(expM1*fastLog2PosF64(y, tab), tab)
+						if invGamma < 1.0 && sc > 1e6 {
+							sc = 1e6
+						}
+						hr := linearToHLGChannelFast(r*sc, tab)
+						hg := linearToHLGChannelFast(g*sc, tab)
+						hb := linearToHLGChannelFast(b*sc, tab)
+						rOut, rOK := f64ExactToF32(hr, 0x10000)
+						gOut, gOK := f64ExactToF32(hg, 0x10000)
+						bOut, bOK := f64ExactToF32(hb, 0x10000)
+						if rOK && gOK && bOK {
+							rPlane[i], gPlane[i], bPlane[i] = rOut, gOut, bOut
+							continue
+						}
+						scExact := math.Pow(y, expM1)
+						if invGamma < 1.0 && scExact > 1e6 {
+							scExact = 1e6
+						}
+						rPlane[i] = float32(linearToHLGChannel(r * scExact))
+						gPlane[i] = float32(linearToHLGChannel(g * scExact))
+						bPlane[i] = float32(linearToHLGChannel(b * scExact))
+					} else {
+						rPlane[i], gPlane[i], bPlane[i] = 0, 0, 0
 					}
-					r *= s
-					g *= s
-					b *= s
-				} else {
-					r, g, b = 0, 0, 0
 				}
-				rPlane[i] = float32(linearToHLGChannel(r))
-				gPlane[i] = float32(linearToHLGChannel(g))
-				bPlane[i] = float32(linearToHLGChannel(b))
-			}
+			})
 			return
 		}
-		for i := range n {
-			v := float64(rPlane[i])
-			if v > 1e-12 {
-				v = math.Pow(v, invGamma)
-			} else {
-				v = 0
+		parallelRangeColor(n, 0, func(s, e int) {
+			for i := s; i < e; i++ {
+				v := float64(rPlane[i])
+				if v > 1e-12 {
+					lv := fastExp2F64(invGamma*fastLog2PosF64(v, tab), tab)
+					hv := linearToHLGChannelFast(lv, tab)
+					if out, ok := f64ExactToF32(hv, 0x10000); ok {
+						rPlane[i] = out
+						continue
+					}
+					rPlane[i] = float32(linearToHLGChannel(math.Pow(v, invGamma)))
+				} else {
+					rPlane[i] = 0
+				}
 			}
-			rPlane[i] = float32(linearToHLGChannel(v))
-		}
+		})
 		return
 	}
 	if gPlane != nil && bPlane != nil && n >= 16384 && runtime.GOMAXPROCS(0) > 1 {
@@ -2880,11 +3400,23 @@ func mergeLinearGrayPlanes(r, g, b []float32) {
 	})
 }
 
-// xybToSRGBRangeFused 在L1缓存窗口内对切片区间单趟融合执行XYB转线性sRGB、可选灰度合并与sRGB光电传递函数
+// xybToSRGBRangeFused 在单趟寄存器融合SIMD内核中将切片区间从XYB就地转换为sRGB（或灰度sRGB）
 // 入参: xPlane 输入X及输出R或灰度切片, yPlane 输入Y及输出G切片, bPlane 输入B及输出B切片, toGray 是否合并为灰度, base 预计算的XYB行参数
 func xybToSRGBRangeFused(xPlane, yPlane, bPlane []float32, toGray bool, base xybRowArgs) {
-	const chunk = 2048
 	n := len(xPlane)
+	if n == 0 {
+		return
+	}
+	if !toGray {
+		a := base
+		a.x = &xPlane[0]
+		a.y = &yPlane[0]
+		a.b = &bPlane[0]
+		a.n = int64(n)
+		xybToSRGBFusedSIMD(&a)
+		return
+	}
+	const chunk = 2048
 	for off := 0; off < n; off += chunk {
 		cnt := min(chunk, n-off)
 		a := base
@@ -2893,19 +3425,10 @@ func xybToSRGBRangeFused(xPlane, yPlane, bPlane []float32, toGray bool, base xyb
 		a.b = &bPlane[off]
 		a.n = int64(cnt)
 		xybToLinearSRGBSIMD(&a)
-		if toGray {
-			ga := mergeLinearGrayArgs{r: &xPlane[off], g: &yPlane[off], b: &bPlane[off], n: int64(cnt)}
-			mergeLinearGrayRowSIMD(&ga)
-			sa := srgbSliceArgs{plane: &xPlane[off], n: int64(cnt)}
-			srgbOETFSliceSIMD(&sa)
-			continue
-		}
-		sa0 := srgbSliceArgs{plane: &xPlane[off], n: int64(cnt)}
-		srgbOETFSliceSIMD(&sa0)
-		sa1 := srgbSliceArgs{plane: &yPlane[off], n: int64(cnt)}
-		srgbOETFSliceSIMD(&sa1)
-		sa2 := srgbSliceArgs{plane: &bPlane[off], n: int64(cnt)}
-		srgbOETFSliceSIMD(&sa2)
+		ga := mergeLinearGrayArgs{r: &xPlane[off], g: &yPlane[off], b: &bPlane[off], n: int64(cnt)}
+		mergeLinearGrayRowSIMD(&ga)
+		sa := srgbSliceArgs{plane: &xPlane[off], n: int64(cnt)}
+		srgbOETFSliceSIMD(&sa)
 	}
 }
 
@@ -3157,7 +3680,8 @@ func hlgChannelToScene(x float64) float64 {
 // applyTransferEOTFPlane 对单个通道平面就地应用非HLG电光传递函数或伽马解码
 // 入参: plane 待就地转换的单精度平面切片, ce 源色彩编码配置, it 目标峰值亮度（尼特）
 func applyTransferEOTFPlane(plane []float32, ce ColorEncoding, it float64) {
-	if len(plane) == 0 {
+	n := len(plane)
+	if n == 0 {
 		return
 	}
 	if ce.WantICC {
@@ -3166,36 +3690,104 @@ func applyTransferEOTFPlane(plane []float32, ce ColorEncoding, it float64) {
 	}
 	if ce.HaveGamma && ce.Gamma > 0 {
 		invG := 1.0 / ce.Gamma
-		for i, v := range plane {
-			fv := float64(v)
-			if fv < 0 {
-				plane[i] = float32(-math.Pow(-fv, invG))
-			} else {
-				plane[i] = float32(math.Pow(fv, invG))
+		tab := getFastLogExpTable()
+		parallelRangeColor(n, 0, func(s, e int) {
+			seg := plane[s:e]
+			for i, v := range seg {
+				fv := float64(v)
+				if fv == 0 || math.IsNaN(fv) || math.IsInf(fv, 0) {
+					if fv < 0 {
+						seg[i] = float32(-math.Pow(-fv, invG))
+					} else {
+						seg[i] = float32(math.Pow(fv, invG))
+					}
+					continue
+				}
+				neg := fv < 0
+				afv := fv
+				if neg {
+					afv = -afv
+				}
+				y := fastExp2F64(invG*fastLog2PosF64(afv, tab), tab)
+				if res, ok := f64ExactToF32(y, 0x10000); ok {
+					if neg {
+						seg[i] = -res
+					} else {
+						seg[i] = res
+					}
+				} else if neg {
+					seg[i] = float32(-math.Pow(afv, invG))
+				} else {
+					seg[i] = float32(math.Pow(afv, invG))
+				}
 			}
-		}
+		})
 		return
 	}
 	switch ce.TransferFunction {
 	case TransferSRGB:
 		srgbToLinearSlice(plane)
 	case Transfer709:
-		for i, v := range plane {
-			plane[i] = float32(bt709ToLinear(float64(v)))
-		}
-	case TransferPQ:
-		for i, v := range plane {
-			plane[i] = float32(pqToLinear(float64(v), it))
-		}
-	case TransferDCI:
-		for i, v := range plane {
-			fv := float64(v)
-			if fv < 0 {
-				plane[i] = float32(-math.Pow(-fv, 2.6))
-			} else {
-				plane[i] = float32(math.Pow(fv, 2.6))
+		const inv045 = 1.0 / 0.45
+		tab := getFastLogExpTable()
+		parallelRangeColor(n, 0, func(s, e int) {
+			seg := plane[s:e]
+			for i, v := range seg {
+				fv := float64(v)
+				if fv < 0.081 {
+					seg[i] = float32(fv / 4.5)
+					continue
+				}
+				u := (fv + 0.099) / 1.099
+				y := fastExp2F64(inv045*fastLog2PosF64(u, tab), tab)
+				if res, ok := f64ExactToF32(y, 0x10000); ok {
+					seg[i] = res
+				} else {
+					seg[i] = float32(bt709ToLinear(fv))
+				}
 			}
-		}
+		})
+	case TransferPQ:
+		tab := getFastLogExpTable()
+		parallelRangeColor(n, 0, func(s, e int) {
+			seg := plane[s:e]
+			for i, v := range seg {
+				seg[i] = pqToLinearFastF32(v, it, tab)
+			}
+		})
+	case TransferDCI:
+		tab := getFastLogExpTable()
+		parallelRangeColor(n, 0, func(s, e int) {
+			seg := plane[s:e]
+			for i, v := range seg {
+				fv := float64(v)
+				if fv == 0 || math.IsNaN(fv) || math.IsInf(fv, 0) {
+					if fv < 0 {
+						seg[i] = float32(-math.Pow(-fv, 2.6))
+					} else {
+						seg[i] = float32(math.Pow(fv, 2.6))
+					}
+					continue
+				}
+				neg := fv < 0
+				afv := fv
+				if neg {
+					afv = -afv
+				}
+				y := fastExp2F64(2.6*fastLog2PosF64(afv, tab), tab)
+				if res, ok := f64ExactToF32(y, 0x10000); ok {
+					if neg {
+						seg[i] = -res
+					} else {
+						seg[i] = res
+					}
+				} else if neg {
+					seg[i] = float32(-math.Pow(afv, 2.6))
+				} else {
+					seg[i] = float32(math.Pow(afv, 2.6))
+				}
+			}
+		})
 	}
 }
 
@@ -3232,39 +3824,68 @@ func applyTransferEOTFWorkers(rPlane, gPlane, bPlane []float32, ce ColorEncoding
 	n := len(rPlane)
 	if !ce.WantICC && !ce.HaveGamma && ce.TransferFunction == TransferHLG {
 		gamma := 1.2 * math.Pow(1.111, math.Log2(it/1000.0))
+		expM1 := gamma - 1.0
+		tab := getFastLogExpTable()
 		if gPlane != nil && bPlane != nil {
 			wr, wg, wb := hlgLumaWeights(ce)
-			for i := range n {
-				r := hlgChannelToScene(float64(rPlane[i]))
-				g := hlgChannelToScene(float64(gPlane[i]))
-				b := hlgChannelToScene(float64(bPlane[i]))
-				y := wr*r + wg*g + wb*b
-				if y > 1e-12 {
-					s := math.Pow(y, gamma-1.0)
-					if gamma < 1.0 && s > 1e6 {
-						s = 1e6
+			parallelRangeColor(n, workers, func(s, e int) {
+				for i := s; i < e; i++ {
+					rv, gv, bv := float64(rPlane[i]), float64(gPlane[i]), float64(bPlane[i])
+					r := hlgChannelToSceneFast(rv, tab)
+					g := hlgChannelToSceneFast(gv, tab)
+					b := hlgChannelToSceneFast(bv, tab)
+					y := wr*r + wg*g + wb*b
+					if y > 1e-12 {
+						sc := fastExp2F64(expM1*fastLog2PosF64(y, tab), tab)
+						if gamma < 1.0 && sc > 1e6 {
+							sc = 1e6
+						}
+						rOut, rOK := f64ExactToF32(r*sc, 0x10000)
+						gOut, gOK := f64ExactToF32(g*sc, 0x10000)
+						bOut, bOK := f64ExactToF32(b*sc, 0x10000)
+						if rOK && gOK && bOK {
+							rPlane[i], gPlane[i], bPlane[i] = rOut, gOut, bOut
+							continue
+						}
 					}
-					r *= s
-					g *= s
-					b *= s
-				} else {
-					r, g, b = 0, 0, 0
+					re := hlgChannelToScene(rv)
+					ge := hlgChannelToScene(gv)
+					be := hlgChannelToScene(bv)
+					ye := wr*re + wg*ge + wb*be
+					if ye > 1e-12 {
+						sc := math.Pow(ye, expM1)
+						if gamma < 1.0 && sc > 1e6 {
+							sc = 1e6
+						}
+						rPlane[i] = float32(re * sc)
+						gPlane[i] = float32(ge * sc)
+						bPlane[i] = float32(be * sc)
+					} else {
+						rPlane[i], gPlane[i], bPlane[i] = 0, 0, 0
+					}
 				}
-				rPlane[i] = float32(r)
-				gPlane[i] = float32(g)
-				bPlane[i] = float32(b)
-			}
+			})
 			return
 		}
-		for i := range n {
-			v := hlgChannelToScene(float64(rPlane[i]))
-			if v > 1e-12 {
-				v = math.Pow(v, gamma)
-			} else {
-				v = 0
+		parallelRangeColor(n, workers, func(s, e int) {
+			for i := s; i < e; i++ {
+				rv := float64(rPlane[i])
+				v := hlgChannelToSceneFast(rv, tab)
+				if v > 1e-12 {
+					lv := fastExp2F64(gamma*fastLog2PosF64(v, tab), tab)
+					if out, ok := f64ExactToF32(lv, 0x10000); ok {
+						rPlane[i] = out
+						continue
+					}
+				}
+				ve := hlgChannelToScene(rv)
+				if ve > 1e-12 {
+					rPlane[i] = float32(math.Pow(ve, gamma))
+				} else {
+					rPlane[i] = 0
+				}
 			}
-			rPlane[i] = float32(v)
-		}
+		})
 		return
 	}
 	nw := normalizeWorkers(workers)
@@ -3291,21 +3912,18 @@ func applyTransferEOTFWorkers(rPlane, gPlane, bPlane []float32, ce ColorEncoding
 	applyTransferEOTFPlane(bPlane, ce, it)
 }
 
-// rasterToXYBPlanes 将Raster颜色通道经线性化与色域适配转换为XYB三通道平面
-// 入参: raster 源光栅图像, ce 源色彩编码配置, iccProfile 可选内嵌ICC配置字节, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）, workers 并发工作Goroutine数量
-// 返回: []float32 X通道平面, []float32 Y通道平面, []float32 B通道平面
-func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim OpsinInverseMatrix, intensityTarget float32, workers int) (xPlane, yPlane, bPlane []float32) {
+// rasterToXYBIntoBufs 将Raster颜色通道经线性化与色域适配直接写入调用方预分配的三通道目标缓冲
+// 入参: raster 源光栅图像, ce 源色彩编码配置, iccProfile 可选内嵌ICC配置字节, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）, workers 并发工作Goroutine数量, dst 长度为raster.Width*raster.Height的三通道目标缓冲
+func rasterToXYBIntoBufs(raster *Raster, ce ColorEncoding, iccProfile []byte, oim OpsinInverseMatrix, intensityTarget float32, workers int, dst [3][]float32) {
 	n := raster.Width * raster.Height
 	srcPlanes := raster.floatPlanes(n)
+	r, g, b := dst[0][:n], dst[1][:n], dst[2][:n]
 	if ce.WantICC && len(iccProfile) > 0 {
 		var mtrc *iccMatrixTRC
 		if ce.RenderingIntent != IntentAbsolute && parseICCCICPOnly(iccProfile, ce.RenderingIntent) == nil {
 			mtrc = parseICCMatrixTRC(iccProfile)
 		}
 		if mtrc != nil {
-			r := make([]float32, n)
-			g := make([]float32, n)
-			b := make([]float32, n)
 			if mtrc.isGray || raster.ColorChannels == 1 {
 				src := srcPlanes[0]
 				for i := range n {
@@ -3325,32 +3943,29 @@ func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim 
 				}
 			}
 			linearSRGBToXYBInto(r, g, b, r, g, b, oim, intensityTarget, workers)
-			return r, g, b
+			return
 		}
 		linSRGB := defaultColorEncoding(false)
 		linSRGB.TransferFunction = TransferLinear
 		linSRGB.RenderingIntent = ce.RenderingIntent
 		cmsIn, _ := prepareCMYKPlanesForCMS(srcPlanes, raster.ExtraChannels, raster.ColorChannels, iccProfile)
 		if conv, ok := (builtinCMS{}).transformWithContext(ce, iccProfile, linSRGB, nil, cmsIn, raster.ColorChannels, intensityTarget, intensityTarget, oim); ok && len(conv) >= 3 {
-			linearSRGBToXYBInto(conv[0], conv[1], conv[2], conv[0], conv[1], conv[2], oim, intensityTarget, workers)
-			return conv[0], conv[1], conv[2]
+			linearSRGBToXYBInto(conv[0][:n], conv[1][:n], conv[2][:n], r, g, b, oim, intensityTarget, workers)
+			return
 		}
 	}
-	r := make([]float32, n)
-	g := make([]float32, n)
-	b := make([]float32, n)
 	if raster.ColorChannels == 1 {
-		copy(r, srcPlanes[0])
-		copy(g, srcPlanes[0])
-		copy(b, srcPlanes[0])
+		copy(r, srcPlanes[0][:n])
+		copy(g, srcPlanes[0][:n])
+		copy(b, srcPlanes[0][:n])
 	} else {
-		copy(r, srcPlanes[0])
-		copy(g, srcPlanes[1])
-		copy(b, srcPlanes[2])
+		copy(r, srcPlanes[0][:n])
+		copy(g, srcPlanes[1][:n])
+		copy(b, srcPlanes[2][:n])
 	}
 	if !ce.WantICC && ce.ColorSpace == ColorSpaceXYB {
 		unscaleXYBPlanes(r, g, b)
-		return r, g, b
+		return
 	}
 	applyTransferEOTFWorkers(r, g, b, ce, intensityTarget, workers)
 	if !ce.WantICC && raster.ColorChannels >= 3 {
@@ -3361,7 +3976,16 @@ func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim 
 		}
 	}
 	linearSRGBToXYBInto(r, g, b, r, g, b, oim, intensityTarget, workers)
-	return r, g, b
+}
+
+// rasterToXYBPlanes 将Raster颜色通道经线性化与色域适配转换为XYB三通道平面
+// 入参: raster 源光栅图像, ce 源色彩编码配置, iccProfile 可选内嵌ICC配置字节, oim Opsin逆矩阵与偏置参数, intensityTarget 目标峰值亮度（尼特）, workers 并发工作Goroutine数量
+// 返回: []float32 X通道平面, []float32 Y通道平面, []float32 B通道平面
+func rasterToXYBPlanes(raster *Raster, ce ColorEncoding, iccProfile []byte, oim OpsinInverseMatrix, intensityTarget float32, workers int) (xPlane, yPlane, bPlane []float32) {
+	n := raster.Width * raster.Height
+	dst := [3][]float32{make([]float32, n), make([]float32, n), make([]float32, n)}
+	rasterToXYBIntoBufs(raster, ce, iccProfile, oim, intensityTarget, workers, dst)
+	return dst[0], dst[1], dst[2]
 }
 
 // applyXYBToLinearTarget 将解码得到的XYB平面就地转换至目标色彩空间的线性光平面，灰度目标归并至首通道

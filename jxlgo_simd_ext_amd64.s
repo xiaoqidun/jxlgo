@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1629,5 +1629,49 @@ clut4d_avx2_next:
 	CMPQ AX, R12
 	JL clut4d_avx2_loop
 clut4d_avx2_done:
+	VZEROUPPER
+	RET
+
+DATA packRGB8Shuffle<>(SB)/4, $0x04020100
+DATA packRGB8Shuffle<>+4(SB)/4, $0x09080605
+DATA packRGB8Shuffle<>+8(SB)/4, $0x0e0d0c0a
+DATA packRGB8Shuffle<>+12(SB)/4, $0xffffffff
+GLOBL packRGB8Shuffle<>(SB), RODATA|NOPTR, $16
+
+TEXT ·packFloat32ToRGB8AVX2(SB), NOSPLIT, $0-16
+	MOVQ args+0(FP), DI
+	MOVQ 0(DI), R8
+	MOVQ 8(DI), R9
+	MOVQ 16(DI), R10
+	MOVQ 32(DI), R12
+	MOVQ 40(DI), CX
+	XORQ AX, AX
+	MOVQ CX, DX
+	ANDQ $-4, DX
+	CMPQ AX, DX
+	JGE packrgb8_done
+	LEAQ ·packFloatF64Consts(SB), R15
+	VBROADCASTSD 0(R15), Y10
+	VBROADCASTSD 8(R15), Y11
+	VBROADCASTSD 16(R15), Y12
+	VBROADCASTSD 32(R15), Y13
+	VMOVDQU packRGB8Shuffle<>(SB), X14
+packrgb8_loop:
+	PACK_F32X4_TO_INT32(R8, Y0, X0)
+	PACK_F32X4_TO_INT32(R9, Y1, X1)
+	PACK_F32X4_TO_INT32(R10, Y2, X2)
+	VPSLLD $8, X1, X1
+	VPOR X1, X0, X0
+	VPSLLD $16, X2, X2
+	VPOR X2, X0, X0
+	VPSHUFB X14, X0, X0
+	VMOVQ X0, 0(R12)
+	VPEXTRD $2, X0, 8(R12)
+	ADDQ $12, R12
+	ADDQ $4, AX
+	CMPQ AX, DX
+	JL packrgb8_loop
+packrgb8_done:
+	MOVQ AX, ret+8(FP)
 	VZEROUPPER
 	RET

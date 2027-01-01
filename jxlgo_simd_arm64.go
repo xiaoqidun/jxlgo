@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -354,6 +354,38 @@ func mat3F64ToF32NEON(args *mat3F64ToF32Args) int64
 //
 //go:noescape
 func clut3DTetraF64NEON(args *clut3DF64Args)
+
+// fdctCol4F64NEON 使用ARM64 NEON指令集2列并行执行双精度4行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func fdctCol4F64NEON(args *fdctColF64Args)
+
+// fdctLeeSplitF64NEON 使用ARM64 NEON指令集2列并行执行双精度大尺寸正向DCT的Lee偶奇行分解
+// 入参: args 源矩阵、偶奇目标矩阵、余弦缩放表、半行数、列数与未归一化标志参数结构体
+//
+//go:noescape
+func fdctLeeSplitF64NEON(args *fdctLeeSplitF64Args)
+
+// fdctLeeMergeF64NEON 使用ARM64 NEON指令集2列并行执行双精度大尺寸正向DCT的Lee偶奇行合并
+// 入参: args 偶奇输入矩阵、目标矩阵、半行数与列数参数结构体
+//
+//go:noescape
+func fdctLeeMergeF64NEON(args *fdctLeeMergeF64Args)
+
+// xybToSRGBFusedNEON 使用ARM64 NEON单趟寄存器融合将XYB三通道就地转换为sRGB，遇超大或非有限数时返回已完成像素数
+// 入参: args 三通道切片指针、长度、偏置与已缩放Opsin逆矩阵参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func xybToSRGBFusedNEON(args *xybRowArgs) int64
+
+// packFloat32ToRGB8NEON 使用ARM64 NEON双精度精确量化打包单精度三通道为24位RGB或BGR字节行
+// 入参: args 源三通道指针、目标字节指针与像素数参数结构体
+// 返回: int64 向量主循环已完成处理的像素数
+//
+//go:noescape
+func packFloat32ToRGB8NEON(args *packFloat32RowArgs) int64
 
 // clut4DF64NEON 使用ARM64 NEON指令集执行四维ICC查找表批量四线性张量积插值
 // 入参: args 四输入三或四输出通道指针、CLUT表指针、网格尺寸与步长参数结构体
@@ -1216,4 +1248,82 @@ func clut4DF64SIMD(args *clut4DF64Args) {
 		return
 	}
 	clut4DF64Go(args)
+}
+
+// xybToSRGBFusedSIMD 调用ARM64 NEON单趟寄存器融合实现将XYB三通道就地转换为sRGB
+// 入参: args 三通道切片指针、长度、偏置与已缩放Opsin逆矩阵参数结构体
+func xybToSRGBFusedSIMD(args *xybRowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := xybToSRGBFusedNEON(args)
+		if done >= args.n {
+			return
+		}
+		tail := *args
+		off := uintptr(done) * 4
+		tail.x = (*float32)(unsafe.Add(unsafe.Pointer(args.x), off))
+		tail.y = (*float32)(unsafe.Add(unsafe.Pointer(args.y), off))
+		tail.b = (*float32)(unsafe.Add(unsafe.Pointer(args.b), off))
+		tail.n = args.n - done
+		xybToSRGBFusedGo(&tail)
+		return
+	}
+	xybToSRGBFusedGo(args)
+}
+
+// fdctCol4F64SIMD 按列对齐调用ARM64 NEON或纯Go实现执行双精度4行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol4F64SIMD(args *fdctColF64Args) {
+	if args.cols > 0 && (args.cols&1) == 0 {
+		fdctCol4F64NEON(args)
+		return
+	}
+	fdctCol4F64Go(args)
+}
+
+// fdctLeeSplitF64SIMD 按列对齐调用ARM64 NEON或纯Go实现执行双精度Lee偶奇行分解
+// 入参: args 源矩阵、偶奇目标矩阵、余弦缩放表、半行数、列数与未归一化标志参数结构体
+func fdctLeeSplitF64SIMD(args *fdctLeeSplitF64Args) {
+	if args.cols > 0 && (args.cols&1) == 0 {
+		fdctLeeSplitF64NEON(args)
+		return
+	}
+	fdctLeeSplitF64Go(args)
+}
+
+// fdctLeeMergeF64SIMD 按列对齐调用ARM64 NEON或纯Go实现执行双精度Lee偶奇行合并
+// 入参: args 偶奇输入矩阵、目标矩阵、半行数与列数参数结构体
+func fdctLeeMergeF64SIMD(args *fdctLeeMergeF64Args) {
+	if args.cols > 0 && (args.cols&1) == 0 {
+		fdctLeeMergeF64NEON(args)
+		return
+	}
+	fdctLeeMergeF64Go(args)
+}
+
+// packFloat32ToRGB8SIMD 调用ARM64 NEON实现执行单精度三通道到24位RGB或BGR行打包
+// 入参: args 源三通道指针、目标字节指针与像素数参数结构体
+func packFloat32ToRGB8SIMD(args *packFloat32RowArgs) {
+	if args.n <= 0 {
+		return
+	}
+	if args.n >= 4 {
+		done := packFloat32ToRGB8NEON(args)
+		if done >= args.n {
+			return
+		}
+		off4 := uintptr(done) * 4
+		tail := packFloat32RowArgs{
+			r:   (*float32)(unsafe.Add(unsafe.Pointer(args.r), off4)),
+			g:   (*float32)(unsafe.Add(unsafe.Pointer(args.g), off4)),
+			b:   (*float32)(unsafe.Add(unsafe.Pointer(args.b), off4)),
+			dst: (*byte)(unsafe.Add(unsafe.Pointer(args.dst), uintptr(done)*3)),
+			n:   args.n - done,
+		}
+		packFloat32ToRGB8Go(&tail)
+		return
+	}
+	packFloat32ToRGB8Go(args)
 }

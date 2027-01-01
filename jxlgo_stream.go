@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -2045,12 +2045,21 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 	if frame.SaveAsReference > 3 {
 		return formatErrf("encoder", "frame %d save_as_reference out of range", se.frameCount)
 	}
+	fo := mergeFrameEncodeOptions(se.opts, frame.Options)
+	if err := validateEncodeOptions(fo); err != nil {
+		return err
+	}
+	wantIntOnly := (fo.Lossless || fo.Modular || (fo.Quality >= 100 && fo.Distance == 0)) &&
+		!fo.ModularXYB && fo.ChromaSubsampling == ChromaSubsamplingNone && !fo.PremultiplyAlpha && (!fo.DiscardInvisible || fo.Lossless)
+	if se.initialized && se.hdr.xybEncoded {
+		wantIntOnly = false
+	}
 	var r *Raster
 	var err error
 	if frame.Raster != nil {
 		r = frame.Raster
 	} else if frame.Image != nil {
-		r, err = RasterFromImage(frame.Image)
+		r, err = rasterFromImageMode(frame.Image, !wantIntOnly, wantIntOnly)
 		if err != nil {
 			return err
 		}
@@ -2060,10 +2069,8 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 	if err := validateRasterForEncode(r); err != nil {
 		return err
 	}
-	r = ensureFloatPlanes(r)
-	fo := mergeFrameEncodeOptions(se.opts, frame.Options)
-	if err := validateEncodeOptions(fo); err != nil {
-		return err
+	if !wantIntOnly {
+		r = ensureFloatPlanes(r)
 	}
 	if !se.initialized {
 		r = prepareRasterForEncode(r, fo)

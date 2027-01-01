@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1133,4 +1133,172 @@ hfsq_res_neon_loop:
 	BLT hfsq_res_neon_loop
 hfsq_res_neon_done:
 	MOVD R8, ret+8(FP)
+	RET
+
+TEXT ·fdctCol4F64NEON(SB), NOSPLIT, $0-8
+	MOVD args+0(FP), R0
+	MOVD 0(R0), R1
+	MOVD 8(R0), R2
+	MOVD 16(R0), R3
+	MOVD 24(R0), R4
+	MOVD 32(R0), R5
+	MOVD 40(R0), R6
+	CMP $0, R5
+	BLE fdct4_d2_done
+	ADD $496, R3, R8; VLD1R (R8), [V16.D2]
+	VLD1R (R3), [V17.D2]
+	ADD $8, R3, R8; VLD1R (R8), [V18.D2]
+	ADD $16, R3, R8; VLD1R (R8), [V19.D2]
+	ADD $24, R3, R8; VLD1R (R8), [V20.D2]
+	ADD $32, R3, R8; VLD1R (R8), [V21.D2]
+fdct4_d2_loop:
+	MOVD R1, R9
+	FMOVQ (R9), F0; ADD R4, R9
+	FMOVQ (R9), F1; ADD R4, R9
+	FMOVQ (R9), F2; ADD R4, R9
+	FMOVQ (R9), F3
+	VFADD V3.D2, V0.D2, V4.D2
+	VFSUB V3.D2, V0.D2, V5.D2
+	VFADD V2.D2, V1.D2, V6.D2
+	VFSUB V2.D2, V1.D2, V7.D2
+	VFADD V6.D2, V4.D2, V0.D2
+	VFSUB V6.D2, V4.D2, V2.D2
+	CBNZ R6, fdct4_d2_unscaled
+	VFMUL V16.D2, V0.D2, V0.D2
+	VFMUL V16.D2, V0.D2, V0.D2
+	VFMUL V16.D2, V2.D2, V2.D2
+	VFMUL V16.D2, V2.D2, V2.D2
+	VFMUL V20.D2, V5.D2, V1.D2
+	VFMUL V21.D2, V7.D2, V8.D2
+	VFADD V8.D2, V1.D2, V1.D2
+	VFADD V1.D2, V1.D2, V1.D2
+	VFMUL V21.D2, V5.D2, V3.D2
+	VFMUL V20.D2, V7.D2, V8.D2
+	VFSUB V8.D2, V3.D2, V3.D2
+	VFADD V3.D2, V3.D2, V3.D2
+	B fdct4_d2_store
+fdct4_d2_unscaled:
+	VFMUL V17.D2, V2.D2, V2.D2
+	VFMUL V18.D2, V5.D2, V1.D2
+	VFMUL V19.D2, V7.D2, V8.D2
+	VFADD V8.D2, V1.D2, V1.D2
+	VFMUL V19.D2, V5.D2, V3.D2
+	VFMUL V18.D2, V7.D2, V8.D2
+	VFSUB V8.D2, V3.D2, V3.D2
+fdct4_d2_store:
+	MOVD R2, R9
+	FMOVQ F0, (R9); ADD R4, R9
+	FMOVQ F1, (R9); ADD R4, R9
+	FMOVQ F2, (R9); ADD R4, R9
+	FMOVQ F3, (R9)
+	ADD $16, R1
+	ADD $16, R2
+	SUB $2, R5
+	CMP $0, R5
+	BGT fdct4_d2_loop
+fdct4_d2_done:
+	RET
+
+DATA fdctHalfF64Arm<>(SB)/8, $0x3fe0000000000000
+GLOBL fdctHalfF64Arm<>(SB), RODATA|NOPTR, $8
+
+TEXT ·fdctLeeSplitF64NEON(SB), NOSPLIT, $0-8
+	MOVD args+0(FP), R0
+	MOVD 0(R0), R1
+	MOVD 8(R0), R2
+	MOVD 16(R0), R3
+	MOVD 24(R0), R4
+	MOVD 32(R0), R5
+	MOVD 40(R0), R6
+	MOVD 48(R0), R12
+	CMP $0, R5
+	BLE fdct_lee_split_neon_done
+	LSL $3, R6, R7
+	LSL $1, R5, R8
+	SUB $1, R8, R8
+	MUL R7, R8, R8
+	ADD R1, R8, R9
+	MOVD $fdctHalfF64Arm<>(SB), R14
+	VLD1R (R14), [V5.D2]
+	CBNZ R12, fdct_lee_split_neon_unscaled_outer
+fdct_lee_split_neon_scaled_outer:
+	VLD1R (R4), [V4.D2]
+	ADD $8, R4
+	MOVD R9, R10
+	MOVD R6, R11
+fdct_lee_split_neon_scaled_inner:
+	FMOVQ (R1), F0; ADD $16, R1
+	FMOVQ (R10), F1; ADD $16, R10
+	VFADD V1.D2, V0.D2, V2.D2
+	VFSUB V1.D2, V0.D2, V3.D2
+	VFMUL V5.D2, V2.D2, V2.D2
+	VFMUL V4.D2, V3.D2, V3.D2
+	FMOVQ F2, (R2); ADD $16, R2
+	FMOVQ F3, (R3); ADD $16, R3
+	SUBS $2, R11, R11
+	BGT fdct_lee_split_neon_scaled_inner
+	SUB R7, R9, R9
+	SUBS $1, R5, R5
+	BGT fdct_lee_split_neon_scaled_outer
+	RET
+fdct_lee_split_neon_unscaled_outer:
+	VLD1R (R4), [V4.D2]
+	ADD $8, R4
+	MOVD R9, R10
+	MOVD R6, R11
+fdct_lee_split_neon_unscaled_inner:
+	FMOVQ (R1), F0; ADD $16, R1
+	FMOVQ (R10), F1; ADD $16, R10
+	VFADD V1.D2, V0.D2, V2.D2
+	VFSUB V1.D2, V0.D2, V3.D2
+	VFMUL V4.D2, V3.D2, V3.D2
+	FMOVQ F2, (R2); ADD $16, R2
+	FMOVQ F3, (R3); ADD $16, R3
+	SUBS $2, R11, R11
+	BGT fdct_lee_split_neon_unscaled_inner
+	SUB R7, R9, R9
+	SUBS $1, R5, R5
+	BGT fdct_lee_split_neon_unscaled_outer
+fdct_lee_split_neon_done:
+	RET
+
+TEXT ·fdctLeeMergeF64NEON(SB), NOSPLIT, $0-8
+	MOVD args+0(FP), R0
+	MOVD 0(R0), R1
+	MOVD 8(R0), R2
+	MOVD 16(R0), R3
+	MOVD 24(R0), R5
+	MOVD 32(R0), R6
+	CMP $0, R5
+	BLE fdct_lee_merge_neon_done
+	LSL $3, R6, R7
+	ADD R2, R7, R8
+	SUBS $1, R5, R5
+	BEQ fdct_lee_merge_neon_last
+fdct_lee_merge_neon_outer:
+	ADD R3, R7, R9
+	MOVD R6, R11
+fdct_lee_merge_neon_inner:
+	FMOVQ (R1), F0; ADD $16, R1
+	FMOVQ (R2), F1; ADD $16, R2
+	FMOVQ (R8), F2; ADD $16, R8
+	VFADD V2.D2, V1.D2, V1.D2
+	FMOVQ F0, (R3); ADD $16, R3
+	FMOVQ F1, (R9); ADD $16, R9
+	SUBS $2, R11, R11
+	BGT fdct_lee_merge_neon_inner
+	MOVD R9, R3
+	SUBS $1, R5, R5
+	BGT fdct_lee_merge_neon_outer
+fdct_lee_merge_neon_last:
+	ADD R3, R7, R9
+	MOVD R6, R11
+fdct_lee_merge_neon_last_inner:
+	FMOVQ (R1), F0; ADD $16, R1
+	FMOVQ (R2), F1; ADD $16, R2
+	FMOVQ F0, (R3); ADD $16, R3
+	FMOVQ F1, (R9); ADD $16, R9
+	SUBS $2, R11, R11
+	BGT fdct_lee_merge_neon_last_inner
+fdct_lee_merge_neon_done:
 	RET
