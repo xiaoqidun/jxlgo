@@ -29,20 +29,20 @@ var defaultInvGabKernels = buildInvGabKernels(defaultRestorationFilter().GabWeig
 // vardctEncSBWorkPool 复用VarDCT编码端64x64超块融合流水线工作区以消除worker级堆分配
 var vardctEncSBWorkPool sync.Pool
 
-// vardctEncSBWork 保存单个VarDCT编码worker在64x64超块原地融合流水线中复用的浮点与整数工作切片
+// vardctEncSBWork 保存单个VarDCT编码worker在64x64超块原地融合流水线中复用的单精度浮点与整数工作切片
 type vardctEncSBWork struct {
-	samp    []float64
-	rawY    []float64
-	scratch []float64
-	lf      []float64
+	samp    []float32
+	rawY    []float32
+	scratch []float32
+	lf      []float32
 	qY      []int32
 	qX      []int32
 	qB      []int32
-	resX    []float64
-	resB    []float64
-	sbRawX  []float64
-	sbRawB  []float64
-	sbRecY  []float64
+	resX    []float32
+	resB    []float32
+	sbRawX  []float32
+	sbRawB  []float32
+	sbRecY  []float32
 }
 
 // invGabKernel 保存单通道5x5对称逆Gaborish锐化滤波核的6个归一化权重与有效标志
@@ -91,18 +91,18 @@ func getVarDCTEncSBWork() *vardctEncSBWork {
 		return w
 	}
 	return &vardctEncSBWork{
-		samp:    make([]float64, 1024),
-		rawY:    make([]float64, 1024),
-		scratch: make([]float64, 4096),
-		lf:      make([]float64, 64),
+		samp:    make([]float32, 1024),
+		rawY:    make([]float32, 1024),
+		scratch: make([]float32, 4096),
+		lf:      make([]float32, 64),
 		qY:      make([]int32, 1024),
 		qX:      make([]int32, 1024),
 		qB:      make([]int32, 1024),
-		resX:    make([]float64, 1024),
-		resB:    make([]float64, 1024),
-		sbRawX:  make([]float64, 8192),
-		sbRawB:  make([]float64, 8192),
-		sbRecY:  make([]float64, 8192),
+		resX:    make([]float32, 1024),
+		resB:    make([]float32, 1024),
+		sbRawX:  make([]float32, 8192),
+		sbRawB:  make([]float32, 8192),
+		sbRecY:  make([]float32, 8192),
 	}
 }
 
@@ -438,8 +438,9 @@ func writeFrameHeader(bw *bitWriter, fh *frameHeader, hdr *codestreamHeader) err
 		if fh.width == 0 || fh.height == 0 {
 			return formatErr("frame", "zero cropped frame dimension")
 		}
-		if uint64(fh.width) > 1<<30 || uint64(fh.height) > 1<<30 || uint64(fh.width)*uint64(fh.height) > 1<<40 {
-			return formatErr("frame", "cropped frame dimensions exceed Level 10 limits")
+		maxIntU := uint64(int(^uint(0) >> 1))
+		if uint64(fh.width) > maxIntU || uint64(fh.height) > maxIntU || uint64(fh.width) > maxIntU/uint64(fh.height) {
+			return formatErr("frame", "cropped frame dimensions overflow")
 		}
 		if fh.frameType != FrameReferenceOnly {
 			if err := bw.writeU32(packSigned(fh.x0), 0, 8, 256, 11, 2304, 14, 18688, 30); err != nil {
@@ -921,6 +922,63 @@ func extractLF(coeffs []float64, dctType int) []float64 {
 	out := make([]float64, info.coveredX*info.coveredY)
 	extractLFInto(coeffs, out, nil, dctType)
 	return out
+}
+
+// extractLFIntoF32 从单精度变长DCT块的变换系数中反缩放并提取8x8网格级别的低频直流值写入目标切片
+// 入参: coeffs 单精度正向变换系数切片, out 单精度目标低频直流切片, scratch 可选复用的单精度临时缓冲, dctType 变长DCT类型编号
+func extractLFIntoF32(coeffs, out, scratch []float32, dctType int) {
+	info := dctTypes[dctType]
+	if !info.isLargeDCT || (info.coveredX == 1 && info.coveredY == 1) {
+		out[0] = coeffs[0]
+		return
+	}
+	cx := info.coeffCols / 8
+	cy := info.coeffRows / 8
+	n := cx * cy
+	sfRow := &llfScaleTableF32[bits.TrailingZeros(uint(info.coeffRows))-3]
+	sfCol := &llfScaleTableF32[bits.TrailingZeros(uint(info.coeffCols))-3]
+	if n == 2 {
+		s0 := coeffs[0]
+		s1 := coeffs[1] / sfCol[1]
+		out[0] = s0 + s1
+		out[1] = s0 - s1
+		return
+	}
+	if n == 4 && cy == 2 && cx == 2 {
+		s00 := coeffs[0]
+		s01 := coeffs[1] / sfCol[1]
+		s10 := coeffs[info.coeffCols] / sfRow[1]
+		s11 := coeffs[info.coeffCols+1] / (sfRow[1] * sfCol[1])
+		a0, a1 := s00+s01, s00-s01
+		b0, b1 := s10+s11, s10-s11
+		out[0] = a0 + b0
+		out[1] = a1 + b1
+		out[2] = a0 - b0
+		out[3] = a1 - b1
+		return
+	}
+	var scaledBuf [64]float32
+	var scaled []float32
+	var idctScratch []float32
+	if n <= len(scaledBuf) {
+		scaled = scaledBuf[:n]
+		idctScratch = scratch
+	} else if len(scratch) >= 3*n {
+		scaled = scratch[:n]
+		idctScratch = scratch[n:]
+	} else {
+		scaled = make([]float32, n)
+		idctScratch = scratch
+	}
+	for y := range cy {
+		invSY := float32(1.0) / sfRow[y]
+		sOff := y * info.coeffCols
+		dOff := y * cx
+		for x := range cx {
+			scaled[dOff+x] = coeffs[sOff+x] * (invSY / sfCol[x])
+		}
+	}
+	idct2DIntoF32(scaled, out, info.coveredY, info.coveredX, idctScratch)
 }
 
 // buildInvGabKernels 根据三通道Gaborish权重通过16x16频域精确求逆预计算5x5对称逆卷积核
@@ -1490,6 +1548,49 @@ func pruneTailACCoeffsInv(raw, invDQ []float64, qArr []int32, order []uint32, nu
 	return lastK >= numBlocks
 }
 
+// pruneTailACCoeffsInvF32 按扫描顺序与单精度倒数步长表倒序裁剪高频块尾部孤立微弱正负1系数以节省游程比特
+// 入参: raw 单精度原始变换系数, invDQ 对应通道单精度反量化步长倒数矩阵, qArr 待就地裁剪的量化整数系数, order 系数扫描顺序表, numBlocks 覆盖的8x8块数, invMul 通道量化步长乘数倒数, qb 偏置因子
+// 返回: bool 裁剪后是否仍存在非零交流系数
+func pruneTailACCoeffsInvF32(raw, invDQ []float32, qArr []int32, order []uint32, numBlocks int, invMul, qb float32) bool {
+	size := len(order)
+	lastK := size - 1
+	for lastK >= numBlocks && qArr[order[lastK]] == 0 {
+		lastK--
+	}
+	qbThresh := qb + 0.28
+	for lastK >= numBlocks {
+		pos := order[lastK]
+		qv := qArr[pos]
+		if qv != 1 && qv != -1 {
+			break
+		}
+		invStep := invMul * invDQ[pos]
+		if invStep <= 0 {
+			break
+		}
+		absRaw := raw[pos] * invStep
+		if absRaw < 0 {
+			absRaw = -absRaw
+		}
+		prevK := lastK - 1
+		for prevK >= numBlocks && qArr[order[prevK]] == 0 {
+			prevK--
+		}
+		zeroGap := lastK - prevK - 1
+		var thresh float32 = 0.72
+		if zeroGap >= 6 {
+			thresh = 0.80
+		}
+		if absRaw < thresh && absRaw < qbThresh {
+			qArr[pos] = 0
+			lastK = prevK
+			continue
+		}
+		break
+	}
+	return lastK >= numBlocks
+}
+
 // buildPassOrders 根据单个Pass的系数非零活跃度统计为高频扫描组构建自适应系数扫描顺序与Lehmer置换表
 // 入参: vd VarDCT帧数据结构, passCoeffs 当前Pass各通道块量化系数, effort 编码努力等级
 // 返回: uint32 启用的自定义扫描顺序位掩码, [13][3][]uint32 各扫描组及通道最终系数顺序, [13][3][]int 对应自然序的置换表
@@ -1682,6 +1783,146 @@ func dequantizeACCoeffLUT(qv int32, step, qbn float64, biasLUT *[129]float64) fl
 		qf = f - qbn/f
 	}
 	return qf * step
+}
+
+// dequantizeACCoeffLUTF32 使用单精度|qv|<=64偏置查表无除法将单个量化整数交流系数还原为单精度浮点值
+// 入参: qv 量化整数交流系数, step 单精度反量化步长, qbn 单精度高幅值偏置分子, biasLUT 单精度|qv|<=64偏置查表
+// 返回: float32 反量化后的单精度浮点交流系数
+func dequantizeACCoeffLUTF32(qv int32, step, qbn float32, biasLUT *[129]float32) float32 {
+	if qv == 0 {
+		return 0
+	}
+	var qf float32
+	if uint32(qv+64) <= 128 {
+		qf = biasLUT[qv+64]
+	} else {
+		f := float32(qv)
+		qf = f - qbn/f
+	}
+	return qf * step
+}
+
+// quantizeACBlockF32 使用SIMD单精度8路死区量化内核对整块VarDCT交流系数执行可选CfL融合量化与大系数哨兵精算
+// 入参: raw 单精度变换系数, invDQ 单精度反量化步长倒数矩阵, recY 可选单精度重建亮度交流系数（非空时先减kCfL*recY）, resOut 可选单精度CfL残差写出切片, qOut 目标量化整数切片, cCols 系数矩阵列数, cRows 系数矩阵行数, lfx 低频区宽度, lfy 低频区高度, invMul 通道量化乘数倒数, kCfL CfL预测斜率, qb 绝对值为1偏置因子, qbn 高幅值偏置分子, biasLUT64 双精度偏置查找表
+// 返回: bool 是否存在任意非零交流量化系数
+func quantizeACBlockF32(
+	raw, invDQ, recY, resOut []float32,
+	qOut []int32,
+	cCols, cRows, lfx, lfy int,
+	invMul, kCfL, qb, qbn float32,
+	biasLUT64 *[129]float64,
+) bool {
+	size := cCols * cRows
+	t01 := 0.5 * qb
+	t12 := 0.5 * (qb + 2.0 - 0.5*qbn)
+	args := quantACBlockF32Args{
+		raw:      &raw[0],
+		invDQ:    &invDQ[0],
+		qOut:     &qOut[0],
+		n:        int64(size),
+		invMul:   invMul,
+		kCfL:     kCfL,
+		t01:      t01,
+		t12:      t12,
+		deadZone: 0.56,
+	}
+	if recY != nil {
+		args.recY = &recY[0]
+		if resOut != nil {
+			args.resOut = &resOut[0]
+		}
+	}
+	if lfx == 1 && lfy == 1 {
+		savedRaw0 := raw[0]
+		raw[0] = 0
+		var savedRec0 float32
+		if recY != nil {
+			savedRec0 = recY[0]
+			recY[0] = 0
+		}
+		flags := quantizeACBlockF32SIMD(&args)
+		raw[0] = savedRaw0
+		if recY != nil {
+			recY[0] = savedRec0
+		}
+		qOut[0] = 0
+		if (flags & 2) == 0 {
+			return (flags & 1) != 0
+		}
+		anyNZ := (flags & 1) != 0
+		qb64, qbn64 := float64(qb), float64(qbn)
+		for pos := 1; pos < size; pos++ {
+			if qOut[pos] != math.MinInt32 {
+				continue
+			}
+			v := raw[pos]
+			if recY != nil {
+				v -= kCfL * recY[pos]
+			}
+			rn := float64(v) * float64(invMul*invDQ[pos])
+			qv := quantizeACCoeffSlow(rn, math.Abs(rn), qb64, qbn64, biasLUT64)
+			qOut[pos] = qv
+			if qv != 0 {
+				anyNZ = true
+			}
+		}
+		return anyNZ
+	}
+	flags := quantizeACBlockF32SIMD(&args)
+	for y := range lfy {
+		rOff := y * cCols
+		for x := range lfx {
+			qOut[rOff+x] = 0
+		}
+	}
+	if flags == 0 {
+		return false
+	}
+	if (flags & 2) == 0 {
+		for y := range cRows {
+			rOff := y * cCols
+			xStart := 0
+			if y < lfy {
+				xStart = lfx
+			}
+			for x := xStart; x < cCols; x++ {
+				if qOut[rOff+x] != 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	anyNZ := false
+	qb64, qbn64 := float64(qb), float64(qbn)
+	for y := range cRows {
+		rOff := y * cCols
+		xStart := 0
+		if y < lfy {
+			xStart = lfx
+		}
+		for x := xStart; x < cCols; x++ {
+			pos := rOff + x
+			qv := qOut[pos]
+			if qv == 0 {
+				continue
+			}
+			if qv == math.MinInt32 {
+				v := raw[pos]
+				if recY != nil {
+					v -= kCfL * recY[pos]
+				}
+				rn := float64(v) * float64(invMul*invDQ[pos])
+				qv = quantizeACCoeffSlow(rn, math.Abs(rn), qb64, qbn64, biasLUT64)
+				qOut[pos] = qv
+				if qv == 0 {
+					continue
+				}
+			}
+			anyNZ = true
+		}
+	}
+	return anyNZ
 }
 
 // quantizeACCoeff 结合死区阈值与反量化偏置模型对单个VarDCT交流系数执行最小误差量化
@@ -2330,7 +2571,7 @@ func encodeVarDCTCoreEx(
 			}
 		}
 	}()
-	estGroupTok := max(256, ((min(gd, codedW)+7)/8)*((min(gd, codedH)+7)/8)*24)
+	estGroupTok := max(256, min(65536, ((min(gd, codedW)+7)/8)*((min(gd, codedH)+7)/8)*48))
 	for p := range np {
 		passUsedOrders[p], passOrders[p], passPerms[p] = buildPassOrders(vd, passData[p], orderEffort)
 		passTokens[p] = make([][]entropyToken, numGroups)
@@ -2643,6 +2884,11 @@ func encodeVarDCTFrameDataEx(
 	var srcPoolBufs [3]*float32Buf
 	var srcP [3][]float32
 	directPadded := w == padW && h == padH
+	hasSub := fh.jpegUpsampling[0] != 0 || fh.jpegUpsampling[1] != 0 || fh.jpegUpsampling[2] != 0
+	srcAllocLen := w * h
+	if !hasSub {
+		srcAllocLen = padW * padH
+	}
 	if fh.doYCbCr {
 		rP := colorRaster.Planes[0]
 		gP, bP := rP, rP
@@ -2652,8 +2898,8 @@ func encodeVarDCTFrameDataEx(
 		srcP[0], srcP[1], srcP[2] = rgbToYCbCrWorkers(rP, gP, bP, opts.Workers)
 	} else if fh.frameType == FrameLF {
 		for c := range 3 {
-			srcPoolBufs[c] = getFilterBuf(w * h)
-			copy(srcPoolBufs[c].data, colorRaster.Planes[c][:w*h])
+			srcPoolBufs[c] = getFilterBuf(srcAllocLen)
+			copy(srcPoolBufs[c].data[:w*h], colorRaster.Planes[c][:w*h])
 			srcP[c] = srcPoolBufs[c].data
 		}
 	} else if !hdr.xybEncoded {
@@ -2664,13 +2910,13 @@ func encodeVarDCTFrameDataEx(
 		}
 		srcPlanes := [3][]float32{rP, gP, bP}
 		for c := range 3 {
-			srcPoolBufs[c] = getFilterBuf(w * h)
-			copy(srcPoolBufs[c].data, srcPlanes[c][:w*h])
+			srcPoolBufs[c] = getFilterBuf(srcAllocLen)
+			copy(srcPoolBufs[c].data[:w*h], srcPlanes[c][:w*h])
 			srcP[c] = srcPoolBufs[c].data
 		}
 	} else {
 		for c := range 3 {
-			srcPoolBufs[c] = getFilterBuf(w * h)
+			srcPoolBufs[c] = getFilterBuf(srcAllocLen)
 			srcP[c] = srcPoolBufs[c].data
 		}
 		rasterToXYBIntoBufs(colorRaster, hdr.colorEncoding, hdr.iccProfile, oim, hdr.toneMapping.IntensityTarget, opts.Workers, srcP)
@@ -2722,6 +2968,7 @@ func encodeVarDCTFrameDataEx(
 	q := vardctQuantizer{globalScale: gs, quantLF: qlf}
 	bctx := blockCtxMap{ctxMap: defaultBlockCtxMapValues, numBlockCtx: 15}
 	vd := initVarDCTFrameData(fh, lfDequant, q, bctx, corr)
+	vd.ensureBlockCoeffs()
 	dm := &dequantMatrices{}
 	var raw8 *rawDequant8x8
 	if fh.doYCbCr || !hdr.xybEncoded {
@@ -2774,7 +3021,8 @@ func encodeVarDCTFrameDataEx(
 	}
 	invQMScale := [3]float64{1.0 / qmScale[0], 1.0 / qmScale[1], 1.0 / qmScale[2]}
 	qbn := float64(oim.QuantBiasNumerator)
-	_, biasLUT64 := buildVarDCTBiasLUT(oim)
+	qbn32 := oim.QuantBiasNumerator
+	biasLUT32, biasLUT64 := buildVarDCTBiasLUT(oim)
 	var invHFMulLUT [257]float64
 	for m := 1; m <= 256; m++ {
 		invHFMulLUT[m] = invGS / float64(m)
@@ -2858,38 +3106,25 @@ func encodeVarDCTFrameDataEx(
 			if subBuf != nil {
 				putFilterBuf(subBuf)
 			}
-			invDQC := dm.invMatrix(dctTypes[dct8x8].quantIdx, c)
-			qbC := float64(oim.QuantBias[c])
+			invDQC := dm.invMatrixF32(dctTypes[dct8x8].quantIdx, c)
+			qbC := oim.QuantBias[c]
 			invMDC := 1.0 / mDC[c]
-			var samp, coeffs [64]float64
+			var coeffs [64]float32
 			for by := range cbh {
 				for bx := range cbw {
 					bi := by*cbw + bx
 					gbx := bx << vd.chanHShift[c]
 					gby := by << vd.chanVShift[c]
 					blkMul := vd.blockMeta[gby*vd.blocksW+gbx].hfMul
-					invMulC := float64(blkMul) * gsDiv65536 * invQMScale[c]
-					for dy := range 8 {
-						sOff := (by*8+dy)*cpw + bx*8
-						for dx := range 8 {
-							samp[dy*8+dx] = float64(cpad[sOff+dx])
-						}
-					}
-					samplesToTransformCoeffsInto(samp[:], coeffs[:], nil, dct8x8)
-					qdc := roundClampInt32(coeffs[0] * invMDC)
+					invMulC := float32(float64(blkMul) * gsDiv65536 * invQMScale[c])
+					samplesToTransformCoeffsStridedF32(cpad, cpw, bx*8, by*8, coeffs[:], nil, nil, dct8x8)
+					qdc := roundClampInt32(float64(coeffs[0]) * invMDC)
 					vd.lfQuant[c][bi] = qdc
 					vd.lfPlanes[c][bi] = float64(qdc) * mDC[c]
 					var qBuf [64]int32
-					anyAC := false
-					for pos := 1; pos < 64; pos++ {
-						qv := quantizeACCoeffInv(coeffs[pos], invMulC*invDQC[pos], qbC, qbn, &biasLUT64[c])
-						if qv != 0 {
-							qBuf[pos] = qv
-							anyAC = true
-						}
-					}
+					anyAC := quantizeACBlockF32(coeffs[:], invDQC, nil, nil, qBuf[:], 8, 8, 1, 1, invMulC, 0, qbC, qbn32, &biasLUT64[c])
 					if anyAC && effort >= 6 {
-						anyAC = pruneTailACCoeffsInv(coeffs[:], invDQC, qBuf[:], ord8, 1, invMulC, qbC)
+						anyAC = pruneTailACCoeffsInvF32(coeffs[:], invDQC, qBuf[:], ord8, 1, invMulC, qbC)
 					}
 					if anyAC {
 						qArr := subAlloc.alloc(64)
@@ -2904,7 +3139,8 @@ func encodeVarDCTFrameDataEx(
 	} else {
 		var padBufs [3]*float32Buf
 		var padded [3][]float32
-		if directPadded {
+		inPlacePad := !directPadded && srcPoolBufs[0] != nil
+		if directPadded || inPlacePad {
 			padded = srcP
 		} else {
 			for c := range 3 {
@@ -2917,6 +3153,34 @@ func encodeVarDCTFrameDataEx(
 				}
 			}()
 		}
+		if inPlacePad {
+			if err := runWorkers(ctx, opts.Workers, 3, func(_ context.Context, c int) error {
+				dst := padded[c]
+				for y := h - 1; y >= 0; y-- {
+					dOff := y * padW
+					sOff := y * w
+					if dOff != sOff {
+						copy(dst[dOff:dOff+w], dst[sOff:sOff+w])
+					}
+					if w < padW {
+						last := dst[dOff+w-1]
+						for x := w; x < padW; x++ {
+							dst[dOff+x] = last
+						}
+					}
+				}
+				if h < padH {
+					lastRow := dst[(h-1)*padW : h*padW]
+					for y := h; y < padH; y++ {
+						copy(dst[y*padW:(y+1)*padW], lastRow)
+					}
+				}
+				return nil
+			}); err != nil {
+				vd.release()
+				return nil, nil, err
+			}
+		}
 		numBlocksTotal := bw * bh
 		statSlab := getVarDCTF64Slab(6 * numBlocksTotal)
 		defer putVarDCTF64Slab(statSlab)
@@ -2925,6 +3189,7 @@ func encodeVarDCTFrameDataEx(
 			blkSum[c] = statSlab.data[c*numBlocksTotal : (c+1)*numBlocksTotal]
 			blkSumSq[c] = statSlab.data[(c+3)*numBlocksTotal : (c+4)*numBlocksTotal]
 		}
+		needCopyPad := !directPadded && !inPlacePad
 		if err := runBandWorkers(ctx, opts.Workers, bh, 4, func(by0, by1 int) {
 			for c := range 3 {
 				src := srcP[c]
@@ -2933,7 +3198,7 @@ func encodeVarDCTFrameDataEx(
 				bSq := blkSumSq[c]
 				for by := by0; by < by1; by++ {
 					yStart := by * 8
-					if !directPadded {
+					if needCopyPad {
 						for dy := range 8 {
 							y := yStart + dy
 							sy := min(y, h-1)
@@ -2968,7 +3233,7 @@ func encodeVarDCTFrameDataEx(
 			vd.release()
 			return nil, nil, err
 		}
-		if !directPadded {
+		if needCopyPad {
 			releaseSrcPool()
 		}
 		gd := fh.groupDim()
@@ -3182,19 +3447,21 @@ func encodeVarDCTFrameDataEx(
 				lfRawBuf.data[2*numBlocksTotal : 3*numBlocksTotal],
 			}
 		}
-		var dqCache [17][3][]float64
-		var invDQCache [17][3][]float64
+		var dqCacheF32 [17][3][]float32
+		var invDQCacheF32 [17][3][]float32
 		for qIdx := range 17 {
 			for c := range 3 {
-				dqCache[qIdx][c] = dm.matrix(qIdx, c)
-				invDQCache[qIdx][c] = dm.invMatrix(qIdx, c)
+				dqCacheF32[qIdx][c] = dm.matrixF32(qIdx, c)
+				invDQCacheF32[qIdx][c] = dm.invMatrixF32(qIdx, c)
 			}
 		}
 		doCfL := effort >= 5 && !fh.doYCbCr
 		needPrune := effort >= 6 && !force8x8
-		qbX := float64(oim.QuantBias[0])
-		qbY := float64(oim.QuantBias[1])
-		qbB := float64(oim.QuantBias[2])
+		qbX := oim.QuantBias[0]
+		qbY := oim.QuantBias[1]
+		qbB := oim.QuantBias[2]
+		kXLF32 := float32(kXLF)
+		kBLF32 := float32(kBLF)
 		type sbBlockRec struct {
 			bi      int
 			off     int
@@ -3234,25 +3501,24 @@ func encodeVarDCTFrameDataEx(
 							continue
 						}
 						info := dctTypes[meta.dctType]
-						cols, rows := info.cols, info.rows
 						cx, cy := info.coveredX, info.coveredY
 						cCols, cRows := info.coeffCols, info.coeffRows
 						lfx, lfy := cCols/8, cRows/8
 						size := cCols * cRows
-						if len(sampBuf) < size {
-							sampBuf = make([]float64, size)
+						if size > 64 && len(sampBuf) < size {
+							sampBuf = make([]float32, size)
 							wb.samp = sampBuf
 						}
 						if len(rawYBuf) < size {
-							rawYBuf = make([]float64, size)
+							rawYBuf = make([]float32, size)
 							wb.rawY = rawYBuf
 						}
 						if size > 64 && len(scratchBuf) < 4*size {
-							scratchBuf = make([]float64, 4*size)
+							scratchBuf = make([]float32, 4*size)
 							wb.scratch = scratchBuf
 						}
 						if cx*cy > len(lfBuf) {
-							lfBuf = make([]float64, cx*cy)
+							lfBuf = make([]float32, cx*cy)
 							wb.lf = lfBuf
 						}
 						if len(qYBuf) < size {
@@ -3262,24 +3528,23 @@ func encodeVarDCTFrameDataEx(
 							wb.qY, wb.qX, wb.qB = qYBuf, qXBuf, qBBuf
 						}
 						if needPrune && len(resXBuf) < size {
-							resXBuf = make([]float64, size)
-							resBBuf = make([]float64, size)
+							resXBuf = make([]float32, size)
+							resBBuf = make([]float32, size)
 							wb.resX, wb.resB = resXBuf, resBBuf
 						}
-						samp := sampBuf[:size]
 						rawY := rawYBuf[:size]
 						lfBlk := lfBuf[:cx*cy]
-						var rawX, rawB, recY []float64
+						var rawX, rawB, recY []float32
 						if doCfL {
 							if sbOff+size > len(sbRawXBuf) {
 								newCap := max(len(sbRawXBuf)*2, sbOff+size)
-								nx := make([]float64, newCap)
+								nx := make([]float32, newCap)
 								copy(nx, sbRawXBuf[:sbOff])
 								sbRawXBuf = nx
-								nb := make([]float64, newCap)
+								nb := make([]float32, newCap)
 								copy(nb, sbRawBBuf[:sbOff])
 								sbRawBBuf = nb
-								ny := make([]float64, newCap)
+								ny := make([]float32, newCap)
 								copy(ny, sbRecYBuf[:sbOff])
 								sbRecYBuf = ny
 								wb.sbRawX, wb.sbRawB, wb.sbRecY = sbRawXBuf, sbRawBBuf, sbRecYBuf
@@ -3289,79 +3554,61 @@ func encodeVarDCTFrameDataEx(
 							recY = sbRecYBuf[sbOff : sbOff+size]
 						} else {
 							if len(sbRawXBuf) < size {
-								sbRawXBuf = make([]float64, size)
-								sbRawBBuf = make([]float64, size)
-								sbRecYBuf = make([]float64, size)
+								sbRawXBuf = make([]float32, size)
+								sbRawBBuf = make([]float32, size)
+								sbRecYBuf = make([]float32, size)
 								wb.sbRawX, wb.sbRawB, wb.sbRecY = sbRawXBuf, sbRawBBuf, sbRecYBuf
 							}
 							rawX = sbRawXBuf[:size]
 							rawB = sbRawBBuf[:size]
 							recY = sbRecYBuf[:size]
 						}
-						srcY := padded[1]
-						for dy := range rows {
-							sOff := (by*8+dy)*padW + bx*8
-							dOff := dy * cols
-							sRow := srcY[sOff : sOff+cols]
-							dRow := samp[dOff : dOff+cols]
-							for dx := range cols {
-								dRow[dx] = float64(sRow[dx])
-							}
-						}
-						samplesToTransformCoeffsInto(samp, rawY, scratchBuf, int(meta.dctType))
-						extractLFInto(rawY, lfBlk, scratchBuf, int(meta.dctType))
+						px0, py0 := bx*8, by*8
+						dt := int(meta.dctType)
+						samplesToTransformCoeffsStridedF32(padded[1], padW, px0, py0, rawY, sampBuf, scratchBuf, dt)
+						extractLFIntoF32(rawY, lfBlk, scratchBuf, dt)
 						if resolveLF != nil {
 							if cx == 1 && cy == 1 {
-								lfRaw[1][bi] = lfBlk[0]
+								lfRaw[1][bi] = float64(lfBlk[0])
 							} else {
 								for dy := range cy {
 									for dx := range cx {
-										lfRaw[1][(by+dy)*bw+(bx+dx)] = lfBlk[dy*cx+dx]
+										lfRaw[1][(by+dy)*bw+(bx+dx)] = float64(lfBlk[dy*cx+dx])
 									}
 								}
 							}
 						} else {
 							if cx == 1 && cy == 1 {
-								qy := roundClampInt32(lfBlk[0] * invMDC1)
+								qy := roundClampInt32(float64(lfBlk[0]) * invMDC1)
 								vd.lfQuant[1][bi] = qy
 								vd.lfPlanes[1][bi] = float64(qy) * mDC[1]
 							} else {
 								for dy := range cy {
 									for dx := range cx {
 										idx := (by+dy)*bw + (bx + dx)
-										qy := roundClampInt32(lfBlk[dy*cx+dx] * invMDC1)
+										qy := roundClampInt32(float64(lfBlk[dy*cx+dx]) * invMDC1)
 										vd.lfQuant[1][idx] = qy
 										vd.lfPlanes[1][idx] = float64(qy) * mDC[1]
 									}
 								}
 							}
 						}
-						srcX := padded[0]
-						for dy := range rows {
-							sOff := (by*8+dy)*padW + bx*8
-							dOff := dy * cols
-							sRow := srcX[sOff : sOff+cols]
-							dRow := samp[dOff : dOff+cols]
-							for dx := range cols {
-								dRow[dx] = float64(sRow[dx])
-							}
-						}
-						samplesToTransformCoeffsInto(samp, rawX, scratchBuf, int(meta.dctType))
-						extractLFInto(rawX, lfBlk, scratchBuf, int(meta.dctType))
+						samplesToTransformCoeffsStridedF32(padded[0], padW, px0, py0, rawX, sampBuf, scratchBuf, dt)
+						extractLFIntoF32(rawX, lfBlk, scratchBuf, dt)
 						if resolveLF != nil {
 							if cx == 1 && cy == 1 {
-								lfRaw[0][bi] = lfBlk[0]
+								lfRaw[0][bi] = float64(lfBlk[0])
 							} else {
 								for dy := range cy {
 									for dx := range cx {
-										lfRaw[0][(by+dy)*bw+(bx+dx)] = lfBlk[dy*cx+dx]
+										lfRaw[0][(by+dy)*bw+(bx+dx)] = float64(lfBlk[dy*cx+dx])
 									}
 								}
 							}
 						} else {
 							if cx == 1 && cy == 1 {
 								recYLF := vd.lfPlanes[1][bi]
-								qx := roundClampInt32((lfBlk[0] - kXLF*recYLF) * invMDC0)
+								qx := roundClampInt32((float64(lfBlk[0]) - kXLF*recYLF) * invMDC0)
 								vd.lfQuant[0][bi] = qx
 								vd.lfPlanes[0][bi] = float64(qx)*mDC[0] + kXLF*recYLF
 							} else {
@@ -3369,39 +3616,29 @@ func encodeVarDCTFrameDataEx(
 									for dx := range cx {
 										idx := (by+dy)*bw + (bx + dx)
 										recYLF := vd.lfPlanes[1][idx]
-										qx := roundClampInt32((lfBlk[dy*cx+dx] - kXLF*recYLF) * invMDC0)
+										qx := roundClampInt32((float64(lfBlk[dy*cx+dx]) - kXLF*recYLF) * invMDC0)
 										vd.lfQuant[0][idx] = qx
 										vd.lfPlanes[0][idx] = float64(qx)*mDC[0] + kXLF*recYLF
 									}
 								}
 							}
 						}
-						srcB := padded[2]
-						for dy := range rows {
-							sOff := (by*8+dy)*padW + bx*8
-							dOff := dy * cols
-							sRow := srcB[sOff : sOff+cols]
-							dRow := samp[dOff : dOff+cols]
-							for dx := range cols {
-								dRow[dx] = float64(sRow[dx])
-							}
-						}
-						samplesToTransformCoeffsInto(samp, rawB, scratchBuf, int(meta.dctType))
-						extractLFInto(rawB, lfBlk, scratchBuf, int(meta.dctType))
+						samplesToTransformCoeffsStridedF32(padded[2], padW, px0, py0, rawB, sampBuf, scratchBuf, dt)
+						extractLFIntoF32(rawB, lfBlk, scratchBuf, dt)
 						if resolveLF != nil {
 							if cx == 1 && cy == 1 {
-								lfRaw[2][bi] = lfBlk[0]
+								lfRaw[2][bi] = float64(lfBlk[0])
 							} else {
 								for dy := range cy {
 									for dx := range cx {
-										lfRaw[2][(by+dy)*bw+(bx+dx)] = lfBlk[dy*cx+dx]
+										lfRaw[2][(by+dy)*bw+(bx+dx)] = float64(lfBlk[dy*cx+dx])
 									}
 								}
 							}
 						} else {
 							if cx == 1 && cy == 1 {
 								recYLF := vd.lfPlanes[1][bi]
-								qb := roundClampInt32((lfBlk[0] - kBLF*recYLF) * invMDC2)
+								qb := roundClampInt32((float64(lfBlk[0]) - kBLF*recYLF) * invMDC2)
 								vd.lfQuant[2][bi] = qb
 								vd.lfPlanes[2][bi] = float64(qb)*mDC[2] + kBLF*recYLF
 							} else {
@@ -3409,7 +3646,7 @@ func encodeVarDCTFrameDataEx(
 									for dx := range cx {
 										idx := (by+dy)*bw + (bx + dx)
 										recYLF := vd.lfPlanes[1][idx]
-										qb := roundClampInt32((lfBlk[dy*cx+dx] - kBLF*recYLF) * invMDC2)
+										qb := roundClampInt32((float64(lfBlk[dy*cx+dx]) - kBLF*recYLF) * invMDC2)
 										vd.lfQuant[2][idx] = qb
 										vd.lfPlanes[2][idx] = float64(qb)*mDC[2] + kBLF*recYLF
 									}
@@ -3418,30 +3655,14 @@ func encodeVarDCTFrameDataEx(
 						}
 						mulBase := invHFMulLUT[meta.hfMul]
 						invMulBase := float64(meta.hfMul) * gsDiv65536
-						mulY := mulBase * qmScale[1]
-						invMulY := invMulBase * invQMScale[1]
-						dqY := dqCache[info.quantIdx][1]
-						invDQY := invDQCache[info.quantIdx][1]
+						mulY32 := float32(mulBase * qmScale[1])
+						invMulY32 := float32(invMulBase * invQMScale[1])
+						dqY := dqCacheF32[info.quantIdx][1]
+						invDQY := invDQCacheF32[info.quantIdx][1]
 						qY := qYBuf[:size]
-						clear(qY)
-						anyY := false
-						for y := range cRows {
-							rOff := y * cCols
-							xStart := 0
-							if y < lfy {
-								xStart = lfx
-							}
-							for x := xStart; x < cCols; x++ {
-								pos := rOff + x
-								qv := quantizeACCoeffInv(rawY[pos], invMulY*invDQY[pos], qbY, qbn, &biasLUT64[1])
-								if qv != 0 {
-									qY[pos] = qv
-									anyY = true
-								}
-							}
-						}
+						anyY := quantizeACBlockF32(rawY, invDQY, nil, nil, qY, cCols, cRows, lfx, lfy, invMulY32, 0, qbY, qbn32, &biasLUT64[1])
 						if anyY && needPrune {
-							anyY = pruneTailACCoeffsInv(rawY, invDQY, qY, naturalCoeffOrder(info.orderID), lfx*lfy, invMulY, qbY)
+							anyY = pruneTailACCoeffsInvF32(rawY, invDQY, qY, naturalCoeffOrder(info.orderID), lfx*lfy, invMulY32, qbY)
 						}
 						if anyY {
 							outY := slabAlloc.alloc(size)
@@ -3450,60 +3671,41 @@ func encodeVarDCTFrameDataEx(
 							clear(recY)
 							for pos, qv := range outY {
 								if qv != 0 {
-									recY[pos] = dequantizeACCoeffLUT(qv, mulY*dqY[pos], qbn, &biasLUT64[1])
+									recY[pos] = dequantizeACCoeffLUTF32(qv, mulY32*dqY[pos], qbn32, &biasLUT32[1])
 								}
 							}
 						}
 						if !doCfL {
-							invMulX := invMulBase * invQMScale[0]
-							invMulB := invMulBase * invQMScale[2]
-							invDQX := invDQCache[info.quantIdx][0]
-							invDQB := invDQCache[info.quantIdx][2]
+							invMulX32 := float32(invMulBase * invQMScale[0])
+							invMulB32 := float32(invMulBase * invQMScale[2])
+							invDQX := invDQCacheF32[info.quantIdx][0]
+							invDQB := invDQCacheF32[info.quantIdx][2]
 							qX := qXBuf[:size]
 							qB := qBBuf[:size]
-							clear(qX)
-							clear(qB)
-							var resX, resB []float64
-							if needPrune {
-								resX = resXBuf[:size]
-								resB = resBBuf[:size]
-							}
-							anyX, anyB := false, false
-							for y := range cRows {
-								rOff := y * cCols
-								xStart := 0
-								if y < lfy {
-									xStart = lfx
-								}
-								for x := xStart; x < cCols; x++ {
-									pos := rOff + x
-									var ry float64
-									if anyY {
-										ry = recY[pos]
-									}
-									rx := rawX[pos] - kXLF*ry
-									rb := rawB[pos] - kBLF*ry
-									if needPrune {
-										resX[pos] = rx
-										resB[pos] = rb
-									}
-									vx := quantizeACCoeffInv(rx, invMulX*invDQX[pos], qbX, qbn, &biasLUT64[0])
-									if vx != 0 {
-										qX[pos] = vx
-										anyX = true
-									}
-									vb := quantizeACCoeffInv(rb, invMulB*invDQB[pos], qbB, qbn, &biasLUT64[2])
-									if vb != 0 {
-										qB[pos] = vb
-										anyB = true
-									}
+							var resX, resB []float32
+							var recYArg []float32
+							if anyY {
+								recYArg = recY
+								if needPrune {
+									resX = resXBuf[:size]
+									resB = resBBuf[:size]
 								}
 							}
+							anyX := quantizeACBlockF32(rawX, invDQX, recYArg, resX, qX, cCols, cRows, lfx, lfy, invMulX32, kXLF32, qbX, qbn32, &biasLUT64[0])
+							anyB := quantizeACBlockF32(rawB, invDQB, recYArg, resB, qB, cCols, cRows, lfx, lfy, invMulB32, kBLF32, qbB, qbn32, &biasLUT64[2])
 							if anyX && needPrune {
-								anyX = pruneTailACCoeffsInv(resX, invDQX, qX, naturalCoeffOrder(info.orderID), lfx*lfy, invMulX, qbX)
+								pruneSrcX := rawX
+								if anyY {
+									pruneSrcX = resX
+								}
+								anyX = pruneTailACCoeffsInvF32(pruneSrcX, invDQX, qX, naturalCoeffOrder(info.orderID), lfx*lfy, invMulX32, qbX)
 							}
 							if anyB && needPrune {
-								anyB = pruneTailACCoeffsInv(resB, invDQB, qB, naturalCoeffOrder(info.orderID), lfx*lfy, invMulB, qbB)
+								pruneSrcB := rawB
+								if anyY {
+									pruneSrcB = resB
+								}
+								anyB = pruneTailACCoeffsInvF32(pruneSrcB, invDQB, qB, naturalCoeffOrder(info.orderID), lfx*lfy, invMulB32, qbB)
 							}
 							if anyX {
 								outX := slabAlloc.alloc(size)
@@ -3520,8 +3722,8 @@ func encodeVarDCTFrameDataEx(
 						if anyY {
 							mulX := mulBase * qmScale[0]
 							mulB := mulBase * qmScale[2]
-							dqX := dqCache[info.quantIdx][0]
-							dqB := dqCache[info.quantIdx][2]
+							dqX := dqCacheF32[info.quantIdx][0]
+							dqB := dqCacheF32[info.quantIdx][2]
 							for y := range cRows {
 								rOff := y * cCols
 								xStart := 0
@@ -3530,22 +3732,22 @@ func encodeVarDCTFrameDataEx(
 								}
 								for x := xStart; x < cCols; x++ {
 									pos := rOff + x
-									ry := recY[pos]
+									ry := float64(recY[pos])
 									if ry == 0 {
 										continue
 									}
-									sx := mulX * dqX[pos]
-									sb := mulB * dqB[pos]
+									sx := mulX * float64(dqX[pos])
+									sb := mulB * float64(dqB[pos])
 									sx2 := sx * sx
 									sb2 := sb * sb
 									wx := 1.0 / (sx2 + 1e-8)
 									wb := 1.0 / (sb2 + 1e-8)
 									ry2 := ry * ry
 									sumYYX += wx * ry2
-									sumXY += wx * (rawX[pos] - kXLF*ry) * ry
+									sumXY += wx * (float64(rawX[pos]) - kXLF*ry) * ry
 									sumWX += wx * sx2
 									sumYYB += wb * ry2
-									sumBY += wb * (rawB[pos] - kBLF*ry) * ry
+									sumBY += wb * (float64(rawB[pos]) - kBLF*ry) * ry
 									sumWB += wb * sb2
 								}
 							}
@@ -3583,8 +3785,8 @@ func encodeVarDCTFrameDataEx(
 					}
 					vd.bFromY[ti] = db
 				}
-				kX := kXLF + float64(vd.xFromY[ti])*invColourFactor
-				kB := kBLF + float64(vd.bFromY[ti])*invColourFactor
+				kX32 := float32(kXLF + float64(vd.xFromY[ti])*invColourFactor)
+				kB32 := float32(kBLF + float64(vd.bFromY[ti])*invColourFactor)
 				for ri := range nSB {
 					rec := sbRecs[ri]
 					info := dctTypes[rec.dctType]
@@ -3593,60 +3795,36 @@ func encodeVarDCTFrameDataEx(
 					size := rec.size
 					rawX := sbRawXBuf[rec.off : rec.off+size]
 					rawB := sbRawBBuf[rec.off : rec.off+size]
-					var recY []float64
+					var recY, resX, resB []float32
 					if rec.hasRecY {
 						recY = sbRecYBuf[rec.off : rec.off+size]
+						if needPrune {
+							resX = resXBuf[:size]
+							resB = resBBuf[:size]
+						}
 					}
 					invMulBase := float64(rec.hfMul) * gsDiv65536
-					invMulX := invMulBase * invQMScale[0]
-					invMulB := invMulBase * invQMScale[2]
-					invDQX := invDQCache[info.quantIdx][0]
-					invDQB := invDQCache[info.quantIdx][2]
+					invMulX32 := float32(invMulBase * invQMScale[0])
+					invMulB32 := float32(invMulBase * invQMScale[2])
+					invDQX := invDQCacheF32[info.quantIdx][0]
+					invDQB := invDQCacheF32[info.quantIdx][2]
 					qX := qXBuf[:size]
 					qB := qBBuf[:size]
-					clear(qX)
-					clear(qB)
-					var resX, resB []float64
-					if needPrune {
-						resX = resXBuf[:size]
-						resB = resBBuf[:size]
-					}
-					anyX, anyB := false, false
-					for y := range cRows {
-						rOff := y * cCols
-						xStart := 0
-						if y < lfy {
-							xStart = lfx
-						}
-						for x := xStart; x < cCols; x++ {
-							pos := rOff + x
-							var ry float64
-							if recY != nil {
-								ry = recY[pos]
-							}
-							rx := rawX[pos] - kX*ry
-							rb := rawB[pos] - kB*ry
-							if needPrune {
-								resX[pos] = rx
-								resB[pos] = rb
-							}
-							vx := quantizeACCoeffInv(rx, invMulX*invDQX[pos], qbX, qbn, &biasLUT64[0])
-							if vx != 0 {
-								qX[pos] = vx
-								anyX = true
-							}
-							vb := quantizeACCoeffInv(rb, invMulB*invDQB[pos], qbB, qbn, &biasLUT64[2])
-							if vb != 0 {
-								qB[pos] = vb
-								anyB = true
-							}
-						}
-					}
+					anyX := quantizeACBlockF32(rawX, invDQX, recY, resX, qX, cCols, cRows, lfx, lfy, invMulX32, kX32, qbX, qbn32, &biasLUT64[0])
+					anyB := quantizeACBlockF32(rawB, invDQB, recY, resB, qB, cCols, cRows, lfx, lfy, invMulB32, kB32, qbB, qbn32, &biasLUT64[2])
 					if anyX && needPrune {
-						anyX = pruneTailACCoeffsInv(resX, invDQX, qX, naturalCoeffOrder(info.orderID), lfx*lfy, invMulX, qbX)
+						pruneSrcX := rawX
+						if recY != nil {
+							pruneSrcX = resX
+						}
+						anyX = pruneTailACCoeffsInvF32(pruneSrcX, invDQX, qX, naturalCoeffOrder(info.orderID), lfx*lfy, invMulX32, qbX)
 					}
 					if anyB && needPrune {
-						anyB = pruneTailACCoeffsInv(resB, invDQB, qB, naturalCoeffOrder(info.orderID), lfx*lfy, invMulB, qbB)
+						pruneSrcB := rawB
+						if recY != nil {
+							pruneSrcB = resB
+						}
+						anyB = pruneTailACCoeffsInvF32(pruneSrcB, invDQB, qB, naturalCoeffOrder(info.orderID), lfx*lfy, invMulB32, qbB)
 					}
 					if anyX {
 						outX := slabAlloc.alloc(size)

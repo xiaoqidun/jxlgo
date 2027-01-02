@@ -21,9 +21,6 @@ import (
 	"unicode/utf8"
 )
 
-// maxTOCSections 定义ISO/IEC 18181-1帧TOC允许的最大分段数上限
-const maxTOCSections = 65536
-
 // frameHeader 保存解码后的JXL帧头全部控制字段与派生状态标志
 type frameHeader struct {
 	frameType       FrameType
@@ -481,8 +478,9 @@ func readFrameHeader(br *bitReader, hdr *codestreamHeader, isPreview bool) (*fra
 		if fh.width == 0 || fh.height == 0 {
 			return nil, formatErr("frame", "zero cropped frame dimension")
 		}
-		if uint64(fh.width) > 1<<30 || uint64(fh.height) > 1<<30 || uint64(fh.width)*uint64(fh.height) > 1<<40 {
-			return nil, formatErr("frame", "cropped frame dimensions exceed Level 10 limits")
+		maxIntU := uint64(int(^uint(0) >> 1))
+		if uint64(fh.width) > maxIntU || uint64(fh.height) > maxIntU || uint64(fh.width) > maxIntU/uint64(fh.height) {
+			return nil, formatErr("frame", "cropped frame dimensions overflow")
 		}
 		if (fh.flags&FlagUseLFFrame) != 0 && (fh.x0 != 0 || fh.y0 != 0 || fh.width != imgW || fh.height != imgH) {
 			return nil, formatErr("frame", "use_lf_frame forbids custom crop")
@@ -701,25 +699,25 @@ func readFrameTOC(br *bitReader, numSections int) (*frameTOC, error) {
 // 入参: br 位流读取器, numSections 期望的分段总数, allowPartial 是否允许帧载荷长度小于TOC声明总长
 // 返回: *frameTOC 解析得到的帧TOC指针, error 格式或越界错误
 func readFrameTOCEx(br *bitReader, numSections int, allowPartial bool) (*frameTOC, error) {
-	return readFrameTOCExCtx(context.Background(), br, numSections, allowPartial, Limits{})
+	return readFrameTOCExCtx(context.Background(), br, numSections, allowPartial)
 }
 
-// readFrameTOCExCtx 在上下文取消与资源限制下解析帧TOC目录
-// 入参: ctx 用于取消控制的上下文, br 位流读取器, numSections 期望的分段总数, allowPartial 是否允许帧载荷长度小于TOC声明总长, limits 资源上限配置
-// 返回: *frameTOC 解析得到的帧TOC指针, error 取消、超限、格式或越界错误
-func readFrameTOCExCtx(ctx context.Context, br *bitReader, numSections int, allowPartial bool, limits Limits) (*frameTOC, error) {
-	return readFrameTOCWithRemCtx(ctx, br, numSections, uint64(len(br.data)), allowPartial, limits)
+// readFrameTOCExCtx 在上下文取消控制下解析帧TOC目录
+// 入参: ctx 用于取消控制的上下文, br 位流读取器, numSections 期望的分段总数, allowPartial 是否允许帧载荷长度小于TOC声明总长
+// 返回: *frameTOC 解析得到的帧TOC指针, error 取消、格式或越界错误
+func readFrameTOCExCtx(ctx context.Context, br *bitReader, numSections int, allowPartial bool) (*frameTOC, error) {
+	return readFrameTOCWithRemCtx(ctx, br, numSections, uint64(len(br.data)), allowPartial)
 }
 
-// readFrameTOCWithRemCtx 在上下文取消与资源限制下解析帧TOC目录，并按逻辑可用总长度availTotal校验分段总长
-// 入参: ctx 用于取消控制的上下文, br 位流读取器, numSections 期望的分段总数, availTotal 从位流起点算起的逻辑可用总字节数, allowPartial 是否允许帧载荷长度小于TOC声明总长, limits 资源上限配置
-// 返回: *frameTOC 解析得到的帧TOC指针, error 取消、超限、格式或越界错误
-func readFrameTOCWithRemCtx(ctx context.Context, br *bitReader, numSections int, availTotal uint64, allowPartial bool, limits Limits) (*frameTOC, error) {
+// readFrameTOCWithRemCtx 在上下文取消控制下解析帧TOC目录，并按逻辑可用总长度availTotal校验分段总长
+// 入参: ctx 用于取消控制的上下文, br 位流读取器, numSections 期望的分段总数, availTotal 从位流起点算起的逻辑可用总字节数, allowPartial 是否允许帧载荷长度小于TOC声明总长
+// 返回: *frameTOC 解析得到的帧TOC指针, error 取消、格式或越界错误
+func readFrameTOCWithRemCtx(ctx context.Context, br *bitReader, numSections int, availTotal uint64, allowPartial bool) (*frameTOC, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if numSections <= 0 || numSections > maxTOCSections {
+	if numSections <= 0 {
 		return nil, formatErr("toc", "invalid section count")
 	}
 	permuted, err := br.readBool()
@@ -729,7 +727,7 @@ func readFrameTOCWithRemCtx(ctx context.Context, br *bitReader, numSections int,
 	toc := &frameTOC{}
 	var perm []int
 	if permuted {
-		ed, err := newEntropyDecoderCtx(ctx, br, 8, limits, 0)
+		ed, err := newEntropyDecoderCtx(ctx, br, 8)
 		if err != nil {
 			return nil, err
 		}
@@ -930,7 +928,7 @@ func (fh *frameHeader) groupCounts() (numGroups, numLFGroups, numSections int) {
 	hiLF, nlfU := bits.Mul64(lfx, lfy)
 	maxIntU := uint64(int(^uint(0) >> 1))
 	if hiG != 0 || hiLF != 0 || ngU > maxIntU || nlfU > maxIntU {
-		return 0, 0, maxTOCSections + 1
+		return 0, 0, 0
 	}
 	numGroups = int(ngU)
 	numLFGroups = int(nlfU)
@@ -939,7 +937,7 @@ func (fh *frameHeader) groupCounts() (numGroups, numLFGroups, numSections int) {
 	} else {
 		hiP, gpU := bits.Mul64(ngU, uint64(fh.passes.NumPasses))
 		if hiP != 0 || gpU > maxIntU || nlfU > maxIntU-2 || gpU > maxIntU-2-nlfU {
-			return numGroups, numLFGroups, maxTOCSections + 1
+			return numGroups, numLFGroups, 0
 		}
 		numSections = int(2 + nlfU + gpU)
 	}

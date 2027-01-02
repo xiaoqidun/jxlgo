@@ -144,7 +144,7 @@ func filterBufBucket(n int) int {
 	return b - filterPlanePoolMinBits
 }
 
-// getFilterBuf 从分桶对象池获取或分配长度为n的临时浮点缓冲
+// getFilterBuf 从分桶对象池获取或按标准桶容量分配长度为n的临时浮点缓冲
 // 入参: n 所需浮点元素数量
 // 返回: *float32Buf 可用的浮点缓冲指针
 func getFilterBuf(n int) *float32Buf {
@@ -156,6 +156,8 @@ func getFilterBuf(n int) *float32Buf {
 			}
 			filterBufPools[idx].Put(b)
 		}
+		allocCap := 1 << (filterPlanePoolMinBits + idx)
+		return &float32Buf{data: make([]float32, n, allocCap)}
 	}
 	return &float32Buf{data: make([]float32, n)}
 }

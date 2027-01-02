@@ -1686,3 +1686,60 @@ xyb_srgb_neon_loop:
 xyb_srgb_neon_done:
 	MOVD R7, ret+8(FP)
 	RET
+
+TEXT ·transposeRectF32NEON(SB), NOSPLIT, $0-8
+	MOVD args+0(FP), R0
+	MOVD 0(R0), R11
+	MOVD 8(R0), R12
+	MOVD 16(R0), R3
+	MOVD 24(R0), R4
+	LSL $2, R4, R5
+	LSL $2, R3, R6
+	LSL $2, R5, R7
+	LSL $2, R6, R8
+	AND $-4, R3, R3
+	AND $-4, R4, R4
+
+	MOVD $0, R9
+tr_f32_neon_row4:
+	CMP R3, R9
+	BGE tr_f32_neon_done
+	MOVD R11, R13
+	MOVD R12, R14
+	MOVD $0, R10
+tr_f32_neon_col4:
+	CMP R4, R10
+	BGE tr_f32_neon_next_row
+	MOVD R13, R15
+	FMOVQ (R15), F0
+	ADD R5, R15
+	FMOVQ (R15), F1
+	ADD R5, R15
+	FMOVQ (R15), F2
+	ADD R5, R15
+	FMOVQ (R15), F3
+
+	TRANSPOSE_4X4_S4(V0, V1, V2, V3, V4, V5, V6, V7)
+
+	MOVD R14, R15
+	FMOVQ F4, (R15)
+	ADD R6, R15
+	FMOVQ F5, (R15)
+	ADD R6, R15
+	FMOVQ F6, (R15)
+	ADD R6, R15
+	FMOVQ F7, (R15)
+
+	ADD $16, R13
+	ADD R8, R14
+	ADD $4, R10
+	B tr_f32_neon_col4
+
+tr_f32_neon_next_row:
+	ADD R7, R11
+	ADD $16, R12
+	ADD $4, R9
+	B tr_f32_neon_row4
+
+tr_f32_neon_done:
+	RET

@@ -73,8 +73,6 @@ type StreamEncoder struct {
 	protoExtra    []ExtraChannelInfo
 	alphaIdx      int
 	writtenBytes  uint64
-	emittedBytes  uint64
-	invisPixels   uint64
 	pending       *streamPendingFrame
 	frameCount    int
 	savedSlot     [4]bool
@@ -104,8 +102,6 @@ type pushBoxExtractor struct {
 	nextJxlpIdx     uint32
 	jxlpLastIdx     uint32
 	jxlpPending     map[uint32][]byte
-	jxlpMem         uint64
-	usedMem         uint64
 	inCSBox         bool
 	inCSRem         uint64
 	inCSUnbounded   bool
@@ -218,12 +214,7 @@ func NewStreamEncoder(w io.Writer, info Info, opts *EncodeOptions) (*StreamEncod
 		}
 	}
 	if o.GainMap != nil {
-		if err := validateGainMap(o.GainMap, o.Limits); err != nil {
-			return nil, err
-		}
-	}
-	if info.Width > 0 && info.Height > 0 {
-		if err := checkLimitsPixels(o.Limits, uint64(info.Width), uint64(info.Height)); err != nil {
+		if err := validateGainMap(o.GainMap); err != nil {
 			return nil, err
 		}
 	}
@@ -279,33 +270,15 @@ func advanceInFlightSections(
 				padW = ((codedW + 7) / 8) * 8
 				padH = ((codedH + 7) / 8) * 8
 			}
-			inf.patches, err = decodePatchesCtx(ctx, lfGlobalBR, hdr, padW, padH, opts.Limits)
+			inf.patches, err = decodePatchesCtx(ctx, lfGlobalBR, hdr, padW, padH)
 			if err != nil {
 				return 0, err
-			}
-			if opts.StrictLevel && st.strictLevel == 5 {
-				maxL5Patches := min(uint64(1<<16), uint64(1024)+uint64(padW)*uint64(padH)/4)
-				if uint64(len(inf.patches)) > maxL5Patches {
-					return 0, formatErr("decoder", "patch count exceeds Level 5 limits")
-				}
 			}
 		}
 		if fh.flags&FlagSplines != 0 {
-			inf.splines, err = decodeSplinesCtx(ctx, lfGlobalBR, codedW, codedH, opts.Limits)
+			inf.splines, err = decodeSplinesCtx(ctx, lfGlobalBR, codedW, codedH)
 			if err != nil {
 				return 0, err
-			}
-			if opts.StrictLevel && st.strictLevel == 5 {
-				if len(inf.splines.splines) > 10000 {
-					return 0, formatErr("decoder", "spline count exceeds Level 5 limits")
-				}
-				var totalPts int
-				for _, sp := range inf.splines.splines {
-					totalPts += len(sp.points)
-					if totalPts > 1<<20 {
-						return 0, formatErr("decoder", "spline point count exceeds Level 5 limits")
-					}
-				}
 			}
 		}
 		if fh.flags&FlagNoise != 0 {
@@ -345,25 +318,13 @@ func advanceInFlightSections(
 			return 0, err
 		}
 		if hasGlobalTree {
-			numCh := uint64(hdr.colorChannels() + len(hdr.extraChannels))
-			if fh.doYCbCr || hdr.xybEncoded || fh.encoding == EncodingVarDCT {
-				numCh = uint64(3 + len(hdr.extraChannels))
-			}
-			maxNodes := min(uint64(1<<22), max(uint64(1024), uint64(codedW)*uint64(codedH)*numCh/16+1024))
-			if opts.StrictLevel && st.strictLevel == 5 {
-				maxNodes = min(maxNodes, uint64(1<<20))
-			}
-			effLim := normalizeLimits(opts.Limits)
-			if limitActive(effLim.MaxMemoryBytes) {
-				maxNodes = min(maxNodes, max(uint64(64), effLim.MaxMemoryBytes/32))
-			}
-			inf.globalTree, err = decodeMATreeCtx(ctx, lfGlobalBR, int(maxNodes), opts.Limits)
+			inf.globalTree, err = decodeMATreeCtx(ctx, lfGlobalBR)
 			if err != nil {
 				return 0, err
 			}
 		}
 		inf.gmod = initGlobalModularImage(hdr, fh)
-		if err := decodeModularSubstreamCtx(ctx, lfGlobalBR, inf.gmod, inf.globalTree, 0, fh.groupDim(), false, opts.Limits); err != nil {
+		if err := decodeModularSubstreamCtx(ctx, lfGlobalBR, inf.gmod, inf.globalTree, 0, fh.groupDim(), false); err != nil {
 			return 0, err
 		}
 		if fh.flags&FlagUseLFFrame != 0 {
@@ -400,11 +361,11 @@ func advanceInFlightSections(
 		}
 		lbr := sectionBR(1 + lfg)
 		if inf.vd != nil {
-			if err := decodeVarDCTLFGroupCtx(ctx, lbr, inf.vd, inf.gmod, inf.globalTree, fh, lfg, inf.numLFGroups, opts.Limits); err != nil {
+			if err := decodeVarDCTLFGroupCtx(ctx, lbr, inf.vd, inf.gmod, inf.globalTree, fh, lfg, inf.numLFGroups); err != nil {
 				return maxPasses, err
 			}
 		} else {
-			if err := decodeModularLFGroupCtx(ctx, lbr, inf.gmod, inf.globalTree, fh, lfg, inf.numLFGroups, opts.Limits); err != nil {
+			if err := decodeModularLFGroupCtx(ctx, lbr, inf.gmod, inf.globalTree, fh, lfg, inf.numLFGroups); err != nil {
 				return maxPasses, err
 			}
 		}
@@ -426,7 +387,7 @@ func advanceInFlightSections(
 		inf.lfSmoothed = true
 	}
 	if inf.vd != nil && maxPasses > 0 && !inf.hfGlobalDone && inf.lfGroupsCount == inf.numLFGroups && sectionAvail(1+inf.numLFGroups) {
-		if err := readVarDCTHFGlobal(ctx, sectionBR(1+inf.numLFGroups), inf.vd, inf.globalTree, fh, inf.numGroups, inf.numLFGroups, opts.Limits); err != nil {
+		if err := readVarDCTHFGlobal(ctx, sectionBR(1+inf.numLFGroups), inf.vd, inf.globalTree, fh, inf.numGroups, inf.numLFGroups); err != nil {
 			return maxPasses, err
 		}
 		inf.hfGlobalDone = true
@@ -460,7 +421,7 @@ func advanceInFlightSections(
 						return err
 					}
 				}
-				if err := decodeModularGroupCtx(runCtx, pbr, inf.gmod, inf.globalTree, fh, p, g, inf.numGroups, inf.numLFGroups, opts.Limits); err != nil {
+				if err := decodeModularGroupCtx(runCtx, pbr, inf.gmod, inf.globalTree, fh, p, g, inf.numGroups, inf.numLFGroups); err != nil {
 					return err
 				}
 				done[idx] = true
@@ -739,9 +700,6 @@ func renderInFlightPlanes(
 			cp[i] = append([]float32(nil), p...)
 		}
 		st.refs[fh.saveAsReference] = &refFrameBuffer{width: frameW, height: frameH, numColor: numColor, savedBeforeCT: true, planes: cp}
-		if err := checkSessionRefMemory(opts.Limits, st); err != nil {
-			return nil, err
-		}
 		if fh.frameType == FrameReferenceOnly {
 			return nil, nil
 		}
@@ -775,7 +733,7 @@ func renderInFlightPlanes(
 		if needPreBlendICC {
 			blendCMS := opts.CMS
 			if blendCMS == nil {
-				blendCMS = builtinCMS{limits: opts.Limits}
+				blendCMS = builtinCMS{}
 			}
 			assocIdx := findAssocAlphaIdx(hdr.extraChannels, numColor, planes)
 			if assocIdx >= 0 {
@@ -783,7 +741,7 @@ func renderInFlightPlanes(
 			}
 			var cmsOK bool
 			var cerr error
-			planes, _, _, numColor, cmsOK, cerr = convertOutputColorSpaceWithLimits(ctx, planes, true, hdr, nil, nil, 0, blendCMS, numColor, opts.Limits)
+			planes, _, _, numColor, cmsOK, cerr = convertOutputColorSpace(ctx, planes, true, hdr, nil, nil, 0, blendCMS, numColor)
 			if cerr != nil {
 				return nil, cerr
 			}
@@ -811,9 +769,6 @@ func renderInFlightPlanes(
 			cp[i] = append([]float32(nil), p...)
 		}
 		st.refs[fh.saveAsReference] = &refFrameBuffer{width: frameW, height: frameH, numColor: numColor, savedBeforeCT: false, planes: cp}
-		if err := checkSessionRefMemory(opts.Limits, st); err != nil {
-			return nil, err
-		}
 		return nil, nil
 	}
 	var canvas [][]float32
@@ -835,9 +790,6 @@ func renderInFlightPlanes(
 			cp[i] = append([]float32(nil), p...)
 		}
 		st.refs[fh.saveAsReference] = &refFrameBuffer{width: outW, height: outH, numColor: numColor, savedBeforeCT: false, planes: cp}
-		if err := checkSessionRefMemory(opts.Limits, st); err != nil {
-			return nil, err
-		}
 	}
 	if commitRefs && !(opts.Uncoalesced || fh.duration > 0 || fh.isLast) {
 		return nil, nil
@@ -1149,7 +1101,7 @@ func pushIsIncompleteErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrLimit) || errors.Is(err, ErrUnsupported) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, ErrUnsupported) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -1249,9 +1201,9 @@ func streamFrameExceedsLevel5(effW, effH uint64, name string, frameUseModular bo
 	return hdr.haveAnimation && duration > 0 && frameDurationExceedsLevel5(duration, hdr.animation)
 }
 
-// Feed 向PushDecoder追加一段新的输入字节切片并受Limits.MaxInputBytes与MaxMemoryBytes约束
+// Feed 向PushDecoder追加一段新的输入字节切片
 // 入参: chunk 新到达的压缩字节片段
-// 返回: error 解码器已关闭、输入已结束或超出资源限制时返回错误
+// 返回: error 解码器已关闭或输入已结束时返回错误
 func (p *PushDecoder) Feed(chunk []byte) error {
 	if p == nil {
 		return ErrClosed
@@ -1271,13 +1223,6 @@ func (p *PushDecoder) Feed(chunk []byte) error {
 	if carry != 0 {
 		return formatErr("stream", "input buffer overflow")
 	}
-	if err := checkLimitsInput(p.opts.Limits, total); err != nil {
-		return err
-	}
-	curBufMem := p.ext.usedMem + p.ext.jxlpMem + uint64(p.ext.rawLen()) + uint64(len(p.ext.csBuf)-p.ext.csPos) + uint64(len(chunk))
-	if err := checkLimitsMemory(p.opts.Limits, curBufMem, "push decoder buffer"); err != nil {
-		return err
-	}
 	p.ext.totalFed = total
 	p.ext.rawBuf = append(p.ext.rawBuf, chunk...)
 	return nil
@@ -1295,7 +1240,7 @@ func (p *PushDecoder) FinishInput() {
 
 // Step 驱动增量解码状态机向前推进一次，依次产出StreamBasicInfo、StreamPreview、StreamProgressive、StreamFrame与StreamComplete事件
 // 入参: ctx 用于取消控制的Context
-// 返回: StreamStatus 当前推进后的状态事件, error 取消、关闭、超限或确定性语法错误
+// 返回: StreamStatus 当前推进后的状态事件, error 取消、关闭或确定性语法错误
 func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -1396,7 +1341,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 			return StreamNeedMoreInput, nil
 		}
 		br := newBitReader(csAvail)
-		hdr, err := readCodestreamHeaderCtx(stepCtx, br, opts.Limits)
+		hdr, err := readCodestreamHeaderCtx(stepCtx, br)
 		if err != nil {
 			p.mu.Unlock()
 			emitWarnings()
@@ -1413,21 +1358,10 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 			}
 			return StreamNeedMoreInput, err
 		}
-		if opts.StrictLevel {
-			if err := validateStrictCodestreamLevel(hdr, ext.pc.level); err != nil {
-				p.mu.Unlock()
-				emitWarnings()
-				return StreamNeedMoreInput, err
-			}
-		}
 		ext.csPos += br.byteOffset()
 		ext.compactCS()
 		p.hdr = hdr
-		lvl := ext.pc.level
-		if lvl == 0 {
-			lvl = 5
-		}
-		p.st = decodeSessionState{strictLevel: lvl}
+		p.st = decodeSessionState{}
 		inf := infoFromHeaderAndContainer(hdr, ext.pc, opts)
 		p.info = &inf
 		p.lastMetaBoxes = len(ext.pc.boxes)
@@ -1493,21 +1427,13 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		prevHdr := *hdr
 		prevHdr.width = hdr.preview.Width
 		prevHdr.height = hdr.preview.Height
-		if opts.StrictLevel {
-			var prevInvis uint64
-			if err := validateStrictFrameLevel(&prevHdr, pfh, p.st.strictLevel, &prevInvis); err != nil {
-				p.mu.Unlock()
-				emitWarnings()
-				return StreamNeedMoreInput, err
-			}
-		}
-		numG, numLFG, numSec, err := checkFrameLimits(opts.Limits, &prevHdr, pfh)
+		numG, numLFG, numSec, err := checkFrameDims(&prevHdr, pfh)
 		if err != nil {
 			p.mu.Unlock()
 			emitWarnings()
 			return StreamNeedMoreInput, err
 		}
-		ptoc, err := readFrameTOCExCtx(stepCtx, br, numSec, true, opts.Limits)
+		ptoc, err := readFrameTOCExCtx(stepCtx, br, numSec, true)
 		if err != nil {
 			p.mu.Unlock()
 			emitWarnings()
@@ -1555,7 +1481,7 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 		if !opts.SkipPreview {
 			pfh.isLast = true
 			pfh.normalFrame = true
-			prevSt := decodeSessionState{invisFrameIdx: 1, strictLevel: p.st.strictLevel}
+			prevSt := decodeSessionState{invisFrameIdx: 1}
 			prevOpts := opts
 			prevOpts.AllowPartialFiles = eof && opts.AllowPartialFiles
 			prev, derr := decodeSingleFrame(stepCtx, payload, pfh, ptoc, numG, numLFG, numSec, &prevHdr, &prevSt, prevOpts, nil, nil)
@@ -1643,12 +1569,12 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 				}
 				return StreamNeedMoreInput, err
 			}
-			numG, numLFG, numSec, err := checkFrameLimits(opts.Limits, hdr, fh)
+			numG, numLFG, numSec, err := checkFrameDims(hdr, fh)
 			if err != nil {
 				p.mu.Unlock()
 				return StreamNeedMoreInput, err
 			}
-			toc, err := readFrameTOCExCtx(stepCtx, br, numSec, true, opts.Limits)
+			toc, err := readFrameTOCExCtx(stepCtx, br, numSec, true)
 			if err != nil {
 				p.mu.Unlock()
 				if !eof && pushIsIncompleteErr(err) {
@@ -1665,14 +1591,6 @@ func (p *PushDecoder) Step(ctx context.Context) (StreamStatus, error) {
 					return StreamComplete, nil
 				}
 				return StreamNeedMoreInput, err
-			}
-			if opts.StrictLevel {
-				invisPix := p.st.invisPixels
-				if err := validateStrictFrameLevel(hdr, fh, p.st.strictLevel, &invisPix); err != nil {
-					p.mu.Unlock()
-					return StreamNeedMoreInput, err
-				}
-				p.st.invisPixels = invisPix
 			}
 			ext.csPos += br.byteOffset()
 			ext.compactCS()
@@ -2025,7 +1943,7 @@ func (p *PushDecoder) Close() error {
 
 // AddFrame 向流式编码器推入下一帧并立即编码释放上一待定帧像素内存
 // 入参: ctx 取消与超时控制Context, frame 待编码单帧数据、时序与混合配置
-// 返回: error 编码器已关闭、通道布局不匹配、超限或编码写入错误
+// 返回: error 编码器已关闭、通道布局不匹配或编码写入错误
 func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -2109,30 +2027,12 @@ func (se *StreamEncoder) AddFrame(ctx context.Context, frame Frame) error {
 			}
 		}
 		r = prepareRasterForEncode(r, fo)
-		if se.writtenLevel == 5 {
-			upChk := resolveUpsampling(fo.Upsampling)
-			effWChk, effHChk := uint64(r.Width), uint64(r.Height)
-			if fo.AlreadyDownsampled && upChk > 1 {
-				effWChk *= uint64(upChk)
-				effHChk *= uint64(upChk)
-			}
-			frameUseModular := resolveFrameUseModular(r, fo, se.hdr, se.useModular)
-			if streamFrameExceedsLevel5(effWChk, effHChk, frame.Name, frameUseModular, fo, se.hdr, frame.Duration) {
-				return formatErr("encoder", "frame exceeds Level 5 stream header; set EncodeOptions.Level = 10 upfront")
-			}
-		}
 	}
 	up := resolveUpsampling(fo.Upsampling)
 	effW, effH := r.Width, r.Height
 	if fo.AlreadyDownsampled && up > 1 {
 		effW *= int(up)
 		effH *= int(up)
-	}
-	if err := checkLimitsPixels(se.opts.Limits, uint64(effW), uint64(effH)); err != nil {
-		return err
-	}
-	if err := checkCanvasMemoryLimit(se.opts.Limits, uint64(r.Width), uint64(r.Height), uint64(r.ColorChannels+len(r.ExtraChannels)), "stream encoder frame"); err != nil {
-		return err
 	}
 	haveCrop := frame.X0 != 0 || frame.Y0 != 0 || effW != se.canvasW || effH != se.canvasH
 	numExtra := len(se.hdr.extraChannels)
@@ -2368,9 +2268,9 @@ func (e *pushBoxExtractor) compactCS() {
 	}
 }
 
-// pumpCtx 在上下文取消与资源限制下将新喂入的原始输入字节增量拆包为码流与容器元数据
+// pumpCtx 在上下文取消控制下将新喂入的原始输入字节增量拆包为码流与容器元数据
 // 入参: ctx 用于取消控制的上下文, eof 输入是否已结束, opts 解码选项
-// 返回: bool 签名及前导结构是否已就绪, error 取消、格式或资源超限错误
+// 返回: bool 签名及前导结构是否已就绪, error 取消或格式错误
 func (e *pushBoxExtractor) pumpCtx(ctx context.Context, eof bool, opts DecodeOptions) (bool, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -2415,7 +2315,6 @@ func (e *pushBoxExtractor) pumpCtx(ctx context.Context, eof bool, opts DecodeOpt
 				break
 			}
 			e.csBuf = append(e.csBuf, part...)
-			e.jxlpMem -= uint64(len(part))
 			delete(e.jxlpPending, e.nextJxlpIdx)
 			e.nextJxlpIdx++
 		}
@@ -2619,19 +2518,11 @@ func (e *pushBoxExtractor) pumpCtx(ctx context.Context, eof bool, opts DecodeOpt
 					break
 				}
 			}
-			nextMem, carry := bits.Add64(e.usedMem+e.jxlpMem, partLen, 0)
-			if carry != 0 {
-				nextMem = math.MaxUint64
-			}
-			if err := checkLimitsMemory(opts.Limits, nextMem, "out-of-order jxlp buffer"); err != nil {
-				return false, err
-			}
 			part := append([]byte(nil), raw[hdrLen+4:hdrLen+4+partLen]...)
 			if e.jxlpPending == nil {
 				e.jxlpPending = make(map[uint32][]byte)
 			}
 			e.jxlpPending[seqIdx] = part
-			e.jxlpMem += partLen
 			e.seenJxlp = true
 			e.seenCodestream = true
 			if isLast {
@@ -2683,9 +2574,9 @@ func (e *pushBoxExtractor) pumpCtx(ctx context.Context, eof bool, opts DecodeOpt
 	return true, nil
 }
 
-// consumeMetaBoxCtx 在上下文取消与资源限制下解析完整到达的非码流容器盒并挂载到增量parsedContainer结构中
+// consumeMetaBoxCtx 在上下文取消控制下解析完整到达的非码流容器盒并挂载到增量parsedContainer结构中
 // 入参: ctx 用于取消控制的上下文, boxType 4字节盒类型, payload 盒载荷切片, boxOff 盒起始字节偏移, unbounded 盒头是否声明为无界盒, opts 解码选项
-// 返回: error 取消、盒格式或限额错误
+// 返回: error 取消或盒格式错误
 func (e *pushBoxExtractor) consumeMetaBoxCtx(ctx context.Context, boxType [4]byte, payload []byte, boxOff int64, unbounded bool, opts DecodeOptions) error {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -2735,32 +2626,6 @@ func (e *pushBoxExtractor) consumeMetaBoxCtx(ctx context.Context, boxType [4]byt
 	effType := boxType
 	effData := payload
 	compressed := false
-	remLimits := func(msg string) (Limits, error) {
-		eff := normalizeLimits(opts.Limits)
-		remLim := eff
-		if limitActive(eff.MaxMemoryBytes) {
-			if e.usedMem >= eff.MaxMemoryBytes {
-				req, carry := bits.Add64(e.usedMem, 1, 0)
-				if carry != 0 {
-					req = math.MaxUint64
-				}
-				return remLim, limitErr("memory", eff.MaxMemoryBytes, req, msg)
-			}
-			remLim.MaxMemoryBytes = eff.MaxMemoryBytes - e.usedMem
-		}
-		return remLim, nil
-	}
-	addUsedMem := func(n uint64, msg string) error {
-		nextMem, carry := bits.Add64(e.usedMem, n, 0)
-		if carry != 0 {
-			nextMem = math.MaxUint64
-		}
-		if err := checkLimitsMemory(opts.Limits, nextMem, msg); err != nil {
-			return err
-		}
-		e.usedMem = nextMem
-		return nil
-	}
 	if boxType == [4]byte{'b', 'r', 'o', 'b'} {
 		if len(payload) < 4 {
 			return formatErr("container", "truncated brob box")
@@ -2769,19 +2634,12 @@ func (e *pushBoxExtractor) consumeMetaBoxCtx(ctx context.Context, boxType [4]byt
 		if isForbiddenBrobType(effType) {
 			return formatErr("container", "invalid compressed box type in brob")
 		}
-		remLim, err := remLimits("brob decompressed box exceeds memory limit")
-		if err != nil {
-			return err
-		}
-		dec, err := brotliDecompressCtx(ctx, payload[4:], remLim)
+		dec, err := brotliDecompressCtx(ctx, payload[4:])
 		if err != nil {
 			return err
 		}
 		effData = dec
 		compressed = true
-	}
-	if err := addUsedMem(uint64(len(effData)), "container metadata boxes"); err != nil {
-		return err
 	}
 	e.pc.boxes = append(e.pc.boxes, Box{Type: effType, Compressed: compressed, Data: effData})
 	e.pc.boxOffsets = append(e.pc.boxOffsets, boxOff)
@@ -2809,15 +2667,8 @@ func (e *pushBoxExtractor) consumeMetaBoxCtx(ctx context.Context, boxType [4]byt
 			return formatErr("container", "duplicate jxli box")
 		}
 		e.seenJxli = true
-		remLim, err := remLimits("jxli frame index exceeds memory limit")
+		fi, err := parseFrameIndex(effData)
 		if err != nil {
-			return err
-		}
-		fi, err := parseFrameIndex(effData, remLim)
-		if err != nil {
-			return err
-		}
-		if err := addUsedMem(uint64(len(fi.Entries))*24, "jxli frame index exceeds memory limit"); err != nil {
 			return err
 		}
 		e.pc.frameIndex = fi
@@ -2825,15 +2676,8 @@ func (e *pushBoxExtractor) consumeMetaBoxCtx(ctx context.Context, boxType [4]byt
 		if e.pc.gainMap != nil {
 			return formatErr("container", "duplicate jhgm box")
 		}
-		remLim, err := remLimits("jhgm gain map exceeds memory limit")
+		gm, err := parseGainMapCtx(ctx, effData)
 		if err != nil {
-			return err
-		}
-		gm, err := parseGainMapCtx(ctx, effData, remLim)
-		if err != nil {
-			return err
-		}
-		if err := addUsedMem(uint64(len(gm.Metadata))+uint64(len(gm.AltICC))+uint64(len(gm.Codestream)), "jhgm gain map exceeds memory limit"); err != nil {
 			return err
 		}
 		e.pc.gainMap = gm
@@ -2852,7 +2696,7 @@ func (e *pushBoxExtractor) consumeMetaBoxCtx(ctx context.Context, boxType [4]byt
 
 // initHeader 根据首帧已预处理光栅与动画元信息初始化StreamEncoder的码流头、流式容器头与预览帧
 // 入参: ctx 取消与超时控制Context, r 已按首帧选项预处理后的光栅图像, firstFrame 首帧配置, fo 首帧生效编码选项
-// 返回: error 限制校验、码流头构建或写入错误
+// 返回: error 码流头构建或写入错误
 func (se *StreamEncoder) initHeader(ctx context.Context, r *Raster, firstFrame Frame, fo EncodeOptions) error {
 	up := resolveUpsampling(fo.Upsampling)
 	canvasW, canvasH := se.info.Width, se.info.Height
@@ -2862,13 +2706,6 @@ func (se *StreamEncoder) initHeader(ctx context.Context, r *Raster, firstFrame F
 			canvasW *= int(up)
 			canvasH *= int(up)
 		}
-	}
-	if err := checkLimitsPixels(se.opts.Limits, uint64(canvasW), uint64(canvasH)); err != nil {
-		return err
-	}
-	totalCh := uint64(r.ColorChannels + len(r.ExtraChannels))
-	if err := checkCanvasMemoryLimit(se.opts.Limits, uint64(canvasW), uint64(canvasH), totalCh, "stream encoder canvas"); err != nil {
-		return err
 	}
 	se.canvasW = canvasW
 	se.canvasH = canvasH
@@ -2898,19 +2735,15 @@ func (se *StreamEncoder) initHeader(ctx context.Context, r *Raster, firstFrame F
 	if err != nil {
 		return err
 	}
-	firstMod := resolveFrameUseModular(r, fo, hdr, se.useModular)
-	firstUp := resolveUpsampling(fo.Upsampling)
-	firstEffW, firstEffH := uint64(r.Width), uint64(r.Height)
-	if fo.AlreadyDownsampled && firstUp > 1 {
-		firstEffW *= uint64(firstUp)
-		firstEffH *= uint64(firstUp)
-	}
-	firstExceedsL5 := streamFrameExceedsLevel5(firstEffW, firstEffH, firstFrame.Name, firstMod, fo, hdr, firstFrame.Duration)
-	if firstExceedsL5 {
-		if se.opts.Level == 5 {
-			return formatErr("encoder", "codestream frame options exceed Level 5 limits")
+	if se.opts.Level == 0 && level == 5 {
+		firstMod := resolveFrameUseModular(r, fo, hdr, se.useModular)
+		firstUp := resolveUpsampling(fo.Upsampling)
+		firstEffW, firstEffH := uint64(r.Width), uint64(r.Height)
+		if fo.AlreadyDownsampled && firstUp > 1 {
+			firstEffW *= uint64(firstUp)
+			firstEffH *= uint64(firstUp)
 		}
-		if se.opts.Level == 0 && level == 5 {
+		if streamFrameExceedsLevel5(firstEffW, firstEffH, firstFrame.Name, firstMod, fo, hdr, firstFrame.Duration) {
 			level = 10
 		}
 	}
@@ -2960,27 +2793,6 @@ func (se *StreamEncoder) flushPending(ctx context.Context, isLast bool) error {
 	frameOffset := se.writtenBytes
 	fo := mergeFrameEncodeOptions(se.opts, p.frame.Options)
 	frameUseModular := resolveFrameUseModular(p.raster, fo, se.hdr, se.useModular)
-	up := resolveUpsampling(fo.Upsampling)
-	effW, effH := uint64(p.raster.Width), uint64(p.raster.Height)
-	if fo.AlreadyDownsampled && up > 1 {
-		effW *= uint64(up)
-		effH *= uint64(up)
-	}
-	hiPix, framePix := bits.Mul64(effW, effH)
-	frameExceedsL5 := hiPix != 0 || streamFrameExceedsLevel5(effW, effH, p.frame.Name, frameUseModular, fo, se.hdr, p.frame.Duration)
-	if p.frame.Duration == 0 && !isLast {
-		nextInvis, carry := bits.Add64(se.invisPixels, framePix, 0)
-		if carry != 0 || nextInvis > 1<<28 {
-			frameExceedsL5 = true
-		} else {
-			se.invisPixels = nextInvis
-		}
-	} else {
-		se.invisPixels = 0
-	}
-	if frameExceedsL5 && se.writtenLevel == 5 {
-		return formatErr("encoder", "frame exceeds Level 5 stream header; set EncodeOptions.Level = 10 upfront")
-	}
 	fh := buildFrameHeaderForRaster(p.raster, se.hdr, fo, frameUseModular, isLast, p.frame.Duration, p.frame.Timecode, p.frame.Name, p.blend, p.haveCrop, int32(p.frame.X0), int32(p.frame.Y0), p.saveRef)
 	if len(p.ecBlend) > 0 {
 		fh.ecBlendingInfo = p.ecBlend
@@ -3146,26 +2958,15 @@ func (se *StreamEncoder) writeRawChunk(chunk []byte, isLast bool) error {
 	return nil
 }
 
-// writeOut 检查MaxOutputBytes输出预算上限并将字节片段写入底层写入器
+// writeOut 将编码输出字节片段写入底层写入器
 // 入参: data 待写入的编码输出字节片段
-// 返回: error 超出输出体积预算或底层写入失败时返回错误
+// 返回: error 底层写入失败时返回错误
 func (se *StreamEncoder) writeOut(data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
-	next, carry := bits.Add64(se.emittedBytes, uint64(len(data)), 0)
-	if se.opts.MaxOutputBytes > 0 && (carry != 0 || next > se.opts.MaxOutputBytes) {
-		actual := next
-		if carry != 0 {
-			actual = math.MaxUint64
-		}
-		return limitErr("output", se.opts.MaxOutputBytes, actual, "encoded output exceeds MaxOutputBytes")
-	}
-	if _, err := se.w.Write(data); err != nil {
-		return err
-	}
-	se.emittedBytes = next
-	return nil
+	_, err := se.w.Write(data)
+	return err
 }
 
 // release 归还在途帧持有的VarDCT高频熵解码器与全局决策树对象池缓冲

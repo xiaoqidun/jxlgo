@@ -16,6 +16,7 @@ package jxlgo
 
 import (
 	"context"
+	"encoding/binary"
 	"image"
 	"math"
 	"math/bits"
@@ -55,8 +56,8 @@ var kDeltaPalette = [72][3]int32{
 
 // wpDivLUT与对象池保存加权预测器定点倒数表、交织WP状态池及Squeeze双缓冲整数平面对象池
 var (
-	wpDivLUT = func() [65]int64 {
-		var lut [65]int64
+	wpDivLUT = func() [128]int64 {
+		var lut [128]int64
 		for i := 1; i <= 64; i++ {
 			lut[i] = (1 << 24) / int64(i)
 		}
@@ -279,15 +280,15 @@ func readWPHeader(br *bitReader) (wpParams, error) {
 	return wp, nil
 }
 
-// decodeMATreeCtx 在上下文取消与内存预算约束下解码Modular元自适应决策树并初始化叶节点熵解码器
-// 入参: ctx 用于取消控制的上下文, br 源位读取器, maxNodes 允许的最大树节点总数, limits 资源上限配置
-// 返回: *maTree 解码完成的决策树, error 取消、超限、解码或结构校验错误
-func decodeMATreeCtx(ctx context.Context, br *bitReader, maxNodes int, limits Limits) (*maTree, error) {
+// decodeMATreeCtx 在上下文取消控制下解码Modular元自适应决策树并初始化叶节点熵解码器
+// 入参: ctx 用于取消控制的上下文, br 源位读取器
+// 返回: *maTree 解码完成的决策树, error 取消、解码或结构校验错误
+func decodeMATreeCtx(ctx context.Context, br *bitReader) (*maTree, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	edTree, err := newEntropyDecoderCtx(ctx, br, 6, limits, 0)
+	edTree, err := newEntropyDecoderCtx(ctx, br, 6)
 	if err != nil {
 		return nil, err
 	}
@@ -296,7 +297,6 @@ func decodeMATreeCtx(ctx context.Context, br *bitReader, maxNodes int, limits Li
 		return nil, formatErr("modular", "degenerate infinite MA tree")
 	}
 	var nodes []maNode
-	depths := []uint16{0}
 	ctxID := uint32(0)
 	nodesLeft := 1
 	usesWP := false
@@ -311,11 +311,6 @@ func decodeMATreeCtx(ctx context.Context, br *bitReader, maxNodes int, limits Li
 				return nil, err
 			}
 		}
-		if len(nodes)+nodesLeft > maxNodes {
-			return nil, formatErr("modular", "MA tree node count excessive")
-		}
-		curIdx := len(nodes)
-		curDepth := depths[curIdx]
 		nodesLeft--
 		propU, err := edTree.readUint(br, 1)
 		if err != nil {
@@ -326,9 +321,6 @@ func decodeMATreeCtx(ctx context.Context, br *bitReader, maxNodes int, limits Li
 		}
 		prop := int32(propU) - 1
 		if prop >= 0 {
-			if curDepth >= 2048 {
-				return nil, formatErr("modular", "MA tree height exceeds limit")
-			}
 			if prop > maxProp {
 				maxProp = prop
 			}
@@ -356,7 +348,6 @@ func decodeMATreeCtx(ctx context.Context, br *bitReader, maxNodes int, limits Li
 				left:     left,
 				right:    right,
 			})
-			depths = append(depths, curDepth+1, curDepth+1)
 			nodesLeft += 2
 		} else {
 			pred, err := edTree.readUint(br, 2)
@@ -454,12 +445,8 @@ func decodeMATreeCtx(ctx context.Context, br *bitReader, maxNodes int, limits Li
 			mins[p] = nd.value + 1
 		}
 	}
-	treeMem := uint64(len(nodes)) * 24
-	if err := checkLimitsMemory(limits, treeMem, "MA tree nodes"); err != nil {
-		return nil, err
-	}
 	numLeaves := (len(nodes) + 1) / 2
-	edData, err := newEntropyDecoderCtx(ctx, br, numLeaves, limits, treeMem)
+	edData, err := newEntropyDecoderCtx(ctx, br, numLeaves)
 	if err != nil {
 		return nil, err
 	}
@@ -642,8 +629,9 @@ func applyTransformMeta(mi *modularImage, tr *modularTransform) error {
 			}
 		}
 		palW := tr.nbColours + tr.nbDeltas
-		if uint64(palW)*uint64(tr.numC) > 1<<24 {
-			return formatErr("modular", "Palette meta channel size excessive")
+		hiP, palSize := bits.Mul64(uint64(palW), uint64(tr.numC))
+		if hiP != 0 || palSize > uint64(int(^uint(0)>>1)) {
+			return formatErr("modular", "Palette meta channel size overflow")
 		}
 		meta := modularChannel{w: palW, h: tr.numC, hshift: -1, vshift: -1}
 		idxCh := modularChannel{w: w0, h: h0, hshift: hs0, vshift: vs0}
@@ -663,9 +651,6 @@ func applyTransformMeta(mi *modularImage, tr *modularTransform) error {
 			end := begin + p.numC - 1
 			if p.numC <= 0 || begin < 0 || end >= len(mi.channels) {
 				return formatErr("modular", "Squeeze channel range out of bounds")
-			}
-			if len(mi.channels)+p.numC > 16384 {
-				return formatErr("modular", "Squeeze channel count excessive")
 			}
 			if begin < mi.nbMetaChannels {
 				if !p.inPlace || end >= mi.nbMetaChannels {
@@ -854,14 +839,12 @@ func newWPState(params wpParams, width int) *wpState {
 	}
 }
 
-// abs64 计算64位有符号整数的绝对值
+// abs64 使用无分支位运算计算64位有符号整数的绝对值
 // 入参: v 输入整数
 // 返回: int64 非负绝对值
 func abs64(v int64) int64 {
-	if v < 0 {
-		return -v
-	}
-	return v
+	m := v >> 63
+	return (v ^ m) - m
 }
 
 // absInt32Safe 计算64位有符号整数的绝对值并饱和钳制到int32上限以防止MinInt32回绕
@@ -1119,6 +1102,12 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 			state := fr.state
 			buf := fr.buf
 			nbits := fr.bits
+			dataBytes := fr.data
+			bytePos := fr.bytePos
+			dataLimit := len(dataBytes) - 4
+			if fr.overrun != 0 {
+				dataLimit = -1
+			}
 			if n > 0 {
 				_ = data[n-1]
 			}
@@ -1128,12 +1117,18 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 				state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 				if state < (1 << 16) {
 					if nbits < 16 {
-						fr.buf, fr.bits = buf, nbits
-						fr.refill()
-						buf, nbits = fr.buf, fr.bits
-						if nbits < 16 {
-							fr.state = state
-							return fr.failEOF(16)
+						if bytePos <= dataLimit {
+							buf |= uint64(binary.LittleEndian.Uint32(dataBytes[bytePos:])) << uint(nbits)
+							bytePos += 4
+							nbits += 32
+						} else {
+							fr.bytePos, fr.buf, fr.bits = bytePos, buf, nbits
+							fr.refill()
+							bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+							if nbits < 16 {
+								fr.state = state
+								return fr.failEOF(16)
+							}
 						}
 					}
 					state = (state << 16) | uint32(buf&0xffff)
@@ -1144,17 +1139,17 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 				if tok < cfg.split {
 					u = tok
 				} else {
-					fr.state, fr.buf, fr.bits = state, buf, nbits
+					fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 					var uerr error
 					u, uerr = fr.readHybridFast(cfg, tok)
 					if uerr != nil {
 						return uerr
 					}
-					buf, nbits = fr.buf, fr.bits
+					bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
 				}
 				data[i] = int32(int64(unpackSigned(u))*mul + off)
 			}
-			fr.state, fr.buf, fr.bits = state, buf, nbits
+			fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 		case 1:
 			var batch [64]uint32
 			for i := 0; i < n; {
@@ -1259,6 +1254,12 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 		state := fr.state
 		buf := fr.buf
 		nbits := fr.bits
+		dataBytes := fr.data
+		bytePos := fr.bytePos
+		dataLimit := len(dataBytes) - 4
+		if fr.overrun != 0 {
+			dataLimit = -1
+		}
 		split := cfg.split
 		if pred == 1 {
 			for y := range h {
@@ -1275,12 +1276,18 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 					state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 					if state < (1 << 16) {
 						if nbits < 16 {
-							fr.buf, fr.bits = buf, nbits
-							fr.refill()
-							buf, nbits = fr.buf, fr.bits
-							if nbits < 16 {
-								fr.state = state
-								return fr.failEOF(16)
+							if bytePos <= dataLimit {
+								buf |= uint64(binary.LittleEndian.Uint32(dataBytes[bytePos:])) << uint(nbits)
+								bytePos += 4
+								nbits += 32
+							} else {
+								fr.bytePos, fr.buf, fr.bits = bytePos, buf, nbits
+								fr.refill()
+								bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+								if nbits < 16 {
+									fr.state = state
+									return fr.failEOF(16)
+								}
 							}
 						}
 						state = (state << 16) | uint32(buf&0xffff)
@@ -1289,20 +1296,20 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 					}
 					u := tok
 					if tok >= split {
-						fr.state, fr.buf, fr.bits = state, buf, nbits
+						fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 						var uerr error
 						u, uerr = fr.readHybridFast(cfg, tok)
 						if uerr != nil {
 							return uerr
 						}
-						buf, nbits = fr.buf, fr.bits
+						bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
 					}
 					v := int32(int64(int32((u>>1)^-(u&1)))*mul + off + wv)
 					curRow[x] = v
 					wv = int64(v)
 				}
 			}
-			fr.state, fr.buf, fr.bits = state, buf, nbits
+			fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 			return nil
 		}
 		if pred == 2 {
@@ -1315,12 +1322,18 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 				state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 				if state < (1 << 16) {
 					if nbits < 16 {
-						fr.buf, fr.bits = buf, nbits
-						fr.refill()
-						buf, nbits = fr.buf, fr.bits
-						if nbits < 16 {
-							fr.state = state
-							return fr.failEOF(16)
+						if bytePos <= dataLimit {
+							buf |= uint64(binary.LittleEndian.Uint32(dataBytes[bytePos:])) << uint(nbits)
+							bytePos += 4
+							nbits += 32
+						} else {
+							fr.bytePos, fr.buf, fr.bits = bytePos, buf, nbits
+							fr.refill()
+							bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+							if nbits < 16 {
+								fr.state = state
+								return fr.failEOF(16)
+							}
 						}
 					}
 					state = (state << 16) | uint32(buf&0xffff)
@@ -1329,13 +1342,13 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 				}
 				u := tok
 				if tok >= split {
-					fr.state, fr.buf, fr.bits = state, buf, nbits
+					fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 					var uerr error
 					u, uerr = fr.readHybridFast(cfg, tok)
 					if uerr != nil {
 						return uerr
 					}
-					buf, nbits = fr.buf, fr.bits
+					bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
 				}
 				v := int32(int64(int32((u>>1)^-(u&1)))*mul + off + wv)
 				firstRow[x] = v
@@ -1353,12 +1366,18 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 					state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 					if state < (1 << 16) {
 						if nbits < 16 {
-							fr.buf, fr.bits = buf, nbits
-							fr.refill()
-							buf, nbits = fr.buf, fr.bits
-							if nbits < 16 {
-								fr.state = state
-								return fr.failEOF(16)
+							if bytePos <= dataLimit {
+								buf |= uint64(binary.LittleEndian.Uint32(dataBytes[bytePos:])) << uint(nbits)
+								bytePos += 4
+								nbits += 32
+							} else {
+								fr.bytePos, fr.buf, fr.bits = bytePos, buf, nbits
+								fr.refill()
+								bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+								if nbits < 16 {
+									fr.state = state
+									return fr.failEOF(16)
+								}
 							}
 						}
 						state = (state << 16) | uint32(buf&0xffff)
@@ -1367,18 +1386,18 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 					}
 					u := tok
 					if tok >= split {
-						fr.state, fr.buf, fr.bits = state, buf, nbits
+						fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 						var uerr error
 						u, uerr = fr.readHybridFast(cfg, tok)
 						if uerr != nil {
 							return uerr
 						}
-						buf, nbits = fr.buf, fr.bits
+						bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
 					}
 					curRow[x] = int32(int64(int32((u>>1)^-(u&1)))*mul + off + int64(prevRow[x]))
 				}
 			}
-			fr.state, fr.buf, fr.bits = state, buf, nbits
+			fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 			return nil
 		}
 		firstRow := data[:w]
@@ -1390,12 +1409,18 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 			state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 			if state < (1 << 16) {
 				if nbits < 16 {
-					fr.buf, fr.bits = buf, nbits
-					fr.refill()
-					buf, nbits = fr.buf, fr.bits
-					if nbits < 16 {
-						fr.state = state
-						return fr.failEOF(16)
+					if bytePos <= dataLimit {
+						buf |= uint64(binary.LittleEndian.Uint32(dataBytes[bytePos:])) << uint(nbits)
+						bytePos += 4
+						nbits += 32
+					} else {
+						fr.bytePos, fr.buf, fr.bits = bytePos, buf, nbits
+						fr.refill()
+						bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+						if nbits < 16 {
+							fr.state = state
+							return fr.failEOF(16)
+						}
 					}
 				}
 				state = (state << 16) | uint32(buf&0xffff)
@@ -1404,13 +1429,13 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 			}
 			u := tok
 			if tok >= split {
-				fr.state, fr.buf, fr.bits = state, buf, nbits
+				fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 				var uerr error
 				u, uerr = fr.readHybridFast(cfg, tok)
 				if uerr != nil {
 					return uerr
 				}
-				buf, nbits = fr.buf, fr.bits
+				bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
 			}
 			v := int32(int64(int32((u>>1)^-(u&1)))*mul + off + wv0)
 			firstRow[x] = v
@@ -1427,12 +1452,18 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 			state = ((e0>>20)+1)*(state>>ansLogTabSize) + ((e0 >> 8) & ansTabMask)
 			if state < (1 << 16) {
 				if nbits < 16 {
-					fr.buf, fr.bits = buf, nbits
-					fr.refill()
-					buf, nbits = fr.buf, fr.bits
-					if nbits < 16 {
-						fr.state = state
-						return fr.failEOF(16)
+					if bytePos <= dataLimit {
+						buf |= uint64(binary.LittleEndian.Uint32(dataBytes[bytePos:])) << uint(nbits)
+						bytePos += 4
+						nbits += 32
+					} else {
+						fr.bytePos, fr.buf, fr.bits = bytePos, buf, nbits
+						fr.refill()
+						bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+						if nbits < 16 {
+							fr.state = state
+							return fr.failEOF(16)
+						}
 					}
 				}
 				state = (state << 16) | uint32(buf&0xffff)
@@ -1441,13 +1472,13 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 			}
 			u0 := tok0
 			if tok0 >= split {
-				fr.state, fr.buf, fr.bits = state, buf, nbits
+				fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 				var uerr error
 				u0, uerr = fr.readHybridFast(cfg, tok0)
 				if uerr != nil {
 					return uerr
 				}
-				buf, nbits = fr.buf, fr.bits
+				bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
 			}
 			nv := int64(prevRow[0])
 			wv := int64(int32(int64(int32((u0>>1)^-(u0&1)))*mul + off + nv))
@@ -1459,12 +1490,18 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 				state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 				if state < (1 << 16) {
 					if nbits < 16 {
-						fr.buf, fr.bits = buf, nbits
-						fr.refill()
-						buf, nbits = fr.buf, fr.bits
-						if nbits < 16 {
-							fr.state = state
-							return fr.failEOF(16)
+						if bytePos <= dataLimit {
+							buf |= uint64(binary.LittleEndian.Uint32(dataBytes[bytePos:])) << uint(nbits)
+							bytePos += 4
+							nbits += 32
+						} else {
+							fr.bytePos, fr.buf, fr.bits = bytePos, buf, nbits
+							fr.refill()
+							bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+							if nbits < 16 {
+								fr.state = state
+								return fr.failEOF(16)
+							}
 						}
 					}
 					state = (state << 16) | uint32(buf&0xffff)
@@ -1473,13 +1510,13 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 				}
 				u := tok
 				if tok >= split {
-					fr.state, fr.buf, fr.bits = state, buf, nbits
+					fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 					var uerr error
 					u, uerr = fr.readHybridFast(cfg, tok)
 					if uerr != nil {
 						return uerr
 					}
-					buf, nbits = fr.buf, fr.bits
+					bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
 				}
 				nv = int64(prevRow[x])
 				lo, hi := wv, nv
@@ -1498,7 +1535,7 @@ func decodeModularSingleLeaf(br *bitReader, ed *entropyDecoder, data []int32, w,
 				nwv = nv
 			}
 		}
-		fr.state, fr.buf, fr.bits = state, buf, nbits
+		fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 		return nil
 	}
 	readU := fr.readUintANSNoLZ
@@ -1818,6 +1855,9 @@ func decodeModularPixelSlow(data []int32, w, x, y, rowOff int, wv, nv, nwv, nev,
 // 入参: curRow 当前行切片, prevRow 上一行切片, prev2Row 上两行切片, xStart 内区起始横坐标, xEnd 内区结束横坐标, nodes 局部MA子树, props 属性数组, wst 加权预测器状态, fr 寄存器化熵读取器, propMask 属性掩码, mode 熵解码特化模式, needNEE 是否需读取右上两列, needWW 是否需读取左两列, prevProp9 上一像素属性9初值
 // 返回: int64 行尾更新后的属性9值, error 熵解码错误
 func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int, nodes []maNode, props []int32, wst *wpState, fr *entropyFastReader, propMask uint32, mode int, needNEE, needWW bool, prevProp9 int64) (int64, error) {
+	if xStart >= xEnd {
+		return prevProp9, nil
+	}
 	_ = curRow[xEnd-1]
 	_ = prevRow[xEnd]
 	_ = prev2Row[xEnd-1]
@@ -1828,10 +1868,17 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 	prop2 := props[2]
 	needProp8 := (propMask & (1 << 8)) != 0
 	needProp9 := (propMask & (1 << 9)) != 0
+	needProp15 := (propMask & (1 << 15)) != 0
 	if mode == 0 {
 		state := fr.state
 		buf := fr.buf
 		nbits := fr.bits
+		dataBytes := fr.data
+		bytePos := fr.bytePos
+		dataLimit := len(dataBytes) - 4
+		if fr.overrun != 0 {
+			dataLimit = -1
+		}
 		clusters := fr.clusters
 		configs := fr.configs
 		ansTable := fr.ansTable
@@ -1857,27 +1904,24 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 					wwv = int64(curRow[x-2])
 				}
 				xi := x + 2
-				cW := &wpCur[xi-1]
-				cWW := &wpCur[xi-2]
-				pN := &wpPrev[xi]
-				pNW := &wpPrev[xi-1]
-				pNE := &wpPrev[xi+1]
-				es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
-				es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
-				es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
-				es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
-				wpPred, _ := wst.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+				wpPred, _ := wst.wpPredictInnerFast(xi, wv, nv, nwv, nev, nnv, false)
 				e := ansTable[tabBase|(state&ansTabMask)]
 				tok := e & 0xff
 				state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 				if state < (1 << 16) {
 					if nbits < 16 {
-						fr.buf, fr.bits = buf, nbits
-						fr.refill()
-						buf, nbits = fr.buf, fr.bits
-						if nbits < 16 {
-							fr.state = state
-							return prevProp9, fr.failEOF(16)
+						if bytePos <= dataLimit {
+							buf |= uint64(binary.LittleEndian.Uint32(dataBytes[bytePos:])) << uint(nbits)
+							bytePos += 4
+							nbits += 32
+						} else {
+							fr.bytePos, fr.buf, fr.bits = bytePos, buf, nbits
+							fr.refill()
+							bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+							if nbits < 16 {
+								fr.state = state
+								return prevProp9, fr.failEOF(16)
+							}
 						}
 					}
 					state = (state << 16) | uint32(buf&0xffff)
@@ -1888,13 +1932,13 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 				if tok < cfg.split {
 					u = tok
 				} else {
-					fr.state, fr.buf, fr.bits = state, buf, nbits
+					fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 					var uerr error
 					u, uerr = fr.readHybridFast(cfg, tok)
 					if uerr != nil {
 						return prevProp9, uerr
 					}
-					buf, nbits = fr.buf, fr.bits
+					bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
 				}
 				diff := int64(unpackSigned(u))*mul + off
 				var predVal int64
@@ -1911,27 +1955,19 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 				dst := &wpCur[xi]
 				dst.err = int32(wpPred - v3)
 				d0 := wst.lastSub[0] - v3
-				if d0 < 0 {
-					d0 = -d0
-				}
-				dst.sub[0] = uint32((d0 + 3) >> 3)
+				m0 := d0 >> 63
+				dst.sub[0] = uint32(((d0 ^ m0) - m0 + 3) >> 3)
 				d1 := wst.lastSub[1] - v3
-				if d1 < 0 {
-					d1 = -d1
-				}
-				dst.sub[1] = uint32((d1 + 3) >> 3)
+				m1 := d1 >> 63
+				dst.sub[1] = uint32(((d1 ^ m1) - m1 + 3) >> 3)
 				d2 := wst.lastSub[2] - v3
-				if d2 < 0 {
-					d2 = -d2
-				}
-				dst.sub[2] = uint32((d2 + 3) >> 3)
+				m2 := d2 >> 63
+				dst.sub[2] = uint32(((d2 ^ m2) - m2 + 3) >> 3)
 				d3 := wst.lastSub[3] - v3
-				if d3 < 0 {
-					d3 = -d3
-				}
-				dst.sub[3] = uint32((d3 + 3) >> 3)
+				m3 := d3 >> 63
+				dst.sub[3] = uint32(((d3 ^ m3) - m3 + 3) >> 3)
 			}
-			fr.state, fr.buf, fr.bits = state, buf, nbits
+			fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 			return prevProp9, nil
 		}
 		for x := xStart; x < xEnd; x++ {
@@ -1948,16 +1984,7 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 				wwv = int64(curRow[x-2])
 			}
 			xi := x + 2
-			cW := &wpCur[xi-1]
-			cWW := &wpCur[xi-2]
-			pN := &wpPrev[xi]
-			pNW := &wpPrev[xi-1]
-			pNE := &wpPrev[xi+1]
-			es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
-			es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
-			es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
-			es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
-			wpPred, maxErr := wst.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+			wpPred, maxErr := wst.wpPredictInnerFast(xi, wv, nv, nwv, nev, nnv, needProp15)
 			var p8 int32
 			if needProp8 {
 				curP9 := wv + nv - nwv
@@ -2017,12 +2044,18 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 			state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 			if state < (1 << 16) {
 				if nbits < 16 {
-					fr.buf, fr.bits = buf, nbits
-					fr.refill()
-					buf, nbits = fr.buf, fr.bits
-					if nbits < 16 {
-						fr.state = state
-						return prevProp9, fr.failEOF(16)
+					if bytePos <= dataLimit {
+						buf |= uint64(binary.LittleEndian.Uint32(dataBytes[bytePos:])) << uint(nbits)
+						bytePos += 4
+						nbits += 32
+					} else {
+						fr.bytePos, fr.buf, fr.bits = bytePos, buf, nbits
+						fr.refill()
+						bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+						if nbits < 16 {
+							fr.state = state
+							return prevProp9, fr.failEOF(16)
+						}
 					}
 				}
 				state = (state << 16) | uint32(buf&0xffff)
@@ -2034,13 +2067,13 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 			if tok < cfg.split {
 				u = tok
 			} else {
-				fr.state, fr.buf, fr.bits = state, buf, nbits
+				fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 				var uerr error
 				u, uerr = fr.readHybridFast(cfg, tok)
 				if uerr != nil {
 					return prevProp9, uerr
 				}
-				buf, nbits = fr.buf, fr.bits
+				bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
 			}
 			diff := int64(unpackSigned(u))*int64(ln.multiplier) + int64(ln.offset)
 			var predVal int64
@@ -2057,28 +2090,204 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 			dst := &wpCur[xi]
 			dst.err = int32(wpPred - v3)
 			d0 := wst.lastSub[0] - v3
-			if d0 < 0 {
-				d0 = -d0
-			}
-			dst.sub[0] = uint32((d0 + 3) >> 3)
+			m0 := d0 >> 63
+			dst.sub[0] = uint32(((d0 ^ m0) - m0 + 3) >> 3)
 			d1 := wst.lastSub[1] - v3
-			if d1 < 0 {
-				d1 = -d1
-			}
-			dst.sub[1] = uint32((d1 + 3) >> 3)
+			m1 := d1 >> 63
+			dst.sub[1] = uint32(((d1 ^ m1) - m1 + 3) >> 3)
 			d2 := wst.lastSub[2] - v3
-			if d2 < 0 {
-				d2 = -d2
-			}
-			dst.sub[2] = uint32((d2 + 3) >> 3)
+			m2 := d2 >> 63
+			dst.sub[2] = uint32(((d2 ^ m2) - m2 + 3) >> 3)
 			d3 := wst.lastSub[3] - v3
-			if d3 < 0 {
-				d3 = -d3
-			}
-			dst.sub[3] = uint32((d3 + 3) >> 3)
+			m3 := d3 >> 63
+			dst.sub[3] = uint32(((d3 ^ m3) - m3 + 3) >> 3)
 		}
-		fr.state, fr.buf, fr.bits = state, buf, nbits
-		if needProp9 && !needProp8 && xEnd > xStart {
+		fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
+		if needProp9 && !needProp8 {
+			lx := xEnd - 1
+			prevProp9 = int64(curRow[lx-1]) + int64(prevRow[lx]) - int64(prevRow[lx-1])
+		}
+		return prevProp9, nil
+	}
+	if mode == 1 {
+		state := fr.state
+		buf := fr.buf
+		nbits := fr.bits
+		dataBytes := fr.data
+		bytePos := fr.bytePos
+		dataLimit := len(dataBytes) - 4
+		if fr.overrun != 0 {
+			dataLimit = -1
+		}
+		clusters := fr.clusters
+		configs := fr.configs
+		ansTable := fr.ansTable
+		lzWin := fr.lzWindow
+		lzMask := fr.lzWinMask
+		lzMin := fr.lzMinSymbol
+		lzRem := fr.lzNumToCopy
+		lzCopy := fr.lzCopyPos
+		lzDec := fr.lzNumDecoded
+		for x := xStart; x < xEnd; x++ {
+			wv := int64(curRow[x-1])
+			nv := int64(prevRow[x])
+			nwv := int64(prevRow[x-1])
+			nev := int64(prevRow[x+1])
+			nnv := int64(prev2Row[x])
+			var neev, wwv int64
+			if needNEE {
+				neev = int64(prevRow[x+2])
+			}
+			if needWW {
+				wwv = int64(curRow[x-2])
+			}
+			xi := x + 2
+			wpPred, maxErr := wst.wpPredictInnerFast(xi, wv, nv, nwv, nev, nnv, needProp15)
+			var p8 int32
+			if needProp8 {
+				curP9 := wv + nv - nwv
+				p8 = int32(wv - prevProp9)
+				prevProp9 = curP9
+			}
+			idx := uint32(0)
+			for {
+				nd := &nodes[idx]
+				p := nd.property
+				if p < 0 {
+					break
+				}
+				var pv int32
+				switch p {
+				case 2:
+					pv = prop2
+				case 3:
+					pv = int32(x)
+				case 4:
+					pv = absInt32Safe(nv)
+				case 5:
+					pv = absInt32Safe(wv)
+				case 6:
+					pv = int32(nv)
+				case 7:
+					pv = int32(wv)
+				case 8:
+					pv = p8
+				case 9:
+					pv = int32(wv + nv - nwv)
+				case 10:
+					pv = int32(wv - nwv)
+				case 11:
+					pv = int32(nwv - nv)
+				case 12:
+					pv = int32(nv - nev)
+				case 13:
+					pv = int32(nv - nnv)
+				case 14:
+					pv = int32(wv - wwv)
+				case 15:
+					pv = maxErr
+				default:
+					pv = props[p]
+				}
+				if pv > nd.value {
+					idx = nd.left
+				} else {
+					idx = nd.right
+				}
+			}
+			ln := &nodes[idx]
+			var u uint32
+			if lzRem > 0 {
+				if lzCopy < lzDec {
+					u = lzWin[lzCopy&lzMask]
+				}
+				lzCopy++
+				lzRem--
+				lzWin[lzDec&lzMask] = u
+				lzDec++
+			} else {
+				cl := clusters[ln.ctx]
+				e := ansTable[(uint32(cl)<<ansLogTabSize)|(state&ansTabMask)]
+				tok := e & 0xff
+				state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
+				if state < (1 << 16) {
+					if nbits < 16 {
+						if bytePos <= dataLimit {
+							buf |= uint64(binary.LittleEndian.Uint32(dataBytes[bytePos:])) << uint(nbits)
+							bytePos += 4
+							nbits += 32
+						} else {
+							fr.bytePos, fr.buf, fr.bits = bytePos, buf, nbits
+							fr.refill()
+							bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+							if nbits < 16 {
+								fr.state, fr.lzNumToCopy, fr.lzCopyPos, fr.lzNumDecoded = state, lzRem, lzCopy, lzDec
+								return prevProp9, fr.failEOF(16)
+							}
+						}
+					}
+					state = (state << 16) | uint32(buf&0xffff)
+					buf >>= 16
+					nbits -= 16
+				}
+				if tok >= lzMin {
+					fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
+					fr.lzNumToCopy, fr.lzCopyPos, fr.lzNumDecoded = lzRem, lzCopy, lzDec
+					var uerr error
+					u, uerr = fr.startLZ77Copy(tok, false)
+					if uerr != nil {
+						return prevProp9, uerr
+					}
+					state, bytePos, buf, nbits = fr.state, fr.bytePos, fr.buf, fr.bits
+					lzRem, lzCopy, lzDec = fr.lzNumToCopy, fr.lzCopyPos, fr.lzNumDecoded
+				} else {
+					cfg := configs[cl]
+					if tok < cfg.split {
+						u = tok
+					} else {
+						fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
+						fr.lzNumToCopy, fr.lzCopyPos, fr.lzNumDecoded = lzRem, lzCopy, lzDec
+						var uerr error
+						u, uerr = fr.readHybridFast(cfg, tok)
+						if uerr != nil {
+							return prevProp9, uerr
+						}
+						bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+					}
+					lzWin[lzDec&lzMask] = u
+					lzDec++
+				}
+			}
+			diff := int64(unpackSigned(u))*int64(ln.multiplier) + int64(ln.offset)
+			var predVal int64
+			if ln.predictor == 6 {
+				predVal = (wpPred + 3) >> 3
+			} else if ln.predictor == 5 {
+				predVal = clamp64(wv+nv-nwv, min(wv, nv), max(wv, nv))
+			} else {
+				predVal = modPredict(ln.predictor, wv, nv, nwv, nev, nnv, neev, wwv, wpPred)
+			}
+			val := int32(diff + predVal)
+			curRow[x] = val
+			v3 := int64(val) << 3
+			dst := &wpCur[xi]
+			dst.err = int32(wpPred - v3)
+			d0 := wst.lastSub[0] - v3
+			m0 := d0 >> 63
+			dst.sub[0] = uint32(((d0 ^ m0) - m0 + 3) >> 3)
+			d1 := wst.lastSub[1] - v3
+			m1 := d1 >> 63
+			dst.sub[1] = uint32(((d1 ^ m1) - m1 + 3) >> 3)
+			d2 := wst.lastSub[2] - v3
+			m2 := d2 >> 63
+			dst.sub[2] = uint32(((d2 ^ m2) - m2 + 3) >> 3)
+			d3 := wst.lastSub[3] - v3
+			m3 := d3 >> 63
+			dst.sub[3] = uint32(((d3 ^ m3) - m3 + 3) >> 3)
+		}
+		fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
+		fr.lzNumToCopy, fr.lzCopyPos, fr.lzNumDecoded = lzRem, lzCopy, lzDec
+		if needProp9 && !needProp8 {
 			lx := xEnd - 1
 			prevProp9 = int64(curRow[lx-1]) + int64(prevRow[lx]) - int64(prevRow[lx-1])
 		}
@@ -2113,16 +2322,7 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 					wwv = int64(curRow[x-2])
 				}
 				xi := x + 2
-				cW := &wpCur[xi-1]
-				cWW := &wpCur[xi-2]
-				pN := &wpPrev[xi]
-				pNW := &wpPrev[xi-1]
-				pNE := &wpPrev[xi+1]
-				es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
-				es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
-				es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
-				es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
-				wpPred, _ := wst.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+				wpPred, _ := wst.wpPredictInnerFast(xi, wv, nv, nwv, nev, nnv, false)
 				if nbits < 15 {
 					fr.buf, fr.bits = buf, nbits
 					fr.refill()
@@ -2176,25 +2376,17 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 				dst := &wpCur[xi]
 				dst.err = int32(wpPred - v3)
 				d0 := wst.lastSub[0] - v3
-				if d0 < 0 {
-					d0 = -d0
-				}
-				dst.sub[0] = uint32((d0 + 3) >> 3)
+				m0 := d0 >> 63
+				dst.sub[0] = uint32(((d0 ^ m0) - m0 + 3) >> 3)
 				d1 := wst.lastSub[1] - v3
-				if d1 < 0 {
-					d1 = -d1
-				}
-				dst.sub[1] = uint32((d1 + 3) >> 3)
+				m1 := d1 >> 63
+				dst.sub[1] = uint32(((d1 ^ m1) - m1 + 3) >> 3)
 				d2 := wst.lastSub[2] - v3
-				if d2 < 0 {
-					d2 = -d2
-				}
-				dst.sub[2] = uint32((d2 + 3) >> 3)
+				m2 := d2 >> 63
+				dst.sub[2] = uint32(((d2 ^ m2) - m2 + 3) >> 3)
 				d3 := wst.lastSub[3] - v3
-				if d3 < 0 {
-					d3 = -d3
-				}
-				dst.sub[3] = uint32((d3 + 3) >> 3)
+				m3 := d3 >> 63
+				dst.sub[3] = uint32(((d3 ^ m3) - m3 + 3) >> 3)
 			}
 			fr.buf, fr.bits = buf, nbits
 			return prevProp9, nil
@@ -2213,16 +2405,7 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 				wwv = int64(curRow[x-2])
 			}
 			xi := x + 2
-			cW := &wpCur[xi-1]
-			cWW := &wpCur[xi-2]
-			pN := &wpPrev[xi]
-			pNW := &wpPrev[xi-1]
-			pNE := &wpPrev[xi+1]
-			es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
-			es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
-			es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
-			es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
-			wpPred, maxErr := wst.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+			wpPred, maxErr := wst.wpPredictInnerFast(xi, wv, nv, nwv, nev, nnv, needProp15)
 			var p8 int32
 			if needProp8 {
 				curP9 := wv + nv - nwv
@@ -2332,28 +2515,20 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 			dst := &wpCur[xi]
 			dst.err = int32(wpPred - v3)
 			d0 := wst.lastSub[0] - v3
-			if d0 < 0 {
-				d0 = -d0
-			}
-			dst.sub[0] = uint32((d0 + 3) >> 3)
+			m0 := d0 >> 63
+			dst.sub[0] = uint32(((d0 ^ m0) - m0 + 3) >> 3)
 			d1 := wst.lastSub[1] - v3
-			if d1 < 0 {
-				d1 = -d1
-			}
-			dst.sub[1] = uint32((d1 + 3) >> 3)
+			m1 := d1 >> 63
+			dst.sub[1] = uint32(((d1 ^ m1) - m1 + 3) >> 3)
 			d2 := wst.lastSub[2] - v3
-			if d2 < 0 {
-				d2 = -d2
-			}
-			dst.sub[2] = uint32((d2 + 3) >> 3)
+			m2 := d2 >> 63
+			dst.sub[2] = uint32(((d2 ^ m2) - m2 + 3) >> 3)
 			d3 := wst.lastSub[3] - v3
-			if d3 < 0 {
-				d3 = -d3
-			}
-			dst.sub[3] = uint32((d3 + 3) >> 3)
+			m3 := d3 >> 63
+			dst.sub[3] = uint32(((d3 ^ m3) - m3 + 3) >> 3)
 		}
 		fr.buf, fr.bits = buf, nbits
-		if needProp9 && !needProp8 && xEnd > xStart {
+		if needProp9 && !needProp8 {
 			lx := xEnd - 1
 			prevProp9 = int64(curRow[lx-1]) + int64(prevRow[lx]) - int64(prevRow[lx-1])
 		}
@@ -2373,16 +2548,7 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 			wwv = int64(curRow[x-2])
 		}
 		xi := x + 2
-		cW := &wpCur[xi-1]
-		cWW := &wpCur[xi-2]
-		pN := &wpPrev[xi]
-		pNW := &wpPrev[xi-1]
-		pNE := &wpPrev[xi+1]
-		es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
-		es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
-		es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
-		es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
-		wpPred, maxErr := wst.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+		wpPred, maxErr := wst.wpPredictInnerFast(xi, wv, nv, nwv, nev, nnv, needProp15)
 		var p8 int32
 		if needProp8 {
 			curP9 := wv + nv - nwv
@@ -2436,13 +2602,7 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 			}
 		}
 		ln := &nodes[idx]
-		var u uint32
-		var err error
-		if mode == 1 {
-			u, err = fr.readUintANSLZ(int(ln.ctx))
-		} else {
-			u, err = fr.readUintPrefixLZ(int(ln.ctx))
-		}
+		u, err := fr.readUintPrefixLZ(int(ln.ctx))
 		if err != nil {
 			return prevProp9, err
 		}
@@ -2461,27 +2621,19 @@ func decodeModularInnerWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd int
 		dst := &wpCur[xi]
 		dst.err = int32(wpPred - v3)
 		d0 := wst.lastSub[0] - v3
-		if d0 < 0 {
-			d0 = -d0
-		}
-		dst.sub[0] = uint32((d0 + 3) >> 3)
+		m0 := d0 >> 63
+		dst.sub[0] = uint32(((d0 ^ m0) - m0 + 3) >> 3)
 		d1 := wst.lastSub[1] - v3
-		if d1 < 0 {
-			d1 = -d1
-		}
-		dst.sub[1] = uint32((d1 + 3) >> 3)
+		m1 := d1 >> 63
+		dst.sub[1] = uint32(((d1 ^ m1) - m1 + 3) >> 3)
 		d2 := wst.lastSub[2] - v3
-		if d2 < 0 {
-			d2 = -d2
-		}
-		dst.sub[2] = uint32((d2 + 3) >> 3)
+		m2 := d2 >> 63
+		dst.sub[2] = uint32(((d2 ^ m2) - m2 + 3) >> 3)
 		d3 := wst.lastSub[3] - v3
-		if d3 < 0 {
-			d3 = -d3
-		}
-		dst.sub[3] = uint32((d3 + 3) >> 3)
+		m3 := d3 >> 63
+		dst.sub[3] = uint32(((d3 ^ m3) - m3 + 3) >> 3)
 	}
-	if needProp9 && !needProp8 && xEnd > xStart {
+	if needProp9 && !needProp8 {
 		lx := xEnd - 1
 		prevProp9 = int64(curRow[lx-1]) + int64(prevRow[lx]) - int64(prevRow[lx-1])
 	}
@@ -2501,6 +2653,12 @@ func decodeModularInnerNoWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd i
 		state := fr.state
 		buf := fr.buf
 		nbits := fr.bits
+		dataBytes := fr.data
+		bytePos := fr.bytePos
+		dataLimit := len(dataBytes) - 4
+		if fr.overrun != 0 {
+			dataLimit = -1
+		}
 		clusters := fr.clusters
 		configs := fr.configs
 		ansTable := fr.ansTable
@@ -2578,12 +2736,18 @@ func decodeModularInnerNoWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd i
 			state = ((e>>20)+1)*(state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 			if state < (1 << 16) {
 				if nbits < 16 {
-					fr.buf, fr.bits = buf, nbits
-					fr.refill()
-					buf, nbits = fr.buf, fr.bits
-					if nbits < 16 {
-						fr.state = state
-						return prevProp9, fr.failEOF(16)
+					if bytePos <= dataLimit {
+						buf |= uint64(binary.LittleEndian.Uint32(dataBytes[bytePos:])) << uint(nbits)
+						bytePos += 4
+						nbits += 32
+					} else {
+						fr.bytePos, fr.buf, fr.bits = bytePos, buf, nbits
+						fr.refill()
+						bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
+						if nbits < 16 {
+							fr.state = state
+							return prevProp9, fr.failEOF(16)
+						}
 					}
 				}
 				state = (state << 16) | uint32(buf&0xffff)
@@ -2595,13 +2759,13 @@ func decodeModularInnerNoWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd i
 			if tok < cfg.split {
 				u = tok
 			} else {
-				fr.state, fr.buf, fr.bits = state, buf, nbits
+				fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 				var uerr error
 				u, uerr = fr.readHybridFast(cfg, tok)
 				if uerr != nil {
 					return prevProp9, uerr
 				}
-				buf, nbits = fr.buf, fr.bits
+				bytePos, buf, nbits = fr.bytePos, fr.buf, fr.bits
 			}
 			diff := int64(unpackSigned(u))*int64(ln.multiplier) + int64(ln.offset)
 			var predVal int64
@@ -2614,7 +2778,7 @@ func decodeModularInnerNoWPRow(curRow, prevRow, prev2Row []int32, xStart, xEnd i
 			}
 			curRow[x] = int32(diff + predVal)
 		}
-		fr.state, fr.buf, fr.bits = state, buf, nbits
+		fr.state, fr.bytePos, fr.buf, fr.bits = state, bytePos, buf, nbits
 		if needProp9 && !needProp8 && xEnd > xStart {
 			lx := xEnd - 1
 			prevProp9 = int64(curRow[lx-1]) + int64(prevRow[lx]) - int64(prevRow[lx-1])
@@ -3017,10 +3181,10 @@ func decodeModularChannel(br *bitReader, mi *modularImage, chIdx int, tree *maTr
 	return nil
 }
 
-// decodeModularSubstreamCtx 在上下文取消与资源限制下解析并解码单个Modular子流的变换头、决策树与通道数据
-// 入参: ctx 用于取消控制的上下文, br 源位读取器, mi 目标Modular图像, globalTree 可选全局元自适应决策树, streamIdx 子流索引, maxDim 仅解码宽高不超过该阈值的通道，0表示不限, doInverse 解码后是否立即执行逆变换, limits 资源上限配置
-// 返回: error 取消、超限、解码或逆变换错误
-func decodeModularSubstreamCtx(ctx context.Context, br *bitReader, mi *modularImage, globalTree *maTree, streamIdx int, maxDim int, doInverse bool, limits Limits) error {
+// decodeModularSubstreamCtx 在上下文取消控制下解析并解码单个Modular子流的变换头、决策树与通道数据
+// 入参: ctx 用于取消控制的上下文, br 源位读取器, mi 目标Modular图像, globalTree 可选全局元自适应决策树, streamIdx 子流索引, maxDim 仅解码宽高不超过该阈值的通道，0表示不限, doInverse 解码后是否立即执行逆变换
+// 返回: error 取消、解码或逆变换错误
+func decodeModularSubstreamCtx(ctx context.Context, br *bitReader, mi *modularImage, globalTree *maTree, streamIdx int, maxDim int, doInverse bool) error {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -3103,13 +3267,7 @@ func decodeModularSubstreamCtx(ctx context.Context, br *bitReader, mi *modularIm
 	if len(toDecode) > 0 {
 		tree := globalTree
 		if !useGlobal {
-			var totalPix uint64
-			for _, i := range toDecode {
-				ch := &mi.channels[i]
-				totalPix += uint64(ch.w) * uint64(ch.h)
-			}
-			localMax := int(min(uint64(1<<20), totalPix+1024))
-			tree, err = decodeMATreeCtx(ctx, br, localMax, limits)
+			tree, err = decodeMATreeCtx(ctx, br)
 			if err != nil {
 				return err
 			}
@@ -4096,10 +4254,10 @@ func initGlobalModularImage(hdr *codestreamHeader, fh *frameHeader) *modularImag
 	}
 }
 
-// decodeModularLFGroupCtx 在上下文取消与资源限制下解码单个低频分组对应的下采样Modular子通道并写回全局Modular图像
-// 入参: ctx 用于取消控制的上下文, br 源位读取器, gmod 全局Modular图像, globalTree 全局元自适应决策树, fh 帧头, lfGroupIdx 当前低频分组索引, numLFGroups 低频分组总数, limits 资源上限配置
-// 返回: error 取消、超限或解码错误
-func decodeModularLFGroupCtx(ctx context.Context, br *bitReader, gmod *modularImage, globalTree *maTree, fh *frameHeader, lfGroupIdx, numLFGroups int, limits Limits) error {
+// decodeModularLFGroupCtx 在上下文取消控制下解码单个低频分组对应的下采样Modular子通道并写回全局Modular图像
+// 入参: ctx 用于取消控制的上下文, br 源位读取器, gmod 全局Modular图像, globalTree 全局元自适应决策树, fh 帧头, lfGroupIdx 当前低频分组索引, numLFGroups 低频分组总数
+// 返回: error 取消或解码错误
+func decodeModularLFGroupCtx(ctx context.Context, br *bitReader, gmod *modularImage, globalTree *maTree, fh *frameHeader, lfGroupIdx, numLFGroups int) error {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -4142,7 +4300,7 @@ func decodeModularLFGroupCtx(ctx context.Context, br *bitReader, gmod *modularIm
 	sub := &modularImage{channels: subChans, wp: defaultWPParams(), bitDepth: gmod.bitDepth, usePool: true}
 	defer sub.releasePoolBufs()
 	streamIdx := 1 + numLFGroups + lfGroupIdx
-	if err := decodeModularSubstreamCtx(ctx, br, sub, globalTree, streamIdx, 0, true, limits); err != nil {
+	if err := decodeModularSubstreamCtx(ctx, br, sub, globalTree, streamIdx, 0, true); err != nil {
 		return err
 	}
 	if len(sub.channels) != len(origIdxs) {
@@ -4225,10 +4383,10 @@ func requiredPassesForModular(fh *frameHeader, gmod *modularImage, minShift int)
 	return need
 }
 
-// decodeModularGroupCtx 在上下文取消与资源限制下解码指定Pass与分组内的Modular子通道并写回全局Modular图像
-// 入参: ctx 用于取消控制的上下文, br 源位读取器, gmod 全局Modular图像, globalTree 全局元自适应决策树, fh 帧头, passIdx 当前Pass索引, groupIdx 分组索引, numGroups 分组总数, numLFGroups 低频分组总数, limits 资源上限配置
-// 返回: error 取消、超限或解码错误
-func decodeModularGroupCtx(ctx context.Context, br *bitReader, gmod *modularImage, globalTree *maTree, fh *frameHeader, passIdx, groupIdx, numGroups, numLFGroups int, limits Limits) error {
+// decodeModularGroupCtx 在上下文取消控制下解码指定Pass与分组内的Modular子通道并写回全局Modular图像
+// 入参: ctx 用于取消控制的上下文, br 源位读取器, gmod 全局Modular图像, globalTree 全局元自适应决策树, fh 帧头, passIdx 当前Pass索引, groupIdx 分组索引, numGroups 分组总数, numLFGroups 低频分组总数
+// 返回: error 取消或解码错误
+func decodeModularGroupCtx(ctx context.Context, br *bitReader, gmod *modularImage, globalTree *maTree, fh *frameHeader, passIdx, groupIdx, numGroups, numLFGroups int) error {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -4282,7 +4440,7 @@ func decodeModularGroupCtx(ctx context.Context, br *bitReader, gmod *modularImag
 	sub := &modularImage{channels: subChans, wp: defaultWPParams(), bitDepth: gmod.bitDepth, usePool: true}
 	defer sub.releasePoolBufs()
 	streamIdx := 1 + 3*numLFGroups + 17 + numGroups*passIdx + groupIdx
-	if err := decodeModularSubstreamCtx(ctx, br, sub, globalTree, streamIdx, 0, true, limits); err != nil {
+	if err := decodeModularSubstreamCtx(ctx, br, sub, globalTree, streamIdx, 0, true); err != nil {
 		return err
 	}
 	if len(sub.channels) != len(origIdxs) {
@@ -6003,9 +6161,11 @@ func buildChannelSubtreeMerged(mi *modularImage, numCh int, predictors []uint8, 
 func getModTokenBuf(n int) *modTokenBuf {
 	bucket, allocCap := ansEncPoolBucket(n)
 	if bucket >= 0 {
-		if b, ok := modTokenPools[bucket].Get().(*modTokenBuf); ok && cap(b.data) >= n {
-			b.data = b.data[:n]
-			return b
+		for bIdx := bucket; bIdx <= min(bucket+1, ansEncPoolBuckets-1); bIdx++ {
+			if b, ok := modTokenPools[bIdx].Get().(*modTokenBuf); ok && cap(b.data) >= n {
+				b.data = b.data[:n]
+				return b
+			}
 		}
 	}
 	return &modTokenBuf{data: make([]entropyToken, n, allocCap)}
@@ -6712,10 +6872,21 @@ func (st *wpState) nextRow() {
 	st.curOff, st.prevOff = st.prevOff, st.curOff
 }
 
-// wpFinishPred 基于4个子预测器误差和、邻域误差与预加载邻像素完成加权预测与邻域最大误差计算
-// 入参: w3 放大8倍左邻像素, n3 放大8倍上邻像素, nw3 放大8倍左上像素, ne3 放大8倍右上像素, nn3 放大8倍上两行像素, teW 左邻误差, teN 上邻误差, teNW 左上误差, teNE 右上误差, es0 子预测器0误差和, es1 子预测器1误差和, es2 子预测器2误差和, es3 子预测器3误差和
+// wpPredictInnerFast 使用8个全寄存器传参完成内区像素WP加权预测，零栈参数传递且按需跳过最大误差计算
+// 入参: xi 带2列边距偏移的横坐标, wv 左邻像素, nv 上邻像素, nwv 左上像素, nev 右上像素, nnv 上两行像素, needMaxErr 为真时计算邻域最大误差
 // 返回: int64 放大8倍的加权预测值, int32 邻域最大绝对误差对应的有符号误差值
-func (st *wpState) wpFinishPred(w3, n3, nw3, ne3, nn3, teW, teN, teNW, teNE int64, es0, es1, es2, es3 uint32) (int64, int32) {
+func (st *wpState) wpPredictInnerFast(xi int, wv, nv, nwv, nev, nnv int64, needMaxErr bool) (int64, int32) {
+	cur := st.rows[st.curOff:]
+	prev := st.rows[st.prevOff:]
+	_ = cur[xi-1]
+	_ = prev[xi+1]
+	cW := &cur[xi-1]
+	cWW := &cur[xi-2]
+	pN := &prev[xi]
+	pNW := &prev[xi-1]
+	pNE := &prev[xi+1]
+	w3, n3, nw3, ne3, nn3 := wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3
+	teW, teN, teNW, teNE := int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err)
 	p := &st.params
 	sp0 := w3 + ne3 - n3
 	sp1 := n3 - (((teW + teN + teNE) * p.p1) >> 5)
@@ -6725,41 +6896,90 @@ func (st *wpState) wpFinishPred(w3, n3, nw3, ne3, nn3, teW, teN, teNW, teNE int6
 	st.lastSub[1] = sp1
 	st.lastSub[2] = sp2
 	st.lastSub[3] = sp3
-	sh0 := 0
-	if es0 > 31 {
-		sh0 = bits.Len64(uint64(es0)+1) - 6
-	}
-	w0 := 4 + ((p.w[0] * wpDivLUT[int64((es0>>uint(sh0))+1)]) >> uint(sh0))
-	sh1 := 0
-	if es1 > 31 {
-		sh1 = bits.Len64(uint64(es1)+1) - 6
-	}
-	w1 := 4 + ((p.w[1] * wpDivLUT[int64((es1>>uint(sh1))+1)]) >> uint(sh1))
-	sh2 := 0
-	if es2 > 31 {
-		sh2 = bits.Len64(uint64(es2)+1) - 6
-	}
-	w2 := 4 + ((p.w[2] * wpDivLUT[int64((es2>>uint(sh2))+1)]) >> uint(sh2))
-	sh3 := 0
-	if es3 > 31 {
-		sh3 = bits.Len64(uint64(es3)+1) - 6
-	}
-	w3w := 4 + ((p.w[3] * wpDivLUT[int64((es3>>uint(sh3))+1)]) >> uint(sh3))
+	es0 := pN.sub[0] + cW.sub[0] + pNW.sub[0] + cWW.sub[0] + pNE.sub[0]
+	es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
+	es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
+	es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
+	sh0 := uint(bits.Len64((uint64(es0)+1)|32) - 6)
+	w0 := 4 + ((p.w[0] * wpDivLUT[((es0>>sh0)+1)&127]) >> sh0)
+	sh1 := uint(bits.Len64((uint64(es1)+1)|32) - 6)
+	w1 := 4 + ((p.w[1] * wpDivLUT[((es1>>sh1)+1)&127]) >> sh1)
+	sh2 := uint(bits.Len64((uint64(es2)+1)|32) - 6)
+	w2 := 4 + ((p.w[2] * wpDivLUT[((es2>>sh2)+1)&127]) >> sh2)
+	sh3 := uint(bits.Len64((uint64(es3)+1)|32) - 6)
+	w3w := 4 + ((p.w[3] * wpDivLUT[((es3>>sh3)+1)&127]) >> sh3)
 	sumWeights := w0 + w1 + w2 + w3w
-	if logWeight := bits.Len64(uint64(sumWeights)); logWeight > 5 {
-		sh := uint(logWeight - 5)
-		w0 >>= sh
-		w1 >>= sh
-		w2 >>= sh
-		w3w >>= sh
-		sumWeights = w0 + w1 + w2 + w3w
-	}
+	shW := uint(bits.Len64(uint64(sumWeights)|31) - 5)
+	w0 >>= shW
+	w1 >>= shW
+	w2 >>= shW
+	w3w >>= shW
+	sumWeights = w0 + w1 + w2 + w3w
 	s := (sumWeights >> 1) - 1 + sp0*w0 + sp1*w1 + sp2*w2 + sp3*w3w
 	var pred int64
 	if uint64(s+(1<<38)) < (1 << 39) {
-		pred = (s * wpDivLUT[sumWeights]) >> 24
+		pred = (s * wpDivLUT[sumWeights&127]) >> 24
 	} else {
-		pred = mulShift24(s, wpDivLUT[sumWeights])
+		pred = mulShift24(s, wpDivLUT[sumWeights&127])
+	}
+	if ((int32(teN) ^ int32(teW)) | (int32(teN) ^ int32(teNW))) <= 0 {
+		lo := min(w3, min(n3, ne3))
+		hi := max(w3, max(n3, ne3))
+		pred = min(max(pred, lo), hi)
+	}
+	if !needMaxErr {
+		return pred, 0
+	}
+	maxErr := teW
+	maxAbs := abs64(teW)
+	if a := abs64(teN); a > maxAbs {
+		maxErr = teN
+		maxAbs = a
+	}
+	if a := abs64(teNW); a > maxAbs {
+		maxErr = teNW
+		maxAbs = a
+	}
+	if a := abs64(teNE); a > maxAbs {
+		maxErr = teNE
+	}
+	return pred, int32(maxErr)
+}
+
+// wpFinishPred 基于4个子预测器误差和、邻域误差与预加载邻像素完成加权预测与按需邻域最大误差计算
+// 入参: w3 放大8倍左邻像素, n3 放大8倍上邻像素, nw3 放大8倍左上像素, ne3 放大8倍右上像素, nn3 放大8倍上两行像素, teW 左邻误差, teN 上邻误差, teNW 左上误差, teNE 右上误差, es0 子预测器0误差和, es1 子预测器1误差和, es2 子预测器2误差和, es3 子预测器3误差和, needMaxErr 为真时计算邻域最大误差
+// 返回: int64 放大8倍的加权预测值, int32 邻域最大绝对误差对应的有符号误差值
+func (st *wpState) wpFinishPred(w3, n3, nw3, ne3, nn3, teW, teN, teNW, teNE int64, es0, es1, es2, es3 uint32, needMaxErr bool) (int64, int32) {
+	p := &st.params
+	sp0 := w3 + ne3 - n3
+	sp1 := n3 - (((teW + teN + teNE) * p.p1) >> 5)
+	sp2 := w3 - (((teW + teN + teNW) * p.p2) >> 5)
+	sp3 := n3 - ((teNW*p.p3a + teN*p.p3b + teNE*p.p3c + (nn3-n3)*p.p3d + (nw3-w3)*p.p3e) >> 5)
+	st.lastSub[0] = sp0
+	st.lastSub[1] = sp1
+	st.lastSub[2] = sp2
+	st.lastSub[3] = sp3
+	sh0 := uint(bits.Len64((uint64(es0)+1)|32) - 6)
+	w0 := 4 + ((p.w[0] * wpDivLUT[((es0>>sh0)+1)&127]) >> sh0)
+	sh1 := uint(bits.Len64((uint64(es1)+1)|32) - 6)
+	w1 := 4 + ((p.w[1] * wpDivLUT[((es1>>sh1)+1)&127]) >> sh1)
+	sh2 := uint(bits.Len64((uint64(es2)+1)|32) - 6)
+	w2 := 4 + ((p.w[2] * wpDivLUT[((es2>>sh2)+1)&127]) >> sh2)
+	sh3 := uint(bits.Len64((uint64(es3)+1)|32) - 6)
+	w3w := 4 + ((p.w[3] * wpDivLUT[((es3>>sh3)+1)&127]) >> sh3)
+	sumWeights := w0 + w1 + w2 + w3w
+	shW := uint(bits.Len64(uint64(sumWeights)|31) - 5)
+	w0 >>= shW
+	w1 >>= shW
+	w2 >>= shW
+	w3w >>= shW
+	sumWeights = w0 + w1 + w2 + w3w
+	s := (sumWeights >> 1) - 1 + sp0*w0 + sp1*w1 + sp2*w2 + sp3*w3w
+	var pred int64
+	if uint64(s+(1<<38)) < (1 << 39) {
+		pred = (s * wpDivLUT[sumWeights&127]) >> 24
+	} else {
+		pred = mulShift24(s, wpDivLUT[sumWeights&127])
 	}
 	if ((int32(teN) ^ int32(teW)) | (int32(teN) ^ int32(teNW))) <= 0 {
 		lo := min(w3, min(n3, ne3))
@@ -6771,6 +6991,9 @@ func (st *wpState) wpFinishPred(w3, n3, nw3, ne3, nn3, teW, teN, teNW, teNE int6
 		}
 	}
 	st.lastPred = pred
+	if !needMaxErr {
+		return pred, 0
+	}
 	maxErr := teW
 	maxAbs := abs64(teW)
 	if a := abs64(teN); a > maxAbs {
@@ -6803,7 +7026,7 @@ func (st *wpState) predictInner(x int, wv, nv, nwv, nev, nnv int64) (int64, int3
 	es1 := pN.sub[1] + cW.sub[1] + pNW.sub[1] + cWW.sub[1] + pNE.sub[1]
 	es2 := pN.sub[2] + cW.sub[2] + pNW.sub[2] + cWW.sub[2] + pNE.sub[2]
 	es3 := pN.sub[3] + cW.sub[3] + pNW.sub[3] + cWW.sub[3] + pNE.sub[3]
-	return st.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3)
+	return st.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, int64(cW.err), int64(pN.err), int64(pNW.err), int64(pNE.err), es0, es1, es2, es3, true)
 }
 
 // predict 基于四个子预测器的历史误差加权计算当前像素的8倍定点预测值及邻域最大误差
@@ -6857,33 +7080,25 @@ func (st *wpState) predict(x, y int, wv, nv, nwv, nev, nnv int64) (int64, int32)
 		es2 += eW[2]
 		es3 += eW[3]
 	}
-	return st.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, teW, teN, teNW, teNE, es0, es1, es2, es3)
+	return st.wpFinishPred(wv<<3, nv<<3, nwv<<3, nev<<3, nnv<<3, teW, teN, teNW, teNE, es0, es1, es2, es3, true)
 }
 
-// update 根据当前像素真实值更新主预测器与四个子预测器的交织行误差缓冲
+// update 根据当前像素真实值使用无分支位运算更新主预测器与四个子预测器的交织行误差缓冲
 // 入参: x 像素横坐标, trueVal 当前像素真实样本值
 func (st *wpState) update(x int, trueVal int64) {
 	v3 := trueVal << 3
 	dst := &st.rows[st.curOff+x+2]
 	dst.err = int32(st.lastPred - v3)
 	d0 := st.lastSub[0] - v3
-	if d0 < 0 {
-		d0 = -d0
-	}
-	dst.sub[0] = uint32((d0 + 3) >> 3)
+	m0 := d0 >> 63
+	dst.sub[0] = uint32(((d0 ^ m0) - m0 + 3) >> 3)
 	d1 := st.lastSub[1] - v3
-	if d1 < 0 {
-		d1 = -d1
-	}
-	dst.sub[1] = uint32((d1 + 3) >> 3)
+	m1 := d1 >> 63
+	dst.sub[1] = uint32(((d1 ^ m1) - m1 + 3) >> 3)
 	d2 := st.lastSub[2] - v3
-	if d2 < 0 {
-		d2 = -d2
-	}
-	dst.sub[2] = uint32((d2 + 3) >> 3)
+	m2 := d2 >> 63
+	dst.sub[2] = uint32(((d2 ^ m2) - m2 + 3) >> 3)
 	d3 := st.lastSub[3] - v3
-	if d3 < 0 {
-		d3 = -d3
-	}
-	dst.sub[3] = uint32((d3 + 3) >> 3)
+	m3 := d3 >> 63
+	dst.sub[3] = uint32(((d3 ^ m3) - m3 + 3) >> 3)
 }

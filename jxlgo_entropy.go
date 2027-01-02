@@ -910,13 +910,13 @@ func buildAliasTableInto(counts []uint32, alphabetSize int, logAlphabetSize uint
 // 入参: br 源位读取器, numDist 上下文总数, allowLZ77 是否允许嵌套熵流启用LZ77
 // 返回: []uint8 上下文到聚类的映射切片, int 聚类总数, error 读取或映射校验错误
 func readContextMap(br *bitReader, numDist int, allowLZ77 bool) ([]uint8, int, error) {
-	return readContextMapCtx(context.Background(), br, numDist, allowLZ77, Limits{MaxMemoryBytes: LimitsUnlimited}, 0)
+	return readContextMapCtx(context.Background(), br, numDist, allowLZ77)
 }
 
-// readContextMapCtx 在上下文取消与内存预算约束下解析上下文到聚类的映射表并可选执行MTF逆变换
-// 入参: ctx 用于取消控制的上下文, br 源位读取器, numDist 上下文总数, allowLZ77 是否允许嵌套熵流启用LZ77, limits 资源上限配置, usedMem 已占用的内存字节数
-// 返回: []uint8 上下文到聚类的映射切片, int 聚类总数, error 取消、超限或格式错误
-func readContextMapCtx(ctx context.Context, br *bitReader, numDist int, allowLZ77 bool, limits Limits, usedMem uint64) ([]uint8, int, error) {
+// readContextMapCtx 在上下文取消控制下解析上下文到聚类的映射表并可选执行MTF逆变换
+// 入参: ctx 用于取消控制的上下文, br 源位读取器, numDist 上下文总数, allowLZ77 是否允许嵌套熵流启用LZ77
+// 返回: []uint8 上下文到聚类的映射切片, int 聚类总数, error 取消或格式错误
+func readContextMapCtx(ctx context.Context, br *bitReader, numDist int, allowLZ77 bool) ([]uint8, int, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
@@ -926,12 +926,6 @@ func readContextMapCtx(ctx context.Context, br *bitReader, numDist int, allowLZ7
 	}
 	if numDist == 1 {
 		return []uint8{0}, 1, nil
-	}
-	if uint64(numDist) > math.MaxUint64-usedMem {
-		return nil, 0, limitErr("memory", normalizeLimits(limits).MaxMemoryBytes, math.MaxUint64, "entropy context map")
-	}
-	if err := checkLimitsMemory(limits, usedMem+uint64(numDist), "entropy context map"); err != nil {
-		return nil, 0, err
 	}
 	clusters := make([]uint8, numDist)
 	isSimple, err := br.readBool()
@@ -961,7 +955,7 @@ func readContextMapCtx(ctx context.Context, br *bitReader, numDist int, allowLZ7
 		if err != nil {
 			return nil, 0, err
 		}
-		subDec, err := newEntropyDecoderInternalCtx(ctx, br, 1, allowLZ77 && numDist > 2, limits, usedMem+uint64(numDist))
+		subDec, err := newEntropyDecoderInternalCtx(ctx, br, 1, allowLZ77 && numDist > 2)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1034,20 +1028,20 @@ func readContextMapCtx(ctx context.Context, br *bitReader, numDist int, allowLZ7
 // 入参: br 源位读取器, numDist 熵流上下文数量
 // 返回: *entropyDecoder 初始化完成的熵解码器, error 解析错误
 func newEntropyDecoder(br *bitReader, numDist int) (*entropyDecoder, error) {
-	return newEntropyDecoderInternalCtx(context.Background(), br, numDist, true, Limits{MaxMemoryBytes: LimitsUnlimited}, 0)
+	return newEntropyDecoderInternalCtx(context.Background(), br, numDist, true)
 }
 
-// newEntropyDecoderCtx 在上下文取消与内存预算约束下解析熵流头部并创建允许LZ77的熵解码器
-// 入参: ctx 用于取消控制的上下文, br 源位读取器, numDist 熵流上下文数量, limits 资源上限配置, usedMem 已占用的内存字节数
-// 返回: *entropyDecoder 初始化完成的熵解码器, error 取消、超限或解析错误
-func newEntropyDecoderCtx(ctx context.Context, br *bitReader, numDist int, limits Limits, usedMem uint64) (*entropyDecoder, error) {
-	return newEntropyDecoderInternalCtx(ctx, br, numDist, true, limits, usedMem)
+// newEntropyDecoderCtx 在上下文取消控制下解析熵流头部并创建允许LZ77的熵解码器
+// 入参: ctx 用于取消控制的上下文, br 源位读取器, numDist 熵流上下文数量
+// 返回: *entropyDecoder 初始化完成的熵解码器, error 取消或解析错误
+func newEntropyDecoderCtx(ctx context.Context, br *bitReader, numDist int) (*entropyDecoder, error) {
+	return newEntropyDecoderInternalCtx(ctx, br, numDist, true)
 }
 
-// newEntropyDecoderInternalCtx 在上下文取消与内存预算约束下解析LZ77配置、上下文映射与码表以构造熵解码器
-// 入参: ctx 用于取消控制的上下文, br 源位读取器, numDist 熵流上下文数量, allowLZ77 是否允许启用LZ77压缩, limits 资源上限配置, usedMem 已占用的内存字节数
-// 返回: *entropyDecoder 初始化完成的熵解码器, error 取消、超限或解析错误
-func newEntropyDecoderInternalCtx(ctx context.Context, br *bitReader, numDist int, allowLZ77 bool, limits Limits, usedMem uint64) (*entropyDecoder, error) {
+// newEntropyDecoderInternalCtx 在上下文取消控制下解析LZ77配置、上下文映射与码表以构造熵解码器
+// 入参: ctx 用于取消控制的上下文, br 源位读取器, numDist 熵流上下文数量, allowLZ77 是否允许启用LZ77压缩
+// 返回: *entropyDecoder 初始化完成的熵解码器, error 取消或解析错误
+func newEntropyDecoderInternalCtx(ctx context.Context, br *bitReader, numDist int, allowLZ77 bool) (*entropyDecoder, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1078,13 +1072,12 @@ func newEntropyDecoderInternalCtx(ctx context.Context, br *bitReader, numDist in
 			return nil, err
 		}
 	}
-	clusters, numClusters, err := readContextMapCtx(ctx, br, numDist, true, limits, usedMem)
+	clusters, numClusters, err := readContextMapCtx(ctx, br, numDist, true)
 	if err != nil {
 		return nil, err
 	}
 	ed.clusters = clusters
 	ed.numClusters = numClusters
-	curMem := usedMem + uint64(len(clusters))
 	ed.usePrefix, err = br.readBool()
 	if err != nil {
 		return nil, err
@@ -1124,16 +1117,11 @@ func newEntropyDecoderInternalCtx(ctx context.Context, br *bitReader, numDist in
 					return nil, err
 				}
 				counts[i] = 1 + (1 << n) + int(extra)
-				if counts[i] > 1<<15 {
-					return nil, formatErr("entropy", "prefix alphabet size exceeds 32768")
+				if counts[i] > 65536 {
+					return nil, formatErr("entropy", "prefix alphabet size overflows uint16")
 				}
 			}
 		}
-		baseHuffMem := uint64(numClusters) * (huffRootSize * 4)
-		if err := checkLimitsMemory(limits, curMem+baseHuffMem, "entropy prefix tables"); err != nil {
-			return nil, err
-		}
-		curMem += baseHuffMem
 		ed.huff = make([]huffTable, numClusters)
 		for i := range numClusters {
 			if err := ctx.Err(); err != nil {
@@ -1143,19 +1131,8 @@ func newEntropyDecoderInternalCtx(ctx context.Context, br *bitReader, numDist in
 			if err != nil {
 				return nil, err
 			}
-			subBytes := uint64(len(ed.huff[i].sub))*4 + uint64(len(ed.huff[i].subBits)) + uint64(len(ed.huff[i].subOff))*4
-			if subBytes > 0 {
-				if err := checkLimitsMemory(limits, curMem+subBytes, "entropy prefix subtables"); err != nil {
-					return nil, err
-				}
-				curMem += subBytes
-			}
 		}
 	} else {
-		ansBytes := uint64(numClusters)*ansTabSize*4 + uint64(numClusters)*2
-		if err := checkLimitsMemory(limits, curMem+ansBytes, "entropy ANS tables"); err != nil {
-			return nil, err
-		}
 		ed.ansBuf = getANSTableBuf(numClusters)
 		ed.ansTable = ed.ansBuf.data[:numClusters*ansTabSize]
 		ed.ansSingle = make([]int16, numClusters)
@@ -1813,6 +1790,12 @@ func getANSBitChunkBuf(capNeed int) *ansBitChunkBuf {
 		if b, ok := ansBitChunkPools[bucket].Get().(*ansBitChunkBuf); ok && cap(b.data) >= capNeed {
 			b.data = b.data[:0]
 			return b
+		}
+		if bucket+1 < ansEncPoolBuckets {
+			if b, ok := ansBitChunkPools[bucket+1].Get().(*ansBitChunkBuf); ok && cap(b.data) >= capNeed {
+				b.data = b.data[:0]
+				return b
+			}
 		}
 	}
 	return &ansBitChunkBuf{data: make([]ansBitChunk, 0, allocCap)}
@@ -3698,9 +3681,15 @@ func (fr *entropyFastReader) readUintANSNoLZ(ctx int) (uint32, error) {
 	fr.state = ((e>>20)+1)*(fr.state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 	if fr.state < (1 << 16) {
 		if fr.bits < 16 {
-			fr.refill()
-			if fr.bits < 16 {
-				return 0, fr.failEOF(16)
+			if fr.overrun == 0 && fr.bytePos+4 <= fr.dataLen {
+				fr.buf |= uint64(binary.LittleEndian.Uint32(fr.data[fr.bytePos:])) << uint(fr.bits)
+				fr.bytePos += 4
+				fr.bits += 32
+			} else {
+				fr.refill()
+				if fr.bits < 16 {
+					return 0, fr.failEOF(16)
+				}
 			}
 		}
 		fr.state = (fr.state << 16) | uint32(fr.buf&0xffff)
@@ -4059,9 +4048,15 @@ func (fr *entropyFastReader) readUintANSLZ(ctx int) (uint32, error) {
 	fr.state = ((e>>20)+1)*(fr.state>>ansLogTabSize) + ((e >> 8) & ansTabMask)
 	if fr.state < (1 << 16) {
 		if fr.bits < 16 {
-			fr.refill()
-			if fr.bits < 16 {
-				return 0, fr.failEOF(16)
+			if fr.overrun == 0 && fr.bytePos+4 <= fr.dataLen {
+				fr.buf |= uint64(binary.LittleEndian.Uint32(fr.data[fr.bytePos:])) << uint(fr.bits)
+				fr.bytePos += 4
+				fr.bits += 32
+			} else {
+				fr.refill()
+				if fr.bits < 16 {
+					return 0, fr.failEOF(16)
+				}
 			}
 		}
 		fr.state = (fr.state << 16) | uint32(fr.buf&0xffff)
@@ -4202,7 +4197,7 @@ func (ee *entropyEncoder) encodeStream(bw *bitWriter, tokens []entropyToken) {
 		bw.bits = bBits
 		return
 	}
-	cbuf := getANSBitChunkBuf(len(tokens) * 2)
+	cbuf := getANSBitChunkBuf(max(256, len(tokens)))
 	defer putANSBitChunkBuf(cbuf)
 	stack := cbuf.data
 	state := uint32(ansSignature)
@@ -4283,7 +4278,7 @@ func (ee *entropyEncoder) encodeRawSyms(bw *bitWriter, syms []rawEncSym) {
 		bw.bits = bBits
 		return
 	}
-	cbuf := getANSBitChunkBuf(len(syms) * 2)
+	cbuf := getANSBitChunkBuf(max(256, len(syms)))
 	defer putANSBitChunkBuf(cbuf)
 	stack := cbuf.data
 	state := uint32(ansSignature)

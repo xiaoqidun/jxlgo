@@ -30,6 +30,8 @@ var (
 	idctSIMDConstF32      = buildIDCTConstF32(&idctSIMDConstF64)
 	idctSIMDConstLargeF32 = buildIDCTLeeLargeConstF32()
 	fdctSIMDConstF64      = buildFDCTConstF64(&idctSIMDConstF64)
+	fdctSIMDConstF32      = buildFDCTConstF32(&fdctSIMDConstF64)
+	fdctSIMDConstLargeF32 = buildFDCTLeeLargeConstF32()
 	ycbcrSIMDConsts       = [5]float32{
 		float32(128.0 / 255.0),
 		float32(1.402),
@@ -638,6 +640,60 @@ type clut4DF64Args struct {
 	s2    int64
 	s3    int64
 	outCh int64
+}
+
+// transposeF32Args 封装单精度矩形矩阵分块转置SIMD参数
+type transposeF32Args struct {
+	src  *float32
+	dst  *float32
+	rows int64
+	cols int64
+}
+
+// fdctConstF32 保存单精度SIMD正向1D与2D DCT所需的全部旋转与Lee乘数常量
+type fdctConstF32 struct {
+	base         [13]float32
+	sec16        [8]float32
+	s2Sec16Div16 [8]float32
+	sec32        [16]float32
+	s2Sec32Div32 [16]float32
+	eighth       float32
+	half         float32
+}
+
+// fdctLeeLargeConstF32 保存64至256点单精度正向Lee分解所需的余弦缩放表
+type fdctLeeLargeConstF32 struct {
+	sec64          [32]float32
+	s2Sec64Div64   [32]float32
+	sec128         [64]float32
+	s2Sec128Div128 [64]float32
+	sec256         [128]float32
+	s2Sec256Div256 [128]float32
+}
+
+// fdctColF32Args 封装单精度SIMD列正向DCT与带源步长8x8二维正向DCT参数
+type fdctColF32Args struct {
+	src         *float32
+	dst         *float32
+	c           *fdctConstF32
+	strideBytes int64
+	cols        int64
+	unscaled    int64
+}
+
+// quantACBlockF32Args 封装单精度VarDCT交流系数8路死区量化与可选CfL融合SIMD参数
+type quantACBlockF32Args struct {
+	raw      *float32
+	invDQ    *float32
+	recY     *float32
+	resOut   *float32
+	qOut     *int32
+	n        int64
+	invMul   float32
+	kCfL     float32
+	t01      float32
+	t12      float32
+	deadZone float32
 }
 
 // buildIDCTConstF64 静态构建双精度SIMD IDCT旋转与Lee余弦倒数常量表
@@ -2967,4 +3023,460 @@ func packFloat32ToRGB8Go(args *packFloat32RowArgs) {
 		dst[o+1] = floatToUint8(gp[x])
 		dst[o+2] = floatToUint8(bp[x])
 	}
+}
+
+// transposeRectF32Go 纯Go参考实现，按4x4分块将rows*cols单精度矩阵转置写入cols*rows目标矩阵
+// 入参: args 源指针、目标指针、源行数与源列数参数结构体
+func transposeRectF32Go(args *transposeF32Args) {
+	rows := int(args.rows)
+	cols := int(args.cols)
+	if rows <= 0 || cols <= 0 {
+		return
+	}
+	n := rows * cols
+	src := unsafe.Slice(args.src, n)
+	dst := unsafe.Slice(args.dst, n)
+	r4 := rows &^ 3
+	c4 := cols &^ 3
+	for r := 0; r < r4; r += 4 {
+		s0 := src[r*cols:]
+		s1 := src[(r+1)*cols:]
+		s2 := src[(r+2)*cols:]
+		s3 := src[(r+3)*cols:]
+		for c := 0; c < c4; c += 4 {
+			d0 := dst[c*rows+r:]
+			d1 := dst[(c+1)*rows+r:]
+			d2 := dst[(c+2)*rows+r:]
+			d3 := dst[(c+3)*rows+r:]
+			d0[0], d0[1], d0[2], d0[3] = s0[c], s1[c], s2[c], s3[c]
+			d1[0], d1[1], d1[2], d1[3] = s0[c+1], s1[c+1], s2[c+1], s3[c+1]
+			d2[0], d2[1], d2[2], d2[3] = s0[c+2], s1[c+2], s2[c+2], s3[c+2]
+			d3[0], d3[1], d3[2], d3[3] = s0[c+3], s1[c+3], s2[c+3], s3[c+3]
+		}
+		for c := c4; c < cols; c++ {
+			d := dst[c*rows+r:]
+			d[0], d[1], d[2], d[3] = s0[c], s1[c], s2[c], s3[c]
+		}
+	}
+	for r := r4; r < rows; r++ {
+		s := src[r*cols:]
+		for c := range cols {
+			dst[c*rows+r] = s[c]
+		}
+	}
+}
+
+// transposeRectF32TailGo 补齐单精度矩形矩阵转置中非4倍数的尾行与尾列
+// 入参: args 源指针、目标指针、源行数与源列数参数结构体
+func transposeRectF32TailGo(args *transposeF32Args) {
+	rows := int(args.rows)
+	cols := int(args.cols)
+	r4 := rows &^ 3
+	c4 := cols &^ 3
+	if r4 == rows && c4 == cols {
+		return
+	}
+	n := rows * cols
+	src := unsafe.Slice(args.src, n)
+	dst := unsafe.Slice(args.dst, n)
+	for r := range r4 {
+		s := src[r*cols:]
+		for c := c4; c < cols; c++ {
+			dst[c*rows+r] = s[c]
+		}
+	}
+	for r := r4; r < rows; r++ {
+		s := src[r*cols:]
+		for c := range cols {
+			dst[c*rows+r] = s[c]
+		}
+	}
+}
+
+// buildFDCTConstF32 从双精度正向DCT常量表转换生成单精度常量表
+// 入参: src 已初始化的双精度正向DCT常量结构体指针
+// 返回: fdctConstF32 单精度正向DCT常量结构体
+func buildFDCTConstF32(src *fdctConstF64) fdctConstF32 {
+	var c fdctConstF32
+	for i := range 13 {
+		c.base[i] = float32(src.base[i])
+	}
+	for i := range 8 {
+		c.sec16[i] = float32(src.sec16[i])
+		c.s2Sec16Div16[i] = float32(src.s2Sec16Div16[i])
+	}
+	for i := range 16 {
+		c.sec32[i] = float32(src.sec32[i])
+		c.s2Sec32Div32[i] = float32(src.s2Sec32Div32[i])
+	}
+	c.eighth = 0.125
+	c.half = 0.5
+	return c
+}
+
+// buildFDCTLeeLargeConstF32 预计算64至256点单精度正向Lee分解所需的余弦缩放查找表
+// 返回: fdctLeeLargeConstF32 64至256点单精度正向Lee常量结构体
+func buildFDCTLeeLargeConstF32() fdctLeeLargeConstF32 {
+	var c fdctLeeLargeConstF32
+	sqrt2 := math.Sqrt2
+	for i := range 32 {
+		sec := 0.5 / math.Cos((2*float64(i)+1)*math.Pi/128.0)
+		c.sec64[i] = float32(sec)
+		c.s2Sec64Div64[i] = float32(sqrt2 * sec / 64.0)
+	}
+	for i := range 64 {
+		sec := 0.5 / math.Cos((2*float64(i)+1)*math.Pi/256.0)
+		c.sec128[i] = float32(sec)
+		c.s2Sec128Div128[i] = float32(sqrt2 * sec / 128.0)
+	}
+	for i := range 128 {
+		sec := 0.5 / math.Cos((2*float64(i)+1)*math.Pi/512.0)
+		c.sec256[i] = float32(sec)
+		c.s2Sec256Div256[i] = float32(sqrt2 * sec / 256.0)
+	}
+	return c
+}
+
+// fdct1D8F32Step 对8点单精度向量执行一维正向DCT（归一化或未归一化）
+// 入参: x0至x7 8个单精度输入值, c 单精度正向DCT常量指针, unscaled 为真时执行未归一化版本
+// 返回: 8个单精度变换系数
+func fdct1D8F32Step(x0, x1, x2, x3, x4, x5, x6, x7 float32, c *fdctConstF32, unscaled bool) (float32, float32, float32, float32, float32, float32, float32, float32) {
+	b := &c.base
+	e0, o0 := x0+x7, x0-x7
+	e1, o1 := x1+x6, x1-x6
+	e2, o2 := x2+x5, x2-x5
+	e3, o3 := x3+x4, x3-x4
+	ee0, eo0 := e0+e3, e0-e3
+	ee1, eo1 := e1+e2, e1-e2
+	var y0, y2, y4, y6 float32
+	if unscaled {
+		y0 = ee0 + ee1
+		y4 = (ee0 - ee1) * b[0]
+		y2 = eo0*b[1] + eo1*b[2]
+		y6 = eo0*b[2] - eo1*b[1]
+		o0 *= b[5]
+		o1 *= b[6]
+		o2 *= b[7]
+		o3 *= b[8]
+	} else {
+		y0 = (ee0 + ee1) * c.eighth
+		y4 = (ee0 - ee1) * c.eighth
+		y2 = eo0*b[3] + eo1*b[4]
+		y6 = eo0*b[4] - eo1*b[3]
+		o0 *= b[9]
+		o1 *= b[10]
+		o2 *= b[11]
+		o3 *= b[12]
+	}
+	oe0, oo0 := o0+o3, o0-o3
+	oe1, oo1 := o1+o2, o1-o2
+	r0 := oe0 + oe1
+	r2 := (oe0 - oe1) * b[0]
+	r1 := oo0*b[1] + oo1*b[2]
+	r3 := oo0*b[2] - oo1*b[1]
+	y7 := r3
+	y5 := r2 + r3
+	y3 := r1 + r2
+	y1 := r0 + r1
+	return y0, y1, y2, y3, y4, y5, y6, y7
+}
+
+// fdct2D8x8F32StridedGo 纯Go参考实现，按源步长直接读取单精度8x8图像块并执行二维正向DCT
+// 入参: args 源块首元素指针、目标64系数指针、常量表与源行字节步长参数结构体
+func fdct2D8x8F32StridedGo(args *fdctColF32Args) {
+	stride := int(args.strideBytes >> 2)
+	if stride < 8 {
+		stride = 8
+	}
+	src := unsafe.Slice(args.src, 7*stride+8)
+	dst := unsafe.Slice(args.dst, 64)
+	c := args.c
+	var tmp [64]float32
+	for col := range 8 {
+		y0, y1, y2, y3, y4, y5, y6, y7 := fdct1D8F32Step(
+			src[col], src[stride+col], src[2*stride+col], src[3*stride+col],
+			src[4*stride+col], src[5*stride+col], src[6*stride+col], src[7*stride+col], c, false)
+		tmp[col*8] = y0
+		tmp[col*8+1] = y1
+		tmp[col*8+2] = y2
+		tmp[col*8+3] = y3
+		tmp[col*8+4] = y4
+		tmp[col*8+5] = y5
+		tmp[col*8+6] = y6
+		tmp[col*8+7] = y7
+	}
+	for col := range 8 {
+		y0, y1, y2, y3, y4, y5, y6, y7 := fdct1D8F32Step(
+			tmp[col], tmp[8+col], tmp[16+col], tmp[24+col],
+			tmp[32+col], tmp[40+col], tmp[48+col], tmp[56+col], c, false)
+		dst[col] = y0
+		dst[8+col] = y1
+		dst[16+col] = y2
+		dst[24+col] = y3
+		dst[32+col] = y4
+		dst[40+col] = y5
+		dst[48+col] = y6
+		dst[56+col] = y7
+	}
+}
+
+// fdctCol4F32Go 纯Go参考实现，对单精度矩阵执行4行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol4F32Go(args *fdctColF32Args) {
+	stride := int(args.strideBytes >> 2)
+	cols := int(args.cols)
+	if cols <= 0 {
+		return
+	}
+	unscaled := args.unscaled != 0
+	src := unsafe.Slice(args.src, 4*stride)
+	dst := unsafe.Slice(args.dst, 4*stride)
+	b := &args.c.base
+	for col := range cols {
+		x0 := src[col]
+		x1 := src[stride+col]
+		x2 := src[2*stride+col]
+		x3 := src[3*stride+col]
+		e0, o0 := x0+x3, x0-x3
+		e1, o1 := x1+x2, x1-x2
+		if unscaled {
+			dst[col] = e0 + e1
+			dst[stride+col] = o0*b[1] + o1*b[2]
+			dst[2*stride+col] = (e0 - e1) * b[0]
+			dst[3*stride+col] = o0*b[2] - o1*b[1]
+		} else {
+			dst[col] = (e0 + e1) * 0.25
+			t1 := o0*b[3] + o1*b[4]
+			dst[stride+col] = t1 + t1
+			dst[2*stride+col] = (e0 - e1) * 0.25
+			t3 := o0*b[4] - o1*b[3]
+			dst[3*stride+col] = t3 + t3
+		}
+	}
+}
+
+// fdctCol8F32Go 纯Go参考实现，对单精度矩阵执行8行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol8F32Go(args *fdctColF32Args) {
+	stride := int(args.strideBytes >> 2)
+	cols := int(args.cols)
+	if cols <= 0 {
+		return
+	}
+	unscaled := args.unscaled != 0
+	src := unsafe.Slice(args.src, 8*stride)
+	dst := unsafe.Slice(args.dst, 8*stride)
+	c := args.c
+	for col := range cols {
+		y0, y1, y2, y3, y4, y5, y6, y7 := fdct1D8F32Step(
+			src[col], src[stride+col], src[2*stride+col], src[3*stride+col],
+			src[4*stride+col], src[5*stride+col], src[6*stride+col], src[7*stride+col], c, unscaled)
+		dst[col] = y0
+		dst[stride+col] = y1
+		dst[2*stride+col] = y2
+		dst[3*stride+col] = y3
+		dst[4*stride+col] = y4
+		dst[5*stride+col] = y5
+		dst[6*stride+col] = y6
+		dst[7*stride+col] = y7
+	}
+}
+
+// fdctCol16F32Go 纯Go参考实现，对单精度矩阵执行16行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol16F32Go(args *fdctColF32Args) {
+	stride := int(args.strideBytes >> 2)
+	cols := int(args.cols)
+	if cols <= 0 {
+		return
+	}
+	unscaled := args.unscaled != 0
+	src := unsafe.Slice(args.src, 16*stride)
+	dst := unsafe.Slice(args.dst, 16*stride)
+	c := args.c
+	sec := &c.s2Sec16Div16
+	if unscaled {
+		sec = &c.sec16
+	}
+	var ev, od [8]float32
+	for col := range cols {
+		for r := range 8 {
+			a := src[r*stride+col]
+			b := src[(15-r)*stride+col]
+			if unscaled {
+				ev[r] = a + b
+			} else {
+				ev[r] = (a + b) * 0.5
+			}
+			od[r] = (a - b) * sec[r]
+		}
+		e0, e1, e2, e3, e4, e5, e6, e7 := fdct1D8F32Step(ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7], c, unscaled)
+		o0, o1, o2, o3, o4, o5, o6, o7 := fdct1D8F32Step(od[0], od[1], od[2], od[3], od[4], od[5], od[6], od[7], c, true)
+		dst[0*stride+col] = e0
+		dst[1*stride+col] = o0 + o1
+		dst[2*stride+col] = e1
+		dst[3*stride+col] = o1 + o2
+		dst[4*stride+col] = e2
+		dst[5*stride+col] = o2 + o3
+		dst[6*stride+col] = e3
+		dst[7*stride+col] = o3 + o4
+		dst[8*stride+col] = e4
+		dst[9*stride+col] = o4 + o5
+		dst[10*stride+col] = e5
+		dst[11*stride+col] = o5 + o6
+		dst[12*stride+col] = e6
+		dst[13*stride+col] = o6 + o7
+		dst[14*stride+col] = e7
+		dst[15*stride+col] = o7
+	}
+}
+
+// fdctCol32F32Go 纯Go参考实现，对单精度矩阵执行32行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol32F32Go(args *fdctColF32Args) {
+	stride := int(args.strideBytes >> 2)
+	cols := int(args.cols)
+	if cols <= 0 {
+		return
+	}
+	unscaled := args.unscaled != 0
+	src := unsafe.Slice(args.src, 32*stride)
+	dst := unsafe.Slice(args.dst, 32*stride)
+	c := args.c
+	sec32 := &c.s2Sec32Div32
+	if unscaled {
+		sec32 = &c.sec32
+	}
+	sec16Ev := &c.s2Sec16Div16
+	if unscaled {
+		sec16Ev = &c.sec16
+	}
+	var ev16, od16 [16]float32
+	var e8, o8, oo [8]float32
+	var odOut [16]float32
+	for col := range cols {
+		for r := range 16 {
+			a := src[r*stride+col]
+			b := src[(31-r)*stride+col]
+			if unscaled {
+				ev16[r] = a + b
+			} else {
+				ev16[r] = (a + b) * 0.5
+			}
+			od16[r] = (a - b) * sec32[r]
+		}
+		for r := range 8 {
+			a, b := ev16[r], ev16[15-r]
+			if unscaled {
+				e8[r] = a + b
+			} else {
+				e8[r] = (a + b) * 0.5
+			}
+			o8[r] = (a - b) * sec16Ev[r]
+		}
+		ee0, ee1, ee2, ee3, ee4, ee5, ee6, ee7 := fdct1D8F32Step(e8[0], e8[1], e8[2], e8[3], e8[4], e8[5], e8[6], e8[7], c, unscaled)
+		eo0, eo1, eo2, eo3, eo4, eo5, eo6, eo7 := fdct1D8F32Step(o8[0], o8[1], o8[2], o8[3], o8[4], o8[5], o8[6], o8[7], c, true)
+		dst[0*stride+col] = ee0
+		dst[2*stride+col] = eo0 + eo1
+		dst[4*stride+col] = ee1
+		dst[6*stride+col] = eo1 + eo2
+		dst[8*stride+col] = ee2
+		dst[10*stride+col] = eo2 + eo3
+		dst[12*stride+col] = ee3
+		dst[14*stride+col] = eo3 + eo4
+		dst[16*stride+col] = ee4
+		dst[18*stride+col] = eo4 + eo5
+		dst[20*stride+col] = ee5
+		dst[22*stride+col] = eo5 + eo6
+		dst[24*stride+col] = ee6
+		dst[26*stride+col] = eo6 + eo7
+		dst[28*stride+col] = ee7
+		dst[30*stride+col] = eo7
+		for r := range 8 {
+			a, b := od16[r], od16[15-r]
+			e8[r] = a + b
+			oo[r] = (a - b) * c.sec16[r]
+		}
+		oe0, oe1, oe2, oe3, oe4, oe5, oe6, oe7 := fdct1D8F32Step(e8[0], e8[1], e8[2], e8[3], e8[4], e8[5], e8[6], e8[7], c, true)
+		oo0, oo1, oo2, oo3, oo4, oo5, oo6, oo7 := fdct1D8F32Step(oo[0], oo[1], oo[2], oo[3], oo[4], oo[5], oo[6], oo[7], c, true)
+		odOut[0] = oe0
+		odOut[1] = oo0 + oo1
+		odOut[2] = oe1
+		odOut[3] = oo1 + oo2
+		odOut[4] = oe2
+		odOut[5] = oo2 + oo3
+		odOut[6] = oe3
+		odOut[7] = oo3 + oo4
+		odOut[8] = oe4
+		odOut[9] = oo4 + oo5
+		odOut[10] = oe5
+		odOut[11] = oo5 + oo6
+		odOut[12] = oe6
+		odOut[13] = oo6 + oo7
+		odOut[14] = oe7
+		odOut[15] = oo7
+		for r := range 15 {
+			dst[(2*r+1)*stride+col] = odOut[r] + odOut[r+1]
+		}
+		dst[31*stride+col] = odOut[15]
+	}
+}
+
+// quantizeACBlockF32Go 纯Go参考实现，对单精度系数块执行可选CfL减法与死区快速量化（>=1.5写入MinInt32哨兵）
+// 入参: args 输入输出切片指针、元素数、步长倒数、CfL系数与死区分界阈值参数结构体
+// 返回: int64 位0表示存在快速区非零系数，位1表示存在需慢路径精算的大系数哨兵
+func quantizeACBlockF32Go(args *quantACBlockF32Args) int64 {
+	n := int(args.n)
+	if n <= 0 {
+		return 0
+	}
+	raw := unsafe.Slice(args.raw, n)
+	invDQ := unsafe.Slice(args.invDQ, n)
+	qOut := unsafe.Slice(args.qOut, n)
+	var recY, resOut []float32
+	if args.recY != nil {
+		recY = unsafe.Slice(args.recY, n)
+		if args.resOut != nil {
+			resOut = unsafe.Slice(args.resOut, n)
+		}
+	}
+	invMul := args.invMul
+	kCfL := args.kCfL
+	t01 := args.t01
+	t12 := args.t12
+	dz := args.deadZone
+	var flags int64
+	for i := range n {
+		v := raw[i]
+		if recY != nil {
+			v -= kCfL * recY[i]
+			if resOut != nil {
+				resOut[i] = v
+			}
+		}
+		norm := v * (invMul * invDQ[i])
+		absN := norm
+		if absN < 0 {
+			absN = -absN
+		}
+		if !(absN >= dz) || absN <= t01 {
+			qOut[i] = 0
+			continue
+		}
+		if absN >= 1.5 {
+			qOut[i] = math.MinInt32
+			flags |= 2
+			continue
+		}
+		var q int32 = 1
+		if absN > t12 {
+			q = 2
+		}
+		if norm < 0 {
+			q = -q
+		}
+		qOut[i] = q
+		flags |= 1
+	}
+	return flags
 }

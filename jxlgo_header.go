@@ -190,7 +190,7 @@ func readSizeHeader(br *bitReader) (uint32, uint32, error) {
 	var width uint32
 	if ratio != 0 {
 		w64 := aspectRatioWidth(height, ratio)
-		if w64 == 0 || w64 > (1<<30) {
+		if w64 == 0 || w64 > math.MaxUint32 {
 			return 0, 0, formatErr("header", "aspect ratio width out of range")
 		}
 		width = uint32(w64)
@@ -986,16 +986,16 @@ func readExtensions(br *bitReader) error {
 }
 
 // readCodestreamHeader 校验签名并从位流完整解析JXL码流头、变换参数及内嵌ICC配置
-// 入参: br 位流读取器, limits 解码资源限制
-// 返回: *codestreamHeader 解析得到的码流头指针, error 签名无效、超限或读取错误
-func readCodestreamHeader(br *bitReader, limits Limits) (*codestreamHeader, error) {
-	return readCodestreamHeaderCtx(context.Background(), br, limits)
+// 入参: br 位流读取器
+// 返回: *codestreamHeader 解析得到的码流头指针, error 签名无效或读取错误
+func readCodestreamHeader(br *bitReader) (*codestreamHeader, error) {
+	return readCodestreamHeaderCtx(context.Background(), br)
 }
 
-// readCodestreamHeaderCtx 在上下文取消与资源限制下校验签名并解析JXL码流头、变换参数及内嵌ICC配置
-// 入参: ctx 用于取消控制的上下文, br 位流读取器, limits 解码资源限制
-// 返回: *codestreamHeader 解析得到的码流头指针, error 取消、签名无效、超限或读取错误
-func readCodestreamHeaderCtx(ctx context.Context, br *bitReader, limits Limits) (*codestreamHeader, error) {
+// readCodestreamHeaderCtx 在上下文取消控制下校验签名并解析JXL码流头、变换参数及内嵌ICC配置
+// 入参: ctx 用于取消控制的上下文, br 位流读取器
+// 返回: *codestreamHeader 解析得到的码流头指针, error 取消、签名无效或读取错误
+func readCodestreamHeaderCtx(ctx context.Context, br *bitReader) (*codestreamHeader, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -1011,11 +1011,9 @@ func readCodestreamHeaderCtx(ctx context.Context, br *bitReader, limits Limits) 
 	if err != nil {
 		return nil, err
 	}
-	if uint64(w)*uint64(h) > uint64(1)<<40 {
-		return nil, formatErr("header", "image dimensions exceed level 10 limit")
-	}
-	if err := checkLimitsPixels(limits, uint64(w), uint64(h)); err != nil {
-		return nil, err
+	maxIntU := uint64(int(^uint(0) >> 1))
+	if uint64(w) > maxIntU || uint64(h) > maxIntU || uint64(w) > maxIntU/uint64(h) {
+		return nil, formatErr("header", "image dimensions overflow")
 	}
 	hdr := &codestreamHeader{
 		width:         w,
@@ -1055,8 +1053,8 @@ func readCodestreamHeaderCtx(ctx context.Context, br *bitReader, limits Limits) 
 				if err != nil {
 					return nil, err
 				}
-				if uint64(hdr.intrWidth) > 1<<30 || uint64(hdr.intrHeight) > 1<<30 || uint64(hdr.intrWidth)*uint64(hdr.intrHeight) > 1<<40 {
-					return nil, formatErr("header", "intrinsic dimensions exceed Level 10 limits")
+				if uint64(hdr.intrWidth) > maxIntU || uint64(hdr.intrHeight) > maxIntU {
+					return nil, formatErr("header", "intrinsic dimensions overflow")
 				}
 			}
 			hdr.havePreview, err = br.readBool()
@@ -1066,9 +1064,6 @@ func readCodestreamHeaderCtx(ctx context.Context, br *bitReader, limits Limits) 
 			if hdr.havePreview {
 				hdr.preview, err = readPreviewHeader(br)
 				if err != nil {
-					return nil, err
-				}
-				if err := checkLimitsPixels(limits, uint64(hdr.preview.Width), uint64(hdr.preview.Height)); err != nil {
 					return nil, err
 				}
 			}
@@ -1094,9 +1089,6 @@ func readCodestreamHeaderCtx(ctx context.Context, br *bitReader, limits Limits) 
 		numExtra, err := br.readU32(0, 0, 1, 0, 2, 4, 1, 12)
 		if err != nil {
 			return nil, err
-		}
-		if numExtra > 256 {
-			return nil, formatErrf("header", "extra channel count %d exceeds level 10 limit", numExtra)
 		}
 		if numExtra > 0 {
 			hdr.extraChannels = make([]ExtraChannelInfo, numExtra)
@@ -1169,7 +1161,7 @@ func readCodestreamHeaderCtx(ctx context.Context, br *bitReader, limits Limits) 
 		}
 	}
 	if hdr.colorEncoding.WantICC {
-		icc, err := decodeICCProfileCtx(ctx, br, limits)
+		icc, err := decodeICCProfileCtx(ctx, br)
 		if err != nil {
 			return nil, err
 		}
@@ -1313,9 +1305,6 @@ func writeCodestreamHeader(bw *bitWriter, hdr *codestreamHeader) error {
 			return err
 		}
 		bw.writeBool(hdr.modular16Bit)
-		if len(hdr.extraChannels) > 256 {
-			return formatErr("header", "too many extra channels")
-		}
 		if err := bw.writeU32(uint32(len(hdr.extraChannels)), 0, 0, 1, 0, 2, 4, 1, 12); err != nil {
 			return err
 		}

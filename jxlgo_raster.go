@@ -32,6 +32,9 @@ const (
 	fusedSrcSRGB
 )
 
+// u8Inv255F32 静态预计算8位无符号像素值归一化至[0,1]单精度浮点查表
+var u8Inv255F32 = buildU8Inv255F32()
+
 // Raster 表示解码或待编码的高精度多通道像素平面
 // ColorChannels为主色彩通道数（灰度为1，彩色为3），Planes按主通道在前、扩展通道在后排列
 // FloatSample为假且IntPlanes非空时，IntPlanes保存精确原始整数样本，ToneMapping与OpsinInverseMatrix保留HDR与XYB色彩元数据
@@ -2013,6 +2016,142 @@ func RasterFromBuffer(src *PixelBuffer) (*Raster, error) {
 	return r, nil
 }
 
+// buildU8Inv255F32 预计算0至255除以255.0的单精度浮点查找表
+// 返回: [256]float32 归一化查找表
+func buildU8Inv255F32() [256]float32 {
+	var t [256]float32
+	for i := range 256 {
+		t[i] = float32(i) * (1.0 / 255.0)
+	}
+	return t
+}
+
+// unpackRGBA8FloatRows 按行带并行将8位交织RGBA或NRGBA字节缓冲查表解包至单精度浮点平面
+// 入参: w 宽度, h 高度, bounds 裁剪边界, rect 源矩形, stride 源行步长, pix 源字节缓冲, planes 目标单精度平面切片, hasAlpha 是否解包Alpha通道, workers 并发工作数
+func unpackRGBA8FloatRows(w, h int, bounds, rect image.Rectangle, stride int, pix []byte, planes [][]float32, hasAlpha bool, workers int) {
+	p0, p1, p2 := planes[0], planes[1], planes[2]
+	var p3 []float32
+	if hasAlpha {
+		p3 = planes[3]
+	}
+	yOff := bounds.Min.Y - rect.Min.Y
+	xOff := (bounds.Min.X - rect.Min.X) * 4
+	lut := &u8Inv255F32
+	runRange := func(y0, y1 int) {
+		if hasAlpha {
+			for y := y0; y < y1; y++ {
+				srcOff := (y+yOff)*stride + xOff
+				dstOff := y * w
+				for x := range w {
+					o := srcOff + x*4
+					p0[dstOff+x] = lut[pix[o]]
+					p1[dstOff+x] = lut[pix[o+1]]
+					p2[dstOff+x] = lut[pix[o+2]]
+					p3[dstOff+x] = lut[pix[o+3]]
+				}
+			}
+			return
+		}
+		for y := y0; y < y1; y++ {
+			srcOff := (y+yOff)*stride + xOff
+			dstOff := y * w
+			for x := range w {
+				o := srcOff + x*4
+				p0[dstOff+x] = lut[pix[o]]
+				p1[dstOff+x] = lut[pix[o+1]]
+				p2[dstOff+x] = lut[pix[o+2]]
+			}
+		}
+	}
+	nw := normalizeWorkers(workers)
+	if nw <= 1 || w*h < 65536 {
+		runRange(0, h)
+		return
+	}
+	if maxW := h / 16; nw > maxW {
+		nw = max(1, maxW)
+	}
+	runWorkerSlots(nw, func(i int) {
+		runRange(i*h/nw, (i+1)*h/nw)
+	})
+}
+
+// rasterFromImagePooled 为EncodeContext临时编码路径构建光栅并在8位RGBA或NRGBA浮点路径下复用对象池平面
+// 入参: m 标准库图像, wantFloat 是否需要浮点平面, wantInt 是否需要整型平面, workers 并发工作数
+// 返回: *Raster 构建完成的光栅对象, []*float32Buf 需在编码完成后归还的池化浮点缓冲列表, error 校验错误
+func rasterFromImagePooled(m image.Image, wantFloat, wantInt bool, workers int) (*Raster, []*float32Buf, error) {
+	if wantFloat && !wantInt && m != nil {
+		bounds := m.Bounds()
+		w, h := bounds.Dx(), bounds.Dy()
+		if w > 0 && h > 0 {
+			var rect image.Rectangle
+			var stride int
+			var pix []byte
+			var isPremul bool
+			matched := false
+			switch img := m.(type) {
+			case *image.NRGBA:
+				rect, stride, pix, isPremul, matched = img.Rect, img.Stride, img.Pix, false, true
+			case *image.RGBA:
+				rect, stride, pix, isPremul, matched = img.Rect, img.Stride, img.Pix, true, true
+			}
+			if matched {
+				hi, nPixU := bits.Mul(uint(w), uint(h))
+				if hi != 0 || nPixU > uint(int(^uint(0)>>1)) {
+					return nil, nil, formatErr("raster", "image pixel count overflow")
+				}
+				if err := checkPixBounds(w, h, 4, bounds, rect, stride, len(pix)); err != nil {
+					return nil, nil, err
+				}
+				hasAlpha := false
+				yOff := bounds.Min.Y - rect.Min.Y
+				xOff := (bounds.Min.X - rect.Min.X) * 4
+				for y := range h {
+					srcOff := (y+yOff)*stride + xOff
+					for x := range w {
+						if pix[srcOff+x*4+3] != 255 {
+							hasAlpha = true
+							break
+						}
+					}
+					if hasAlpha {
+						break
+					}
+				}
+				nPix := int(nPixU)
+				ch := 3
+				var extra []ExtraChannelInfo
+				if hasAlpha {
+					ch = 4
+					extra = []ExtraChannelInfo{{
+						Type:            ExtraChannelAlpha,
+						BitDepth:        BitDepth{BitsPerSample: 8},
+						AlphaAssociated: isPremul,
+					}}
+				}
+				poolBufs := make([]*float32Buf, ch)
+				planes := make([][]float32, ch)
+				for i := range ch {
+					poolBufs[i] = getFilterBuf(nPix)
+					planes[i] = poolBufs[i].data
+				}
+				unpackRGBA8FloatRows(w, h, bounds, rect, stride, pix, planes, hasAlpha, workers)
+				return &Raster{
+					Width:         w,
+					Height:        h,
+					ColorChannels: 3,
+					BitDepth:      BitDepth{BitsPerSample: 8},
+					ColorEncoding: defaultColorEncoding(false),
+					ExtraChannels: extra,
+					Planes:        planes,
+				}, poolBufs, nil
+			}
+		}
+	}
+	r, err := rasterFromImageMode(m, wantFloat, wantInt)
+	return r, nil, err
+}
+
 // rasterFromRGBA8 从8位交织RGBA或NRGBA字节缓冲按需单套平面构建高精度Raster
 // 入参: w 裁剪宽度, h 裁剪高度, bounds 目标边界, rect 源缓冲矩形, stride 源行步长, pix 源字节缓冲, hasAlpha 是否保留Alpha通道, premul 是否为预乘Alpha, wantFloat 是否分配浮点平面, wantInt 是否分配整型平面
 // 返回: *Raster 构建完成的光栅对象
@@ -2632,7 +2771,7 @@ func (r *Raster) BlackIndex() int {
 
 // ConvertColor 对已有Raster执行独立的色彩空间转换、ICC应用、专色合成、HDR色调映射与解预乘Alpha
 // 入参: ctx 用于取消控制的Context, opts 可选色彩转换配置（nil时返回深拷贝）
-// 返回: *Raster 转换后的高精度光栅副本, error 取消、超限或光栅数据非法时返回错误
+// 返回: *Raster 转换后的高精度光栅副本, error 取消或光栅数据非法时返回错误
 func (r *Raster) ConvertColor(ctx context.Context, opts *ColorConvertOptions) (*Raster, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -2647,9 +2786,6 @@ func (r *Raster) ConvertColor(ctx context.Context, opts *ColorConvertOptions) (*
 	}
 	if math.IsNaN(float64(o.DisplayNits)) || math.IsInf(float64(o.DisplayNits), 0) || o.DisplayNits < 0 {
 		return nil, formatErr("raster", "invalid DisplayNits")
-	}
-	if err := checkLimitsPixels(o.Limits, uint64(r.Width), uint64(r.Height)); err != nil {
-		return nil, err
 	}
 	hi, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
 	if hi != 0 || nPixU > uint(int(^uint(0)>>1)) {
@@ -2666,9 +2802,6 @@ func (r *Raster) ConvertColor(ctx context.Context, opts *ColorConvertOptions) (*
 		}
 	}
 	planeCount := len(srcPlanes)
-	if err := checkLimitsMemory(o.Limits, uint64(nPix)*uint64(planeCount)*4, "color conversion planes"); err != nil {
-		return nil, err
-	}
 	workPlanes := make([][]float32, planeCount)
 	for i, p := range srcPlanes {
 		workPlanes[i] = append([]float32(nil), p...)
@@ -2696,7 +2829,6 @@ func (r *Raster) ConvertColor(ctx context.Context, opts *ColorConvertOptions) (*
 		DisplayNits:         o.DisplayNits,
 		CMS:                 o.CMS,
 		UnpremultiplyAlpha:  o.UnpremultiplyAlpha,
-		Limits:              o.Limits,
 	}
 	outPlanes, outCE, outICC, outColorCh, outExtra, _, err := finalizeColorAndPremul(ctx, workPlanes, nil, hdr, decOpts, false)
 	if err != nil {
@@ -2720,9 +2852,9 @@ func (r *Raster) ConvertColor(ctx context.Context, opts *ColorConvertOptions) (*
 	}, nil
 }
 
-// Display 在Context与Limits约束下将原生Raster转换为标准库image.Image显示图像，可选应用内嵌ICC、广色域转换与HDR色调映射
+// Display 在Context控制下将原生Raster转换为标准库image.Image显示图像，可选应用内嵌ICC、广色域转换与HDR色调映射
 // 入参: ctx 用于取消控制的Context, opts 可选显示转换配置（nil时按当前光栅直接量化）
-// 返回: image.Image 渲染后的标准库图像, error 取消、超限或光栅非法时返回错误
+// 返回: image.Image 渲染后的标准库图像, error 取消或光栅非法时返回错误
 func (r *Raster) Display(ctx context.Context, opts *DisplayOptions) (image.Image, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -2738,15 +2870,9 @@ func (r *Raster) Display(ctx context.Context, opts *DisplayOptions) (image.Image
 	if math.IsNaN(float64(o.DisplayNits)) || math.IsInf(float64(o.DisplayNits), 0) || o.DisplayNits < 0 {
 		return nil, formatErr("raster", "invalid DisplayNits")
 	}
-	if err := checkLimitsPixels(o.Limits, uint64(r.Width), uint64(r.Height)); err != nil {
-		return nil, err
-	}
 	hi, nPixU := bits.Mul(uint(r.Width), uint(r.Height))
 	if hi != 0 || nPixU > uint(int(^uint(0)>>1)) {
 		return nil, formatErr("raster", "raster dimensions overflow")
-	}
-	if err := checkLimitsMemory(o.Limits, uint64(nPixU)*8, "display image buffer"); err != nil {
-		return nil, err
 	}
 	dstCE := o.OutputColorEncoding
 	if o.ApplyICC && dstCE == nil && len(o.OutputICCProfile) == 0 {
@@ -2864,6 +2990,15 @@ func (r *Raster) Display(ctx context.Context, opts *DisplayOptions) (image.Image
 			}
 		}
 	}
+	if o.CMS == nil && !o.RenderSpotColor && (r.ColorChannels == 1 || r.ColorChannels == 3) {
+		img, ok, err := displayRasterBanded(ctx, r, dstCE, o)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return img, nil
+		}
+	}
 	conv, err := r.ConvertColor(ctx, &ColorConvertOptions{
 		OutputColorEncoding: dstCE,
 		OutputICCProfile:    o.OutputICCProfile,
@@ -2871,7 +3006,6 @@ func (r *Raster) Display(ctx context.Context, opts *DisplayOptions) (image.Image
 		CMS:                 o.CMS,
 		UnpremultiplyAlpha:  o.UnpremultiplyAlpha,
 		RenderSpotColor:     o.RenderSpotColor,
-		Limits:              o.Limits,
 	})
 	if err != nil {
 		return nil, err

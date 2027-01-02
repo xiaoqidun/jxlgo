@@ -306,41 +306,28 @@ func upsampleNonSeparable(src []float32, w, h, factor, dstW, dstH int, weights [
 	return dst
 }
 
-// decodePatches 从位流中熵解码帧级补丁表并按帧编码填充尺寸校验补丁总数、混合信息总量与坐标合法性
-// 入参: br 位流读取器, hdr 码流头配置, frameW 当前帧编码填充宽度, frameH 当前帧编码填充高度, limits 解码资源限制
+// decodePatches 从位流中熵解码帧级补丁表并校验坐标合法性
+// 入参: br 位流读取器, hdr 码流头配置, frameW 当前帧编码填充宽度, frameH 当前帧编码填充高度
 // 返回: []patchEntry 解码得到的补丁条目列表, error 格式或解码错误
-func decodePatches(br *bitReader, hdr *codestreamHeader, frameW, frameH int, limits Limits) ([]patchEntry, error) {
-	return decodePatchesCtx(context.Background(), br, hdr, frameW, frameH, limits)
+func decodePatches(br *bitReader, hdr *codestreamHeader, frameW, frameH int) ([]patchEntry, error) {
+	return decodePatchesCtx(context.Background(), br, hdr, frameW, frameH)
 }
 
-// decodePatchesCtx 在上下文取消与资源限制下熵解码帧级补丁表并校验补丁总数、混合信息总量与坐标合法性
-// 入参: ctx 用于取消控制的上下文, br 位流读取器, hdr 码流头配置, frameW 当前帧编码填充宽度, frameH 当前帧编码填充高度, limits 解码资源限制
-// 返回: []patchEntry 解码得到的补丁条目列表, error 取消、超限、格式或解码错误
-func decodePatchesCtx(ctx context.Context, br *bitReader, hdr *codestreamHeader, frameW, frameH int, limits Limits) ([]patchEntry, error) {
+// decodePatchesCtx 在上下文取消控制下熵解码帧级补丁表并校验坐标合法性
+// 入参: ctx 用于取消控制的上下文, br 位流读取器, hdr 码流头配置, frameW 当前帧编码填充宽度, frameH 当前帧编码填充高度
+// 返回: []patchEntry 解码得到的补丁条目列表, error 取消、格式或解码错误
+func decodePatchesCtx(ctx context.Context, br *bitReader, hdr *codestreamHeader, frameW, frameH int) ([]patchEntry, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ed, err := newEntropyDecoderCtx(ctx, br, 10, limits, 0)
+	ed, err := newEntropyDecoderCtx(ctx, br, 10)
 	if err != nil {
 		return nil, err
 	}
 	defer ed.release()
 	numPatches, err := ed.readUint(br, 0)
 	if err != nil {
-		return nil, err
-	}
-	pixels := uint64(max(1, frameW)) * uint64(max(1, frameH))
-	maxRefPatches := uint64(1024) + pixels/4
-	if maxRefPatches > 1<<24 {
-		maxRefPatches = 1 << 24
-	}
-	maxTotalPositions := maxRefPatches * 4
-	maxBlendingInfos := maxTotalPositions * 4
-	if uint64(numPatches) > maxRefPatches {
-		return nil, formatErr("patches", "patch reference count exceeds limit")
-	}
-	if err := checkLimitsMemory(limits, uint64(numPatches)*64, "patches table"); err != nil {
 		return nil, err
 	}
 	numExtra := len(hdr.extraChannels)
@@ -355,8 +342,6 @@ func decodePatchesCtx(ctx context.Context, br *bitReader, hdr *codestreamHeader,
 		}
 	}
 	patches := make([]patchEntry, 0, min(numPatches, 1024))
-	var totalPositions uint64
-	var totalBlendingInfos uint64
 	for i := range numPatches {
 		if i&255 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -397,13 +382,6 @@ func decodePatchesCtx(ctx context.Context, br *bitReader, hdr *codestreamHeader,
 			return nil, formatErr("patches", "patch position count overflow")
 		}
 		posCount := uint64(cnt) + 1
-		totalPositions += posCount
-		if totalPositions > maxTotalPositions {
-			return nil, formatErr("patches", "patch position count exceeds limit")
-		}
-		if err := checkLimitsMemory(limits, totalPositions*uint64(32+(numExtra+1)*16), "patch positions"); err != nil {
-			return nil, err
-		}
 		p := patchEntry{
 			ref:       ref,
 			x0:        x0,
@@ -449,10 +427,6 @@ func decodePatchesCtx(ctx context.Context, br *bitReader, hdr *codestreamHeader,
 				}
 				px = int32(nx)
 				py = int32(ny)
-			}
-			totalBlendingInfos += uint64(numExtra + 1)
-			if totalBlendingInfos > maxBlendingInfos {
-				return nil, formatErr("patches", "patch blending info count exceeds limit")
 			}
 			blends := make([]patchBlend, numExtra+1)
 			for k := range numExtra + 1 {
@@ -1004,15 +978,15 @@ func renderPatchesPadded(planes [][]float32, numColor, w, h, paddedW, paddedH in
 	return nil
 }
 
-// decodeSplinesCtx 在上下文取消与资源限制下熵解码样条曲线控制点及量化后的颜色与宽度DCT系数
-// 入参: ctx 用于取消控制的上下文, br 位流读取器, frameW 当前帧宽度, frameH 当前帧高度, limits 解码资源限制
-// 返回: *splinesData 解码得到的样条数据, error 取消、超限、格式或解码错误
-func decodeSplinesCtx(ctx context.Context, br *bitReader, frameW, frameH int, limits Limits) (*splinesData, error) {
+// decodeSplinesCtx 在上下文取消控制下熵解码样条曲线控制点及量化后的颜色与宽度DCT系数
+// 入参: ctx 用于取消控制的上下文, br 位流读取器, frameW 当前帧宽度, frameH 当前帧高度
+// 返回: *splinesData 解码得到的样条数据, error 取消、格式或解码错误
+func decodeSplinesCtx(ctx context.Context, br *bitReader, frameW, frameH int) (*splinesData, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	ed, err := newEntropyDecoderCtx(ctx, br, 6, limits, 0)
+	ed, err := newEntropyDecoderCtx(ctx, br, 6)
 	if err != nil {
 		return nil, err
 	}
@@ -1022,15 +996,6 @@ func decodeSplinesCtx(ctx context.Context, br *bitReader, frameW, frameH int, li
 		return nil, err
 	}
 	numSplines := uint64(numSplinesVal) + 1
-	pixels := uint64(max(1, frameW)) * uint64(max(1, frameH))
-	maxControlPoints := min(uint64(1<<20), max(uint64(1024), pixels/2))
-	if numSplines > maxControlPoints {
-		return nil, formatErr("splines", "spline count exceeds limit")
-	}
-	if err := checkLimitsMemory(limits, numSplines*1024, "splines table"); err != nil {
-		return nil, err
-	}
-	const maxSplineCoord = int64(1 << 23)
 	startX := make([]int64, 0, min(numSplines, 1024))
 	startY := make([]int64, 0, min(numSplines, 1024))
 	var lastX, lastY int64
@@ -1053,11 +1018,14 @@ func decodeSplinesCtx(ctx context.Context, br *bitReader, frameW, frameH int, li
 			x = int64(ux)
 			y = int64(uy)
 		} else {
-			x = int64(unpackSigned(ux)) + lastX
-			y = int64(unpackSigned(uy)) + lastY
-		}
-		if x <= -maxSplineCoord || x >= maxSplineCoord || y <= -maxSplineCoord || y >= maxSplineCoord {
-			return nil, formatErr("splines", "spline start coordinate out of range")
+			dx := int64(unpackSigned(ux))
+			dy := int64(unpackSigned(uy))
+			if (dx > 0 && lastX > math.MaxInt64-dx) || (dx < 0 && lastX < math.MinInt64-dx) ||
+				(dy > 0 && lastY > math.MaxInt64-dy) || (dy < 0 && lastY < math.MinInt64-dy) {
+				return nil, formatErr("splines", "spline start coordinate overflow")
+			}
+			x = lastX + dx
+			y = lastY + dy
 		}
 		startX = append(startX, x)
 		startY = append(startY, y)
@@ -1073,13 +1041,6 @@ func decodeSplinesCtx(ctx context.Context, br *bitReader, frameW, frameH int, li
 		quantAdjust: quantAdjust,
 		splines:     make([]splineEntry, 0, min(numSplines, 1024)),
 	}
-	var totalPoints uint64
-	var manhattanDist uint64
-	maxManhattan := uint64(1 << 30)
-	if pixels < maxManhattan/64 {
-		maxManhattan = max(uint64(1<<16), pixels*64)
-	}
-	const maxSplineDD = int64(1 << 30)
 	for i := uint64(0); i < numSplines; i++ {
 		if i&255 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -1091,13 +1052,6 @@ func decodeSplinesCtx(ctx context.Context, br *bitReader, frameW, frameH int, li
 			return nil, err
 		}
 		ncp := uint64(ncpVal) + 1
-		totalPoints += ncp
-		if totalPoints > maxControlPoints {
-			return nil, formatErr("splines", "spline control point count exceeds limit")
-		}
-		if err := checkLimitsMemory(limits, totalPoints*256, "spline control points"); err != nil {
-			return nil, err
-		}
 		pts := make([][2]float64, 0, min(ncp, 1024))
 		pts = append(pts, [2]float64{float64(startX[i]), float64(startY[i])})
 		curX, curY := startX[i], startY[i]
@@ -1118,26 +1072,21 @@ func decodeSplinesCtx(ctx context.Context, br *bitReader, frameW, frameH int, li
 			}
 			ddx := int64(unpackSigned(ux))
 			ddy := int64(unpackSigned(uy))
-			if ddx <= -maxSplineDD || ddx >= maxSplineDD || ddy <= -maxSplineDD || ddy >= maxSplineDD {
-				return nil, formatErr("splines", "spline second derivative out of range")
+			if (ddx > 0 && dX > math.MaxInt64-ddx) || (ddx < 0 && dX < math.MinInt64-ddx) ||
+				(ddy > 0 && dY > math.MaxInt64-ddy) || (ddy < 0 && dY < math.MinInt64-ddy) {
+				return nil, formatErr("splines", "spline step overflow")
 			}
 			dX += ddx
 			dY += ddy
 			if dX == 0 && dY == 0 {
 				return nil, formatErr("splines", "duplicate adjacent spline control point")
 			}
-			if dX <= -maxSplineCoord || dX >= maxSplineCoord || dY <= -maxSplineCoord || dY >= maxSplineCoord {
-				return nil, formatErr("splines", "spline step out of range")
+			if (dX > 0 && curX > math.MaxInt64-dX) || (dX < 0 && curX < math.MinInt64-dX) ||
+				(dY > 0 && curY > math.MaxInt64-dY) || (dY < 0 && curY < math.MinInt64-dY) {
+				return nil, formatErr("splines", "spline control point overflow")
 			}
 			curX += dX
 			curY += dY
-			if curX <= -maxSplineCoord || curX >= maxSplineCoord || curY <= -maxSplineCoord || curY >= maxSplineCoord {
-				return nil, formatErr("splines", "spline control point out of range")
-			}
-			manhattanDist += uint64(abs64(dX)) + uint64(abs64(dY))
-			if manhattanDist > maxManhattan {
-				return nil, formatErr("splines", "spline total manhattan distance exceeds limit")
-			}
 			pts = append(pts, [2]float64{float64(curX), float64(curY)})
 		}
 		se := splineEntry{points: pts}
@@ -1328,10 +1277,7 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 	}
 	const splineFlushBatch = 8192
 	sqrtOneEighth := math.Sqrt(0.125)
-	areaBudget := max(int64(w)*int64(h)*1024, int64(1<<26))
-	var areaUsed int64
 	isGray := len(planes) == 1
-	maxSamples := min(1<<22, max(w+h, 1024)*256)
 	var ext [][2]float64
 	var upsampled [][2]float64
 	var samples []arcSample
@@ -1402,7 +1348,7 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 		cur := upsampled[0]
 		next := 0
 		samples = append(samples, arcSample{x: cur[0], y: cur[1], len: 1.0})
-		for next < len(upsampled) && len(samples) < maxSamples {
+		for next < len(upsampled) {
 			prev := cur
 			arc := 0.0
 			for {
@@ -1466,10 +1412,6 @@ func renderSplines(planes [][]float32, w, h int, sd *splinesData) error {
 			maxX := int(math.Max(0, math.Min(float64(w-1), math.Ceil(smp.x+radius))))
 			minY := int(math.Max(0, math.Min(float64(h-1), math.Floor(smp.y-radius))))
 			maxY := int(math.Max(0, math.Min(float64(h-1), math.Ceil(smp.y+radius))))
-			areaUsed += int64(maxX-minX+1) * int64(maxY-minY+1)
-			if areaUsed > areaBudget {
-				return formatErr("splines", "spline rendered area exceeds limit")
-			}
 			invSigma := 1.0 / sigma
 			splats = append(splats, splineSplat{
 				x:           smp.x,
@@ -1573,8 +1515,8 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 		return nil
 	}
 	qa := splines[0].QuantDelta
-	if qa < -10000 || qa > 10000 {
-		return formatErr("splines", "quantization adjustment out of range")
+	if qa == math.MinInt32 {
+		return formatErr("splines", "quantization adjustment overflow")
 	}
 	for i := 1; i < len(splines); i++ {
 		if splines[i].QuantDelta != qa {
@@ -1609,16 +1551,14 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 	startXs := make([]int64, len(splines))
 	startYs := make([]int64, len(splines))
 	var lastX, lastY int64
-	const splineCoordLimit = int64(1<<23) - 1
 	checkCoord := func(v float64) (int64, error) {
 		if math.IsNaN(v) || math.IsInf(v, 0) {
 			return 0, formatErr("splines", "spline coordinate is not finite")
 		}
-		iv := int64(math.Round(v))
-		if iv < -splineCoordLimit || iv > splineCoordLimit {
-			return 0, formatErr("splines", "spline coordinate out of range")
+		if v < float64(math.MinInt32) || v > float64(math.MaxInt32) {
+			return 0, formatErr("splines", "spline coordinate overflow")
 		}
-		return iv, nil
+		return int64(math.Round(v)), nil
 	}
 	for i, sp := range splines {
 		if len(sp.Points) == 0 {
@@ -1633,9 +1573,17 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 			return err
 		}
 		if i == 0 {
+			if sx < 0 || sy < 0 {
+				return formatErr("splines", "first spline start point must be non-negative")
+			}
 			tokens = append(tokens, entropyToken{ctx: 1, val: uint32(sx)}, entropyToken{ctx: 1, val: uint32(sy)})
 		} else {
-			tokens = append(tokens, entropyToken{ctx: 1, val: packSigned(int32(sx - lastX))}, entropyToken{ctx: 1, val: packSigned(int32(sy - lastY))})
+			dsx := sx - lastX
+			dsy := sy - lastY
+			if dsx < math.MinInt32 || dsx > math.MaxInt32 || dsy < math.MinInt32 || dsy > math.MaxInt32 {
+				return formatErr("splines", "spline start delta overflow")
+			}
+			tokens = append(tokens, entropyToken{ctx: 1, val: packSigned(int32(dsx))}, entropyToken{ctx: 1, val: packSigned(int32(dsy))})
 		}
 		startXs[i], startYs[i] = sx, sy
 		lastX, lastY = sx, sy
@@ -1661,11 +1609,11 @@ func encodeSplines(bw *bitWriter, splines []Spline, baseCorrX, baseCorrB float64
 			if dx == 0 && dy == 0 {
 				return formatErr("splines", "duplicate adjacent spline control point")
 			}
-			if dx <= -(1<<23) || dx >= (1<<23) || dy <= -(1<<23) || dy >= (1<<23) {
-				return formatErr("splines", "spline control point delta out of range")
-			}
 			ddx := dx - prevDX
 			ddy := dy - prevDY
+			if ddx < math.MinInt32 || ddx > math.MaxInt32 || ddy < math.MinInt32 || ddy > math.MaxInt32 {
+				return formatErr("splines", "spline second derivative overflow")
+			}
 			tokens = append(tokens, entropyToken{ctx: 4, val: packSigned(int32(ddx))}, entropyToken{ctx: 4, val: packSigned(int32(ddy))})
 			prevDX, prevDY = dx, dy
 			curX, curY = nx, ny

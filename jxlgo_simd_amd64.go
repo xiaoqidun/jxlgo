@@ -1394,3 +1394,122 @@ func packFloat32ToRGB8SIMD(args *packFloat32RowArgs) {
 	}
 	packFloat32ToRGB8Go(args)
 }
+
+// transposeRectF32AVX2 使用AVX2指令集按8x8与4x4分块将单精度矩阵转置写入目标矩阵
+// 入参: args 源指针、目标指针、源行数与源列数参数结构体
+//
+//go:noescape
+func transposeRectF32AVX2(args *transposeF32Args)
+
+// transposeRectF32SIMD 按硬件能力分发至AVX2或纯Go实现执行单精度矩形矩阵分块转置
+// 入参: args 源指针、目标指针、源行数与源列数参数结构体
+func transposeRectF32SIMD(args *transposeF32Args) {
+	if args.rows <= 0 || args.cols <= 0 {
+		return
+	}
+	if simdHasAVX2 && args.rows >= 4 && args.cols >= 4 {
+		transposeRectF32AVX2(args)
+		if (args.rows&3) != 0 || (args.cols&3) != 0 {
+			transposeRectF32TailGo(args)
+		}
+		return
+	}
+	transposeRectF32Go(args)
+}
+
+// fdct2D8x8F32StridedAVX2 使用AVX2全寄存器融合按源步长直读并执行单精度8x8二维正向DCT
+// 入参: args 源块指针、目标指针、常量表与源行字节步长参数结构体
+//
+//go:noescape
+func fdct2D8x8F32StridedAVX2(args *fdctColF32Args)
+
+// fdctCol4F32AVX2 使用AVX2指令集8列并行执行单精度4行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func fdctCol4F32AVX2(args *fdctColF32Args)
+
+// fdctCol8F32AVX2 使用AVX2指令集8列并行执行单精度8行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func fdctCol8F32AVX2(args *fdctColF32Args)
+
+// fdctCol16F32AVX2 使用AVX2指令集8列并行执行单精度16行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func fdctCol16F32AVX2(args *fdctColF32Args)
+
+// fdctCol32F32AVX2 使用AVX2指令集8列并行执行单精度32行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+//
+//go:noescape
+func fdctCol32F32AVX2(args *fdctColF32Args)
+
+// quantizeACBlockF32AVX2 使用AVX2指令集8路并行执行单精度交流系数CfL融合与死区快速量化
+// 入参: args 输入输出切片指针、元素数、步长倒数、CfL系数与死区分界阈值参数结构体
+// 返回: int64 位0表示存在快速区非零系数，位1表示存在需慢路径精算的大系数哨兵
+//
+//go:noescape
+func quantizeACBlockF32AVX2(args *quantACBlockF32Args) int64
+
+// fdct2D8x8F32StridedSIMD 按硬件能力分发至AVX2全寄存器融合或纯Go实现执行带步长单精度8x8二维正向DCT
+// 入参: args 源块指针、目标指针、常量表与源行字节步长参数结构体
+func fdct2D8x8F32StridedSIMD(args *fdctColF32Args) {
+	if simdHasAVX2 {
+		fdct2D8x8F32StridedAVX2(args)
+		return
+	}
+	fdct2D8x8F32StridedGo(args)
+}
+
+// fdctCol4F32SIMD 按硬件能力与列对齐分发至AVX2或纯Go实现执行单精度4行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol4F32SIMD(args *fdctColF32Args) {
+	if simdHasAVX2 && args.cols > 0 && (args.cols&7) == 0 {
+		fdctCol4F32AVX2(args)
+		return
+	}
+	fdctCol4F32Go(args)
+}
+
+// fdctCol8F32SIMD 按硬件能力与列对齐分发至AVX2或纯Go实现执行单精度8行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol8F32SIMD(args *fdctColF32Args) {
+	if simdHasAVX2 && args.cols > 0 && (args.cols&7) == 0 {
+		fdctCol8F32AVX2(args)
+		return
+	}
+	fdctCol8F32Go(args)
+}
+
+// fdctCol16F32SIMD 按硬件能力与列对齐分发至AVX2或纯Go实现执行单精度16行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol16F32SIMD(args *fdctColF32Args) {
+	if simdHasAVX2 && args.cols > 0 && (args.cols&7) == 0 {
+		fdctCol16F32AVX2(args)
+		return
+	}
+	fdctCol16F32Go(args)
+}
+
+// fdctCol32F32SIMD 按硬件能力与列对齐分发至AVX2或纯Go实现执行单精度32行逐列正向DCT
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol32F32SIMD(args *fdctColF32Args) {
+	if simdHasAVX2 && args.cols > 0 && (args.cols&7) == 0 {
+		fdctCol32F32AVX2(args)
+		return
+	}
+	fdctCol32F32Go(args)
+}
+
+// quantizeACBlockF32SIMD 按硬件能力与阈值合法性分发至AVX2 8路死区量化或纯Go实现
+// 入参: args 输入输出切片指针、元素数、步长倒数、CfL系数与死区分界阈值参数结构体
+// 返回: int64 位0表示存在快速区非零系数，位1表示存在需慢路径精算的大系数哨兵
+func quantizeACBlockF32SIMD(args *quantACBlockF32Args) int64 {
+	if simdHasAVX2 && args.n > 0 && (args.n&7) == 0 && args.t01 < args.deadZone && args.t12 >= args.deadZone && args.t12 < 1.5 {
+		return quantizeACBlockF32AVX2(args)
+	}
+	return quantizeACBlockF32Go(args)
+}

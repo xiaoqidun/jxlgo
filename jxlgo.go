@@ -22,9 +22,6 @@ import (
 	"strings"
 )
 
-// LimitsUnlimited 表示显式关闭对应Limits字段的资源上限校验
-const LimitsUnlimited = ^uint64(0)
-
 const (
 	// FormatUnknown 表示未知封装格式
 	FormatUnknown Format = iota
@@ -567,14 +564,6 @@ type FrameInfo struct {
 	Passes         PassesInfo
 }
 
-// Limits 限制单次操作可消耗的输入字节、像素数与工作内存，零值字段自动采用DefaultLimits安全默认上限，显式不限可使用LimitsUnlimited
-// MaxInputBytes限制压缩输入字节数，MaxPixels限制解码或编码像素总数，MaxMemoryBytes限制工作内存与容器解压载荷字节上限
-type Limits struct {
-	MaxInputBytes  uint64
-	MaxPixels      uint64
-	MaxMemoryBytes uint64
-}
-
 // Diagnostic 记录解码过程中产生的非致命诊断信息
 // Offset为触发诊断处在输入容器或码流中的字节偏移，Message描述具体告警或未识别盒类型原因
 type Diagnostic struct {
@@ -582,21 +571,19 @@ type Diagnostic struct {
 	Message string
 }
 
-// DecodeOptions 指定解码并发、方向、色彩与资源上限配置
-// Workers限制并发Goroutine数量（零值自动按GOMAXPROCS选择），Limits指定输入、像素与内存上限，KeepOrientation为真时保留原始编码方向不旋转翻转
+// DecodeOptions 指定解码并发、方向、色彩与渐进配置
+// Workers限制并发Goroutine数量（零值自动按GOMAXPROCS选择），KeepOrientation为真时保留原始编码方向不旋转翻转
 // SkipPreview为真时跳过内嵌预览帧解码，RenderSpotColor为真时将专色通道叠加合成至主画面，Uncoalesced为真时输出未合成的原始图层或帧
-// UnpremultiplyAlpha为真时将预乘Alpha色彩还原为非预乘Alpha，AllowPartialFiles为真时允许容错解码截断或不完整码流，StrictLevel为真时按ISO/IEC 18181-3严格校验Level 5/10上限，MaxPasses限制渐进帧最多解码Pass数，Downsampling按目标下采样倍率（2、4或8）提前停止高频Pass但仍输出原图尺寸（如需输出缩小尺寸请使用Decoder.DecodeReduced或Decoder.DecodeSize），ProgressiveDetail控制PushDecoder渐进事件粒度，Crop在输出坐标系下指定非空裁剪区域以启用局部ROI解码
+// UnpremultiplyAlpha为真时将预乘Alpha色彩还原为非预乘Alpha，AllowPartialFiles为真时允许容错解码截断或不完整码流，MaxPasses限制渐进帧最多解码Pass数，Downsampling按目标下采样倍率（2、4或8）提前停止高频Pass但仍输出原图尺寸（如需输出缩小尺寸请使用Decoder.DecodeReduced或Decoder.DecodeSize），ProgressiveDetail控制PushDecoder渐进事件粒度，Crop在输出坐标系下指定非空裁剪区域以启用局部ROI解码
 // OutputColorEncoding、OutputICCProfile、DisplayNits与CMS控制目标色彩空间转换、目标ICC输出、HDR色调映射及外部色彩管理系统，Warning接收非致命诊断回调
 type DecodeOptions struct {
 	Workers             int
-	Limits              Limits
 	KeepOrientation     bool
 	SkipPreview         bool
 	RenderSpotColor     bool
 	Uncoalesced         bool
 	UnpremultiplyAlpha  bool
 	AllowPartialFiles   bool
-	StrictLevel         bool
 	MaxPasses           int
 	Downsampling        uint32
 	ProgressiveDetail   ProgressiveDetail
@@ -637,7 +624,7 @@ type PatchSpec struct {
 // Distance、AlphaDistance、ECDistance、Quality、Effort与DecodingSpeed调节压缩质量、算力与解码速度档位，Progressive、ProgressiveAC、QProgressiveAC、ProgressiveDC、UseLFFrame、CenterFirst与CenterPoint控制渐进解码与中心优先顺序
 // GroupSize（0默认256，支持128、256、512、1024）、Upsampling、ECUpsampling、AlreadyDownsampled、UpsamplingMode与UpsamplingWeights设置分组与上采样，DiscardInvisible与PremultiplyAlpha控制透明通道预处理
 // BitDepth、Orientation、IntrinsicWidth与IntrinsicHeight指定位深、显示方向与固有尺寸，ColorEncoding、ICCProfile、ToneMapping、OpsinInverseMatrix、RestorationFilter、Preview、Splines、Patches、PhotonNoiseISO与NoiseLUT配置色彩、滤波与合成特性
-// Level、Exif、Exifs、ExifTIFFOffset、ExifTIFFOffsets、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、BrotliEffort、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，MaxOutputBytes限制输出总字节上限（超限时提前终止并返回ErrLimit），Workers与Limits限制并发和资源上限
+// Level、Exif、Exifs、ExifTIFFOffset、ExifTIFFOffsets、XML、JUMBF、GainMap、ExtraBoxes、CompressMeta、BrotliEffort、IncludeIndex与PartialCodestreamSize控制容器元数据与分片布局，Workers限制并发Goroutine数量
 type EncodeOptions struct {
 	Format                Format
 	Lossless              bool
@@ -692,15 +679,13 @@ type EncodeOptions struct {
 	ExtraBoxes            []Box
 	IncludeIndex          bool
 	PartialCodestreamSize int
-	MaxOutputBytes        uint64
 	Workers               int
-	Limits                Limits
 }
 
 // JPEGTranscodeOptions 指定JPEG比特级无损转码为JXL容器的选项
 // UseCfL对4:4:4 JPEG启用色度亮度相关性预测压缩，SkipReconstruction省略jbrd重建盒仅输出无损像素转码流
 // CompressMeta控制是否使用Brotli压缩提取出的EXIF与XMP元数据盒，BrotliEffort指定jbrd重建盒、压缩元数据盒及压缩扩展盒的Brotli压缩等级（0使用默认等级），ExtraBoxes附加自定义顶层容器盒，PartialCodestreamSize大于0时按分片写入jxlp盒
-// Workers限制VarDCT重建编码并发Goroutine数量（零值自动选择），Limits限制输入字节、像素数与工作内存上限
+// Workers限制VarDCT重建编码并发Goroutine数量（零值自动选择）
 type JPEGTranscodeOptions struct {
 	UseCfL                bool
 	SkipReconstruction    bool
@@ -709,7 +694,6 @@ type JPEGTranscodeOptions struct {
 	ExtraBoxes            []Box
 	PartialCodestreamSize int
 	Workers               int
-	Limits                Limits
 }
 
 // Frame 表示动画或多图层图像中的单帧数据、时序、混合与单帧编码覆盖配置
@@ -756,7 +740,7 @@ type PixelBuffer struct {
 
 // GainMapEncodeOptions 指定从SDR与HDR光栅自动生成ISO/IEC 21496-1增益图的编码配置
 // MultiChannel启用三通道彩色增益图，UseBaseColorSpace指定在基底色域计算增益，BackwardDirection指定反向增益编码方向，Downsample指定增益图下采样倍率（0或1表示全分辨率）
-// BitDepth指定增益图整数采样位深（0默认8，支持8至16），Gamma、BaseOffset与AltOffset配置对数增益映射曲线与防除零偏移，BaseHeadroom与AltHeadroom可显式覆写对数动态范围余量，Distance与Lossless控制内嵌增益图JXL码流压缩质量，CMS指定可选外部色彩管理系统，Limits限制生成与编码过程中的像素与工作内存上限
+// BitDepth指定增益图整数采样位深（0默认8，支持8至16），Gamma、BaseOffset与AltOffset配置对数增益映射曲线与防除零偏移，BaseHeadroom与AltHeadroom可显式覆写对数动态范围余量，Distance与Lossless控制内嵌增益图JXL码流压缩质量，CMS指定可选外部色彩管理系统
 type GainMapEncodeOptions struct {
 	MultiChannel      bool
 	UseBaseColorSpace bool
@@ -771,12 +755,11 @@ type GainMapEncodeOptions struct {
 	Distance          float32
 	Lossless          bool
 	CMS               ColorManagementSystem
-	Limits            Limits
 }
 
 // ColorConvertOptions 指定已有Raster执行独立色彩空间转换、ICC应用与HDR色调映射的配置
 // OutputColorEncoding指定目标枚举色彩空间，OutputICCProfile指定目标ICC配置文件，DisplayNits指定目标显示峰值亮度（尼特），CMS指定外部色彩管理系统（nil时默认使用内置CMS）
-// UnpremultiplyAlpha为真时解预乘Alpha通道，RenderSpotColor为真时先叠加专色通道，Limits限制转换过程中的工作内存与像素上限
+// UnpremultiplyAlpha为真时解预乘Alpha通道，RenderSpotColor为真时先叠加专色通道
 type ColorConvertOptions struct {
 	OutputColorEncoding *ColorEncoding
 	OutputICCProfile    []byte
@@ -784,12 +767,11 @@ type ColorConvertOptions struct {
 	CMS                 ColorManagementSystem
 	UnpremultiplyAlpha  bool
 	RenderSpotColor     bool
-	Limits              Limits
 }
 
 // DisplayOptions 指定将原生Raster渲染为标准image.Image显示图像的配置
 // ApplyICC为真时将内嵌ICC或广色域光栅转换至标准sRGB显示空间，OutputColorEncoding与OutputICCProfile可显式覆写目标色彩空间
-// DisplayNits控制HDR到目标显示亮度的色调映射，RenderSpotColor叠加专色通道，UnpremultiplyAlpha控制输出非预乘Alpha，CMS指定色彩管理系统，Limits限制显示转换内存上限
+// DisplayNits控制HDR到目标显示亮度的色调映射，RenderSpotColor叠加专色通道，UnpremultiplyAlpha控制输出非预乘Alpha，CMS指定色彩管理系统
 type DisplayOptions struct {
 	ApplyICC            bool
 	OutputColorEncoding *ColorEncoding
@@ -798,16 +780,14 @@ type DisplayOptions struct {
 	RenderSpotColor     bool
 	UnpremultiplyAlpha  bool
 	CMS                 ColorManagementSystem
-	Limits              Limits
 }
 
 // GainMapApplyOptions 指定应用ISO/IEC 21496-1增益图合成HDR光栅时的替代色彩与CMS配置
-// AltColorEncoding与AltICC指定增益图目标替代色彩编码与替代ICC，CMS指定色彩管理系统（nil时默认使用内置CMS），Limits限制合成过程工作内存上限
+// AltColorEncoding与AltICC指定增益图目标替代色彩编码与替代ICC，CMS指定色彩管理系统（nil时默认使用内置CMS）
 type GainMapApplyOptions struct {
 	AltColorEncoding *ColorEncoding
 	AltICC           []byte
 	CMS              ColorManagementSystem
-	Limits           Limits
 }
 
 // ColorEncodingSRGB 返回标准sRGB色彩编码（D65白点、sRGB原色、sRGB传递函数、相对色度意图）

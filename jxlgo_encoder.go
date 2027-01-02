@@ -52,24 +52,17 @@ func EncodeContext(ctx context.Context, w io.Writer, m image.Image, opts *Encode
 	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return formatErr("raster", "empty image bounds")
 	}
-	up := resolveUpsampling(o.Upsampling)
-	limW, limH := uint64(b.Dx()), uint64(b.Dy())
-	if o.AlreadyDownsampled && up > 1 {
-		limW *= uint64(up)
-		limH *= uint64(up)
-	}
-	if err := checkLimitsPixels(o.Limits, limW, limH); err != nil {
-		return err
-	}
-	if err := checkCanvasMemoryLimit(o.Limits, limW, limH, 4, "encoder raster buffer"); err != nil {
-		return err
-	}
 	wantIntOnly := (o.Lossless || o.Modular || (o.Quality >= 100 && o.Distance == 0)) &&
 		!o.ModularXYB && o.ChromaSubsampling == ChromaSubsamplingNone && !o.PremultiplyAlpha && (!o.DiscardInvisible || o.Lossless)
-	r, err := rasterFromImageMode(m, !wantIntOnly, wantIntOnly)
+	r, poolBufs, err := rasterFromImagePooled(m, !wantIntOnly, wantIntOnly, o.Workers)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		for _, pb := range poolBufs {
+			putFilterBuf(pb)
+		}
+	}()
 	return EncodeRaster(ctx, w, r, opts)
 }
 
@@ -92,19 +85,6 @@ func EncodeRaster(ctx context.Context, w io.Writer, raster *Raster, opts *Encode
 		o = *opts
 	}
 	if err := validateEncodeOptions(o); err != nil {
-		return err
-	}
-	up := resolveUpsampling(o.Upsampling)
-	limW, limH := uint64(raster.Width), uint64(raster.Height)
-	if o.AlreadyDownsampled && up > 1 {
-		limW *= uint64(up)
-		limH *= uint64(up)
-	}
-	if err := checkLimitsPixels(o.Limits, limW, limH); err != nil {
-		return err
-	}
-	totalCh := uint64(raster.ColorChannels + len(raster.ExtraChannels))
-	if err := checkCanvasMemoryLimit(o.Limits, limW, limH, totalCh, "encoder raster buffer"); err != nil {
 		return err
 	}
 	useModular := shouldUseModular(raster, o)
@@ -165,18 +145,6 @@ func EncodeBuffer(ctx context.Context, w io.Writer, src *PixelBuffer, opts *Enco
 	if src.Width <= 0 || src.Height <= 0 {
 		return formatErr("raster", "invalid pixel buffer dimensions")
 	}
-	up := resolveUpsampling(o.Upsampling)
-	limW, limH := uint64(src.Width), uint64(src.Height)
-	if o.AlreadyDownsampled && up > 1 {
-		limW *= uint64(up)
-		limH *= uint64(up)
-	}
-	if err := checkLimitsPixels(o.Limits, limW, limH); err != nil {
-		return err
-	}
-	if err := checkCanvasMemoryLimit(o.Limits, limW, limH, 4, "encoder raster buffer"); err != nil {
-		return err
-	}
 	r, err := RasterFromBuffer(src)
 	if err != nil {
 		return err
@@ -223,12 +191,6 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			fb := f.Image.Bounds()
 			if fb.Dx() <= 0 || fb.Dy() <= 0 {
 				return formatErr("raster", "empty image bounds")
-			}
-			if err := checkLimitsPixels(o.Limits, uint64(fb.Dx()), uint64(fb.Dy())); err != nil {
-				return err
-			}
-			if err := checkCanvasMemoryLimit(o.Limits, uint64(fb.Dx()), uint64(fb.Dy()), 4, "animation frame raster"); err != nil {
-				return err
 			}
 			m, err := inspectImageMeta(f.Image)
 			if err != nil {
@@ -313,13 +275,6 @@ func EncodeAnimation(ctx context.Context, w io.Writer, anim *Animation, opts *En
 			canvasW *= int(up0)
 			canvasH *= int(up0)
 		}
-	}
-	if err := checkLimitsPixels(o.Limits, uint64(canvasW), uint64(canvasH)); err != nil {
-		return err
-	}
-	totalCh := uint64(metas[0].ColorChannels + len(metas[0].ExtraChannels))
-	if err := checkCanvasMemoryLimit(o.Limits, uint64(canvasW), uint64(canvasH), totalCh, "encoder animation canvas"); err != nil {
-		return err
 	}
 	useModular := shouldUseModular(metas[0], frameOpts[0])
 	useXYB := shouldUseXYB(metas[0], frameOpts[0], useModular)
@@ -1107,32 +1062,23 @@ func frameDurationExceedsLevel5(duration uint32, anim AnimationHeader) bool {
 	return limit < uint64(anim.TPSNumerator)
 }
 
-// resolveCodestreamLevel 根据ISO/IEC 18181-1 Annex M校验Level 5与Level 10规范限制并推导目标档次
+// resolveCodestreamLevel 根据码流头与用户请求推导容器jxll目标档次（5或10）
 // 入参: hdr 码流头配置, requested 用户请求的档次（0表示自动，5或10表示显式指定）
-// 返回: uint8 目标档次（5或10）, error 超出Level 10硬上限或请求档次非法/不满足约束时返回错误
+// 返回: uint8 目标档次（5或10）, error 请求档次非法时返回错误
 func resolveCodestreamLevel(hdr *codestreamHeader, requested uint8) (uint8, error) {
 	if requested != 0 && requested != 5 && requested != 10 {
 		return 0, formatErrf("encoder", "unsupported codestream level %d", requested)
 	}
-	pixels := uint64(hdr.width) * uint64(hdr.height)
-	if hdr.width > 1<<30 || hdr.height > 1<<30 || pixels > 1<<40 || len(hdr.extraChannels) > 256 || len(hdr.iccProfile) > 1<<28 {
-		return 0, formatErr("encoder", "codestream exceeds Level 10 limits")
+	if requested != 0 {
+		return requested, nil
 	}
-	if hdr.havePreview && (hdr.preview.Width > 4096 || hdr.preview.Height > 4096) {
-		return 0, formatErr("encoder", "preview dimensions exceed Level 10 limits")
-	}
-	if hdr.haveIntrSize {
-		intrPixels := uint64(hdr.intrWidth) * uint64(hdr.intrHeight)
-		if hdr.intrWidth > 1<<30 || hdr.intrHeight > 1<<30 || intrPixels > 1<<40 {
-			return 0, formatErr("encoder", "intrinsic dimensions exceed Level 10 limits")
-		}
-	}
-	fitsLevel5 := pixels <= 1<<28 && hdr.width <= 1<<18 && hdr.height <= 1<<18 &&
+	hi, pixels := bits.Mul64(uint64(hdr.width), uint64(hdr.height))
+	fitsLevel5 := hi == 0 && pixels <= 1<<28 && hdr.width <= 1<<18 && hdr.height <= 1<<18 &&
 		hdr.modular16Bit && level5BitDepthOK(hdr.bitDepth) &&
 		len(hdr.extraChannels) <= 4 && len(hdr.iccProfile) <= 1<<22
 	if fitsLevel5 && hdr.haveIntrSize {
-		intrPixels := uint64(hdr.intrWidth) * uint64(hdr.intrHeight)
-		if hdr.intrWidth > 1<<18 || hdr.intrHeight > 1<<18 || intrPixels > 1<<28 {
+		hiI, intrPixels := bits.Mul64(uint64(hdr.intrWidth), uint64(hdr.intrHeight))
+		if hiI != 0 || hdr.intrWidth > 1<<18 || hdr.intrHeight > 1<<18 || intrPixels > 1<<28 {
 			fitsLevel5 = false
 		}
 	}
@@ -1147,12 +1093,6 @@ func resolveCodestreamLevel(hdr *codestreamHeader, requested uint8) (uint8, erro
 			}
 		}
 	}
-	if requested == 5 && !fitsLevel5 {
-		return 0, formatErr("encoder", "codestream exceeds Level 5 limits")
-	}
-	if requested != 0 {
-		return requested, nil
-	}
 	if fitsLevel5 {
 		return 5, nil
 	}
@@ -1160,7 +1100,7 @@ func resolveCodestreamLevel(hdr *codestreamHeader, requested uint8) (uint8, erro
 }
 
 // writeEncodedOutput 按选项决定输出JXL裸码流或ISOBMFF容器并写入目标写入器
-// 入参: w 输出写入器, cs 编码后的JXL裸码流, hdr 码流头配置, frameIdx 动画帧索引表, o 编码选项, exceedsLevel5 帧级选项是否超出Level 5档次上限
+// 入参: w 输出写入器, cs 编码后的JXL裸码流, hdr 码流头配置, frameIdx 动画帧索引表, o 编码选项, exceedsLevel5 帧级选项是否自动升至Level 10档次
 // 返回: error 封装或写入错误
 func writeEncodedOutput(w io.Writer, cs []byte, hdr *codestreamHeader, frameIdx *FrameIndex, o EncodeOptions, exceedsLevel5 bool) error {
 	out := cs
@@ -1168,13 +1108,8 @@ func writeEncodedOutput(w io.Writer, cs []byte, hdr *codestreamHeader, frameIdx 
 	if err != nil {
 		return err
 	}
-	if exceedsLevel5 {
-		if o.Level == 5 {
-			return formatErr("encoder", "codestream frame options exceed Level 5 limits")
-		}
-		if o.Level == 0 && level == 5 {
-			level = 10
-		}
+	if exceedsLevel5 && o.Level == 0 && level == 5 {
+		level = 10
 	}
 	needContainer := o.Format == FormatContainer ||
 		len(o.Exif) > 0 ||
@@ -1191,9 +1126,6 @@ func writeEncodedOutput(w io.Writer, cs []byte, hdr *codestreamHeader, frameIdx 
 		if err != nil {
 			return err
 		}
-	}
-	if o.MaxOutputBytes > 0 && uint64(len(out)) > o.MaxOutputBytes {
-		return limitErr("output", o.MaxOutputBytes, uint64(len(out)), "encoded output exceeds MaxOutputBytes")
 	}
 	_, err = w.Write(out)
 	return err
@@ -2436,9 +2368,6 @@ func writePreviewFrame(ctx context.Context, bw *bitWriter, preview *Raster, hdr 
 	if err := validateRasterForEncode(preview); err != nil {
 		return err
 	}
-	if err := checkLimitsPixels(opts.Limits, uint64(preview.Width), uint64(preview.Height)); err != nil {
-		return err
-	}
 	preview = ensureFloatPlanes(preview)
 	if preview.ColorChannels != hdr.colorChannels() {
 		return formatErr("encoder", "preview channel layout mismatch")
@@ -2615,9 +2544,6 @@ func buildFeaturesForMainFrame(opts EncodeOptions, hdr *codestreamHeader, fh *fr
 				alphaCh = uint32(i)
 				break
 			}
-		}
-		if err := checkCanvasMemoryLimit(opts.Limits, uint64(atlasW), uint64(atlasH), uint64(numColor+numExtra), "patch atlas buffer"); err != nil {
-			return nil, nil, err
 		}
 		atlas, err := NewRaster(atlasW, atlasH, numColor, hdr.extraChannels)
 		if err != nil {
@@ -2931,19 +2857,6 @@ func validateRasterForEncode(r *Raster) error {
 		return formatErr("encoder", "incomplete raster planes")
 	}
 	return nil
-}
-
-// checkCanvasMemoryLimit 使用无溢出64位乘法估算编码画布内存占用并校验Limits.MaxMemoryBytes上限
-// 入参: limits 资源上限配置, w 画布宽度, h 画布高度, totalCh 总通道数, detail 超限错误说明
-// 返回: error 乘法溢出或超出内存上限时返回错误
-func checkCanvasMemoryLimit(limits Limits, w, h, totalCh uint64, detail string) error {
-	hi1, pix := bits.Mul64(w, h)
-	hi2, chPix := bits.Mul64(pix, totalCh)
-	hi3, bytesNeed := bits.Mul64(chPix, 4)
-	if hi1 != 0 || hi2 != 0 || hi3 != 0 {
-		bytesNeed = math.MaxUint64
-	}
-	return checkLimitsMemory(limits, bytesNeed, detail)
 }
 
 // insertOpaqueAlpha 克隆光栅并在指定扩展通道位置插入全不透明Alpha通道（浮点与可选整数平面）

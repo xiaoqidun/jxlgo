@@ -22,7 +22,6 @@ import (
 	"errors"
 	"io"
 	"math"
-	"math/bits"
 	"strings"
 
 	"github.com/andybalholm/brotli"
@@ -101,7 +100,7 @@ func Sniff(data []byte) Format {
 
 // DecodeInfo 流式仅读取最小头部与容器元数据盒并解析Info（非io.ReadSeeker输入不读取码流盒之后的尾随元数据盒），不触发整图像素解码
 // 入参: ctx 用于取消控制的Context, r 输入字节流读取器, opts 可选解码选项
-// 返回: Info 解析得到的图像与容器元信息, error 读取、取消、超限或格式错误
+// 返回: Info 解析得到的图像与容器元信息, error 读取、取消或格式错误
 func DecodeInfo(ctx context.Context, r io.Reader, opts *DecodeOptions) (Info, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -121,17 +120,12 @@ func DecodeInfo(ctx context.Context, r io.Reader, opts *DecodeOptions) (Info, er
 	if err != nil {
 		return Info{}, err
 	}
-	if o.StrictLevel {
-		if err := validateStrictCodestreamLevel(hdr, pc.level); err != nil {
-			return Info{}, err
-		}
-	}
 	return infoFromHeaderAndContainer(hdr, pc, o), nil
 }
 
 // DecodeInfoBytes 从只读内存字节切片零拷贝解析图像与容器元信息，不触发整图像素解码
 // 入参: ctx 用于取消控制的Context, data 完整JXL容器或裸码流字节切片, opts 可选解码选项
-// 返回: Info 解析得到的图像与容器元信息, error 取消、超限或格式错误
+// 返回: Info 解析得到的图像与容器元信息, error 取消或格式错误
 func DecodeInfoBytes(ctx context.Context, data []byte, opts *DecodeOptions) (Info, error) {
 	dec, err := NewDecoderBytes(ctx, data, opts)
 	if err != nil {
@@ -142,9 +136,9 @@ func DecodeInfoBytes(ctx context.Context, data []byte, opts *DecodeOptions) (Inf
 }
 
 // CanReconstructJPEG 检测输入JXL容器是否携带可无损还原原始JPEG的jbrd重建盒，不触发整图像素解码、码流头解析与主码流内存分配
-// 入参: ctx 用于取消控制的Context, r 输入字节流读取器, limits 资源上限配置
-// 返回: bool 是否包含jbrd无损重建盒, error 取消、超限、读取或格式错误
-func CanReconstructJPEG(ctx context.Context, r io.Reader, limits Limits) (bool, error) {
+// 入参: ctx 用于取消控制的Context, r 输入字节流读取器
+// 返回: bool 是否包含jbrd无损重建盒, error 取消、读取或格式错误
+func CanReconstructJPEG(ctx context.Context, r io.Reader) (bool, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -152,19 +146,12 @@ func CanReconstructJPEG(ctx context.Context, r io.Reader, limits Limits) (bool, 
 	if r == nil {
 		return false, formatErr("container", "nil reader")
 	}
-	limits = normalizeLimits(limits)
 	rs, canSeek := r.(io.ReadSeeker)
-	var totalRead uint64
 	readExact := func(buf []byte) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		n, err := io.ReadFull(r, buf)
-		totalRead += uint64(n)
-		if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
-			return n, limErr
-		}
-		return n, err
+		return io.ReadFull(r, buf)
 	}
 	var sig [12]byte
 	nSig, err := readExact(sig[:])
@@ -230,13 +217,6 @@ func CanReconstructJPEG(ctx context.Context, r io.Reader, limits Limits) (bool, 
 				if rem == 0 {
 					return false, nil
 				}
-				if limitActive(limits.MaxInputBytes) && rem > limits.MaxInputBytes-totalRead {
-					req, carry := bits.Add64(totalRead, rem, 0)
-					if carry != 0 {
-						req = math.MaxUint64
-					}
-					return false, limitErr("input", limits.MaxInputBytes, req, "input size exceeds limit")
-				}
 				if canSeek && rem <= math.MaxInt64 {
 					curPos, s1 := rs.Seek(0, io.SeekCurrent)
 					endPos, s2 := rs.Seek(0, io.SeekEnd)
@@ -292,13 +272,6 @@ func CanReconstructJPEG(ctx context.Context, r io.Reader, limits Limits) (bool, 
 		if unbounded {
 			return false, nil
 		}
-		if limitActive(limits.MaxInputBytes) && payloadLen > limits.MaxInputBytes-totalRead {
-			req, carry := bits.Add64(totalRead, payloadLen, 0)
-			if carry != 0 {
-				req = math.MaxUint64
-			}
-			return false, limitErr("input", limits.MaxInputBytes, req, "input size exceeds limit")
-		}
 		if canSeek && payloadLen > 0 && payloadLen <= math.MaxInt64 {
 			curPos, s1 := rs.Seek(0, io.SeekCurrent)
 			endPos, s2 := rs.Seek(0, io.SeekEnd)
@@ -310,7 +283,6 @@ func CanReconstructJPEG(ctx context.Context, r io.Reader, limits Limits) (bool, 
 				if _, s3 := rs.Seek(curPos+int64(payloadLen), io.SeekStart); s3 != nil {
 					return false, s3
 				}
-				totalRead += payloadLen
 				boxIdx++
 				continue
 			}
@@ -328,7 +300,6 @@ func CanReconstructJPEG(ctx context.Context, r io.Reader, limits Limits) (bool, 
 			}
 			nr, serr := r.Read(discardBuf[:want])
 			if nr > 0 {
-				totalRead += uint64(nr)
 				rem -= uint64(nr)
 			}
 			if serr == io.EOF {
@@ -346,9 +317,9 @@ func CanReconstructJPEG(ctx context.Context, r io.Reader, limits Limits) (bool, 
 }
 
 // ReadContainer 从r读取JXL容器或裸码流并构造可无损编辑的Container结构
-// 入参: ctx 用于取消控制的Context, r 输入字节流读取器, limits 资源上限配置
-// 返回: *Container 解析后的容器对象, error 取消、读取、超限或容器结构错误
-func ReadContainer(ctx context.Context, r io.Reader, limits Limits) (*Container, error) {
+// 入参: ctx 用于取消控制的Context, r 输入字节流读取器
+// 返回: *Container 解析后的容器对象, error 取消、读取或容器结构错误
+func ReadContainer(ctx context.Context, r io.Reader) (*Container, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -356,12 +327,11 @@ func ReadContainer(ctx context.Context, r io.Reader, limits Limits) (*Container,
 	if r == nil {
 		return nil, formatErr("container", "nil reader")
 	}
-	lim := normalizeLimits(limits)
-	data, err := readAllWithLimits(ctx, r, lim)
+	data, err := readAllCtx(ctx, r)
 	if err != nil {
 		return nil, err
 	}
-	pc, err := parseContainerOrCodestreamCtx(ctx, data, lim, false)
+	pc, err := parseContainerOrCodestreamCtx(ctx, data, false)
 	if err != nil {
 		return nil, err
 	}
@@ -519,9 +489,9 @@ func WrapCodestream(w io.Writer, codestream []byte, boxes []Box, partialSize int
 }
 
 // UnwrapCodestream 从JXL容器或裸码流中无损提取纯JXL裸码流字节，不触发像素解码
-// 入参: ctx 用于取消控制的Context, r 输入字节流读取器, limits 资源上限配置
-// 返回: []byte 提取出的JXL裸码流副本, error 取消、读取、超限或格式错误
-func UnwrapCodestream(ctx context.Context, r io.Reader, limits Limits) ([]byte, error) {
+// 入参: ctx 用于取消控制的Context, r 输入字节流读取器
+// 返回: []byte 提取出的JXL裸码流副本, error 取消、读取或格式错误
+func UnwrapCodestream(ctx context.Context, r io.Reader) ([]byte, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -529,12 +499,11 @@ func UnwrapCodestream(ctx context.Context, r io.Reader, limits Limits) ([]byte, 
 	if r == nil {
 		return nil, formatErr("container", "nil reader")
 	}
-	lim := normalizeLimits(limits)
-	data, err := readAllWithLimits(ctx, r, lim)
+	data, err := readAllCtx(ctx, r)
 	if err != nil {
 		return nil, err
 	}
-	pc, err := parseContainerOrCodestreamCtx(ctx, data, lim, false)
+	pc, err := parseContainerOrCodestreamCtx(ctx, data, false)
 	if err != nil {
 		return nil, err
 	}
@@ -554,22 +523,19 @@ func detectFormat(data []byte) Format {
 	return FormatUnknown
 }
 
-// parseContainerOrCodestream 校验输入上限并解析JXL裸码流或ISOBMFF容器，支持截断文件容错
-// 入参: data 原始输入字节数据, limits 资源上限配置, allowPartial 是否允许截断或不完整容器
-// 返回: *parsedContainer 解析结果, error 超限或签名与结构非法时返回错误
-func parseContainerOrCodestream(data []byte, limits Limits, allowPartial bool) (*parsedContainer, error) {
-	return parseContainerOrCodestreamCtx(context.Background(), data, limits, allowPartial)
+// parseContainerOrCodestream 解析JXL裸码流或ISOBMFF容器，支持截断文件容错
+// 入参: data 原始输入字节数据, allowPartial 是否允许截断或不完整容器
+// 返回: *parsedContainer 解析结果, error 签名或结构非法时返回错误
+func parseContainerOrCodestream(data []byte, allowPartial bool) (*parsedContainer, error) {
+	return parseContainerOrCodestreamCtx(context.Background(), data, allowPartial)
 }
 
-// parseContainerOrCodestreamCtx 在上下文取消与资源限制下校验输入上限并解析JXL裸码流或ISOBMFF容器
-// 入参: ctx 用于取消控制的上下文, data 原始输入字节数据, limits 资源上限配置, allowPartial 是否允许截断或不完整容器
-// 返回: *parsedContainer 解析结果, error 取消、超限或签名与结构非法时返回错误
-func parseContainerOrCodestreamCtx(ctx context.Context, data []byte, limits Limits, allowPartial bool) (*parsedContainer, error) {
+// parseContainerOrCodestreamCtx 在上下文取消控制下解析JXL裸码流或ISOBMFF容器
+// 入参: ctx 用于取消控制的上下文, data 原始输入字节数据, allowPartial 是否允许截断或不完整容器
+// 返回: *parsedContainer 解析结果, error 取消、签名或结构非法时返回错误
+func parseContainerOrCodestreamCtx(ctx context.Context, data []byte, allowPartial bool) (*parsedContainer, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := checkLimitsInput(limits, uint64(len(data))); err != nil {
 		return nil, err
 	}
 	format := detectFormat(data)
@@ -582,35 +548,34 @@ func parseContainerOrCodestreamCtx(ctx context.Context, data []byte, limits Limi
 			source:     newMemoryCodestreamSource(data),
 		}, nil
 	case FormatContainer:
-		return parseContainerCtx(ctx, data, limits, allowPartial)
+		return parseContainerCtx(ctx, data, allowPartial)
 	default:
 		return nil, formatErr("container", "unrecognized JXL signature")
 	}
 }
 
-// parseContainerCtx 在上下文取消与资源限制下解析ISOBMFF JXL容器中的全部顶层盒、brob压缩盒及jxlc/jxlp码流载荷
-// 入参: ctx 用于取消控制的上下文, data 容器原始字节数据, limits 资源上限配置, allowPartial 是否允许截断或不完整容器
-// 返回: *parsedContainer 容器解析结果, error 取消、盒结构非法、重复或内存超限时返回错误
-func parseContainerCtx(ctx context.Context, data []byte, limits Limits, allowPartial bool) (*parsedContainer, error) {
-	return parseContainerInternalCtx(ctx, data, limits, allowPartial, false)
+// parseContainerCtx 在上下文取消控制下解析ISOBMFF JXL容器中的全部顶层盒、brob压缩盒及jxlc/jxlp码流载荷
+// 入参: ctx 用于取消控制的上下文, data 容器原始字节数据, allowPartial 是否允许截断或不完整容器
+// 返回: *parsedContainer 容器解析结果, error 取消、盒结构非法或重复时返回错误
+func parseContainerCtx(ctx context.Context, data []byte, allowPartial bool) (*parsedContainer, error) {
+	return parseContainerInternalCtx(ctx, data, allowPartial, false)
 }
 
 // parseContainerInternal 按嵌套策略解析ISOBMFF JXL容器中的全部顶层盒、brob压缩盒及jxlc/jxlp码流载荷
-// 入参: data 容器原始字节数据, limits 资源上限配置, allowPartial 是否允许截断或不完整容器, forbidGainMap 是否禁止容器内再次出现jhgm增益图盒
-// 返回: *parsedContainer 容器解析结果, error 盒结构非法、重复、违规嵌套或内存超限时返回错误
-func parseContainerInternal(data []byte, limits Limits, allowPartial, forbidGainMap bool) (*parsedContainer, error) {
-	return parseContainerInternalCtx(context.Background(), data, limits, allowPartial, forbidGainMap)
+// 入参: data 容器原始字节数据, allowPartial 是否允许截断或不完整容器, forbidGainMap 是否禁止容器内再次出现jhgm增益图盒
+// 返回: *parsedContainer 容器解析结果, error 盒结构非法、重复或违规嵌套时返回错误
+func parseContainerInternal(data []byte, allowPartial, forbidGainMap bool) (*parsedContainer, error) {
+	return parseContainerInternalCtx(context.Background(), data, allowPartial, forbidGainMap)
 }
 
 // parseContainerInternalCtx 在上下文取消与嵌套策略约束下解析ISOBMFF JXL容器中的全部顶层盒、brob压缩盒及jxlc/jxlp码流载荷
-// 入参: ctx 用于取消控制的上下文, data 容器原始字节数据, limits 资源上限配置, allowPartial 是否允许截断或不完整容器, forbidGainMap 是否禁止容器内再次出现jhgm增益图盒
-// 返回: *parsedContainer 容器解析结果, error 取消、盒结构非法、重复、违规嵌套或内存超限时返回错误
-func parseContainerInternalCtx(ctx context.Context, data []byte, limits Limits, allowPartial, forbidGainMap bool) (*parsedContainer, error) {
+// 入参: ctx 用于取消控制的上下文, data 容器原始字节数据, allowPartial 是否允许截断或不完整容器, forbidGainMap 是否禁止容器内再次出现jhgm增益图盒
+// 返回: *parsedContainer 容器解析结果, error 取消、盒结构非法、重复或违规嵌套时返回错误
+func parseContainerInternalCtx(ctx context.Context, data []byte, allowPartial, forbidGainMap bool) (*parsedContainer, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	limits = normalizeLimits(limits)
 	if len(data) < len(jxlContainerSig)+len(jxlFtypBox) {
 		return nil, formatErr("container", "truncated JXL container")
 	}
@@ -631,15 +596,6 @@ func parseContainerInternalCtx(ctx context.Context, data []byte, limits Limits, 
 	var seenJxli bool
 	var seenJhgm bool
 	var seenJbrd bool
-	var usedMem uint64
-	addMem := func(n uint64, detail string) error {
-		sum, carry := bits.Add64(usedMem, n, 0)
-		if carry != 0 {
-			sum = math.MaxUint64
-		}
-		usedMem = sum
-		return checkLimitsMemory(limits, usedMem, detail)
-	}
 	hasPartialCS := func() bool {
 		return hasJxlc || jxlpBuf.Len() > 0 || len(jxlpParts) > 0
 	}
@@ -739,18 +695,8 @@ func parseContainerInternalCtx(ctx context.Context, data []byte, limits Limits, 
 				if isForbiddenBrobType(effType) {
 					return nil, formatErr("container", "forbidden payload box type inside brob")
 				}
-				brobLimits := limits
-				if limitActive(limits.MaxMemoryBytes) {
-					if usedMem >= limits.MaxMemoryBytes {
-						return nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(usedMem), "container payload exceeds memory limit")
-					}
-					brobLimits.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
-				}
-				dec, err := brotliDecompressCtx(ctx, payload[4:], brobLimits)
+				dec, err := brotliDecompressCtx(ctx, payload[4:])
 				if err != nil {
-					return nil, err
-				}
-				if err := addMem(uint64(len(dec)), "container brob payload exceeds memory limit"); err != nil {
 					return nil, err
 				}
 				effData = dec
@@ -805,9 +751,6 @@ func parseContainerInternalCtx(ctx context.Context, data []byte, limits Limits, 
 						return nil, formatErr("container", "out-of-order jxlp index")
 					}
 					expectedJxlpIdx++
-					if err := addMem(uint64(len(effData)-4), "container jxlp payload exceeds memory limit"); err != nil {
-						return nil, err
-					}
 					jxlpBuf.Write(effData[4:])
 					if isLast {
 						jxlpEnded = true
@@ -825,9 +768,6 @@ func parseContainerInternalCtx(ctx context.Context, data []byte, limits Limits, 
 						}
 						jxlpEnded = true
 						jxlpLastIdx = idx
-					}
-					if err := addMem(uint64(len(effData)-4), "container jxlp payload exceeds memory limit"); err != nil {
-						return nil, err
 					}
 					jxlpParts[idx] = effData[4:]
 				}
@@ -854,18 +794,8 @@ func parseContainerInternalCtx(ctx context.Context, data []byte, limits Limits, 
 					return nil, formatErr("container", "duplicate jxli box")
 				}
 				seenJxli = true
-				remLim := limits
-				if limitActive(limits.MaxMemoryBytes) {
-					if usedMem >= limits.MaxMemoryBytes {
-						return nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(usedMem), "jxli frame index exceeds memory limit")
-					}
-					remLim.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
-				}
-				fi, err := parseFrameIndex(effData, remLim)
+				fi, err := parseFrameIndex(effData)
 				if err != nil {
-					return nil, err
-				}
-				if err := addMem(uint64(len(fi.Entries))*24, "jxli frame index exceeds memory limit"); err != nil {
 					return nil, err
 				}
 				res.frameIndex = fi
@@ -877,18 +807,8 @@ func parseContainerInternalCtx(ctx context.Context, data []byte, limits Limits, 
 					return nil, formatErr("container", "duplicate jhgm box")
 				}
 				seenJhgm = true
-				remLim := limits
-				if limitActive(limits.MaxMemoryBytes) {
-					if usedMem >= limits.MaxMemoryBytes {
-						return nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(usedMem), "jhgm gain map exceeds memory limit")
-					}
-					remLim.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
-				}
-				gm, err := parseGainMapCtx(ctx, effData, remLim)
+				gm, err := parseGainMapCtx(ctx, effData)
 				if err != nil {
-					return nil, err
-				}
-				if err := addMem(uint64(len(gm.AltICC))+uint64(len(gm.Metadata))+uint64(len(gm.Codestream)), "jhgm gain map exceeds memory limit"); err != nil {
 					return nil, err
 				}
 				res.gainMap = gm
@@ -949,15 +869,14 @@ func parseContainerInternalCtx(ctx context.Context, data []byte, limits Limits, 
 }
 
 // readCodestreamHeaderWithLevelBytes 从只读内存字节切片零拷贝轻量解析JXL码流头与容器声明档次，跳过brob解压与EXIF/XMP/ICC等无关盒
-// 入参: ctx 取消控制Context, data 完整JXL容器或裸码流字节切片, limits 输入与资源上限配置
-// 返回: *codestreamHeader 解析得到的码流头, uint8 容器声明的jxll档次（裸码流或省略时为5）, error 取消、超限或格式错误
-func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits Limits) (*codestreamHeader, uint8, error) {
+// 入参: ctx 取消控制Context, data 完整JXL容器或裸码流字节切片
+// 返回: *codestreamHeader 解析得到的码流头, uint8 容器声明的jxll档次（裸码流或省略时为5）, error 取消或格式错误
+func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte) (*codestreamHeader, uint8, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	limits = normalizeLimits(limits)
 	shouldStopOnParseErr := func(br *bitReader, perr error) bool {
-		if errors.Is(perr, ErrLimit) || errors.Is(perr, ErrUnsupported) || ctx.Err() != nil {
+		if errors.Is(perr, ErrUnsupported) || ctx.Err() != nil {
 			return true
 		}
 		if br.overrun > 0 || br.remainingBits() <= 64 || errors.Is(perr, io.EOF) || errors.Is(perr, io.ErrUnexpectedEOF) {
@@ -970,7 +889,7 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 		return true
 	}
 	parseHeaderAligned := func(br *bitReader) (*codestreamHeader, error) {
-		h, perr := readCodestreamHeaderCtx(ctx, br, limits)
+		h, perr := readCodestreamHeaderCtx(ctx, br)
 		if perr != nil {
 			return nil, perr
 		}
@@ -981,35 +900,17 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 	}
 	n := uint64(len(data))
 	if n >= 2 && bytes.Equal(data[:2], jxlCodestreamSig) {
-		if err := checkLimitsInput(limits, min(n, 2)); err != nil {
-			return nil, 0, err
-		}
-		viewLen := n
-		capped := false
-		if limitActive(limits.MaxInputBytes) && viewLen > limits.MaxInputBytes {
-			viewLen = limits.MaxInputBytes
-			capped = true
-		}
-		br := newBitReader(data[:viewLen])
+		br := newBitReader(data)
 		hdr, perr := parseHeaderAligned(br)
-		if perr == nil {
-			if err := checkLimitsInput(limits, uint64(br.byteOffset())); err != nil {
-				return nil, 0, err
-			}
-			return hdr, 5, nil
+		if perr != nil {
+			return nil, 0, perr
 		}
-		if capped && !shouldStopOnParseErr(br, perr) {
-			return nil, 0, limitErr("input", limits.MaxInputBytes, limits.MaxInputBytes+1, "input size exceeds limit")
-		}
-		return nil, 0, perr
+		return hdr, 5, nil
 	}
 	if n < uint64(len(jxlContainerSig)) || !bytes.Equal(data[:len(jxlContainerSig)], jxlContainerSig) {
 		return nil, 0, formatErr("container", "unrecognized JXL signature")
 	}
 	off := uint64(len(jxlContainerSig))
-	if err := checkLimitsInput(limits, off); err != nil {
-		return nil, 0, err
-	}
 	boxIdx := 1
 	level := uint8(5)
 	var csBuf []byte
@@ -1021,7 +922,6 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 	var expectedJxlpIdx uint32
 	var jxlpParts map[uint32][]byte
 	var jxlpLastIdx uint32
-	var jxlpBuffered uint64
 	for off < n {
 		if cerr := ctx.Err(); cerr != nil {
 			return nil, 0, cerr
@@ -1033,9 +933,6 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 		var boxType [4]byte
 		copy(boxType[:], data[off+4:off+8])
 		off += 8
-		if err := checkLimitsInput(limits, off); err != nil {
-			return nil, 0, err
-		}
 		unbounded := false
 		var payloadLen uint64
 		switch rawSize {
@@ -1048,9 +945,6 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 			}
 			extSize := binary.BigEndian.Uint64(data[off : off+8])
 			off += 8
-			if err := checkLimitsInput(limits, off); err != nil {
-				return nil, 0, err
-			}
 			if extSize < 16 {
 				return nil, 0, formatErr("container", "invalid extended box size")
 			}
@@ -1065,17 +959,8 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 			if boxType != [4]byte{'f', 't', 'y', 'p'} || unbounded || payloadLen < 12 || (payloadLen-8)%4 != 0 {
 				return nil, 0, formatErr("container", "second box must be ftyp")
 			}
-			if memErr := checkLimitsMemory(limits, payloadLen, "streaming ftyp box"); memErr != nil {
-				return nil, 0, memErr
-			}
-			if payloadLen > 1<<20 {
-				return nil, 0, formatErr("container", "ftyp box exceeds maximum size")
-			}
 			if payloadLen > n-off {
 				return nil, 0, formatErr("container", "truncated ftyp box")
-			}
-			if err := checkLimitsInput(limits, off+payloadLen); err != nil {
-				return nil, 0, err
 			}
 			ftyp := data[off : off+payloadLen]
 			if !bytes.Equal(ftyp[:4], []byte("jxl ")) {
@@ -1109,9 +994,6 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 			if n-off < 1 {
 				return nil, 0, formatErr("container", "truncated jxll box")
 			}
-			if err := checkLimitsInput(limits, off+1); err != nil {
-				return nil, 0, err
-			}
 			lv := data[off]
 			if lv != 5 && lv != 10 {
 				return nil, 0, unsupportedErr("container", "unsupported jxll level")
@@ -1128,9 +1010,6 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 			}
 			if n-off < 4 {
 				return nil, 0, formatErr("container", "truncated brob box")
-			}
-			if err := checkLimitsInput(limits, off+4); err != nil {
-				return nil, 0, err
 			}
 			var innerType [4]byte
 			copy(innerType[:], data[off:off+4])
@@ -1150,25 +1029,13 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 				}
 				hasJxlc = true
 				avail := min(payloadLen, n-off)
-				viewLen := avail
-				capped := false
-				if limitActive(limits.MaxInputBytes) && limits.MaxInputBytes-off < viewLen {
-					viewLen = limits.MaxInputBytes - off
-					capped = true
-				}
-				br := newBitReader(data[off : off+viewLen])
+				br := newBitReader(data[off : off+avail])
 				hdr, perr := parseHeaderAligned(br)
 				if perr == nil {
-					if err := checkLimitsInput(limits, off+uint64(br.byteOffset())); err != nil {
-						return nil, 0, err
-					}
 					return hdr, level, nil
 				}
 				if shouldStopOnParseErr(br, perr) {
 					return nil, 0, perr
-				}
-				if capped {
-					return nil, 0, limitErr("input", limits.MaxInputBytes, off+viewLen+1, "input size exceeds limit")
 				}
 				if !unbounded && payloadLen > n-off {
 					return nil, 0, formatErr("container", "box extends past end of file")
@@ -1184,9 +1051,6 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 			}
 			idxRaw := binary.BigEndian.Uint32(data[off : off+4])
 			off += 4
-			if err := checkLimitsInput(limits, off); err != nil {
-				return nil, 0, err
-			}
 			isLast := (idxRaw & 0x80000000) != 0
 			idx := idxRaw & 0x7fffffff
 			if !isLast && idx == 0x7fffffff {
@@ -1209,27 +1073,15 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 					jxlpEnded = true
 				}
 				avail := min(payloadLen, n-off)
-				viewLen := avail
-				capped := false
-				if limitActive(limits.MaxInputBytes) && limits.MaxInputBytes-off < viewLen {
-					viewLen = limits.MaxInputBytes - off
-					capped = true
-				}
-				part := data[off : off+viewLen]
+				part := data[off : off+avail]
 				if len(csBuf) == 0 {
 					br := newBitReader(part)
 					hdr, perr := parseHeaderAligned(br)
 					if perr == nil {
-						if err := checkLimitsInput(limits, off+uint64(br.byteOffset())); err != nil {
-							return nil, 0, err
-						}
 						return hdr, level, nil
 					}
 					if shouldStopOnParseErr(br, perr) {
 						return nil, 0, perr
-					}
-					if capped {
-						return nil, 0, limitErr("input", limits.MaxInputBytes, off+viewLen+1, "input size exceeds limit")
 					}
 					if !unbounded && payloadLen > n-off {
 						return nil, 0, formatErr("container", "box extends past end of file")
@@ -1237,14 +1089,8 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 					if jxlpEnded {
 						return nil, 0, perr
 					}
-					if memErr := checkLimitsMemory(limits, uint64(len(part)), "streaming header buffer"); memErr != nil {
-						return nil, 0, memErr
-					}
 					csBuf = append(csBuf, part...)
 				} else {
-					if memErr := checkLimitsMemory(limits, uint64(len(csBuf))+uint64(len(part)), "streaming header buffer"); memErr != nil {
-						return nil, 0, memErr
-					}
 					csBuf = append(csBuf, part...)
 					br := newBitReader(csBuf)
 					hdr, perr := parseHeaderAligned(br)
@@ -1253,9 +1099,6 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 					}
 					if shouldStopOnParseErr(br, perr) {
 						return nil, 0, perr
-					}
-					if capped {
-						return nil, 0, limitErr("input", limits.MaxInputBytes, off+viewLen+1, "input size exceeds limit")
 					}
 					if !unbounded && payloadLen > n-off {
 						return nil, 0, formatErr("container", "box extends past end of file")
@@ -1284,29 +1127,9 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 			if !unbounded && payloadLen > n-off {
 				return nil, 0, formatErr("container", "box extends past end of file")
 			}
-			if limitActive(limits.MaxInputBytes) && payloadLen > limits.MaxInputBytes-off {
-				req, carry := bits.Add64(off, payloadLen, 0)
-				if carry != 0 {
-					req = math.MaxUint64
-				}
-				return nil, 0, limitErr("input", limits.MaxInputBytes, req, "input size exceeds limit")
-			}
-			usedCS, carry := bits.Add64(uint64(len(csBuf)), jxlpBuffered, 0)
-			if carry != 0 {
-				usedCS = math.MaxUint64
-			}
-			mapBytes := uint64(len(jxlpParts)+1) * 40
-			usedWithMap, cMap := bits.Add64(usedCS, mapBytes, 0)
-			if cMap != 0 {
-				usedWithMap = math.MaxUint64
-			}
-			if memErr := checkLimitsMemory(limits, usedWithMap, "streaming jxlp map"); memErr != nil {
-				return nil, 0, memErr
-			}
 			part := data[off : off+payloadLen]
 			off += payloadLen
 			jxlpParts[idx] = part
-			jxlpBuffered += uint64(len(part))
 			if len(csBuf) == 0 && expectedJxlpIdx == 0 {
 				if p0, ok := jxlpParts[0]; ok {
 					br := newBitReader(p0)
@@ -1322,11 +1145,7 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 				if !ok {
 					break
 				}
-				if memErr := checkLimitsMemory(limits, uint64(len(csBuf))+uint64(len(nextPart)), "streaming header buffer"); memErr != nil {
-					return nil, 0, memErr
-				}
 				csBuf = append(csBuf, nextPart...)
-				jxlpBuffered -= uint64(len(nextPart))
 				delete(jxlpParts, expectedJxlpIdx)
 				expectedJxlpIdx++
 			}
@@ -1351,17 +1170,7 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 		if unbounded {
 			return nil, 0, formatErr("container", "container missing codestream box")
 		}
-		if payloadLen > math.MaxInt64 {
-			return nil, 0, formatErr("container", "box extends past end of file")
-		}
-		if limitActive(limits.MaxInputBytes) && payloadLen > limits.MaxInputBytes-off {
-			req, carry := bits.Add64(off, payloadLen, 0)
-			if carry != 0 {
-				req = math.MaxUint64
-			}
-			return nil, 0, limitErr("input", limits.MaxInputBytes, req, "input size exceeds limit")
-		}
-		if payloadLen > n-off {
+		if payloadLen > math.MaxInt64 || payloadLen > n-off {
 			return nil, 0, formatErr("container", "box extends past end of file")
 		}
 		off += payloadLen
@@ -1371,24 +1180,17 @@ func readCodestreamHeaderWithLevelBytes(ctx context.Context, data []byte, limits
 }
 
 // readCodestreamHeaderWithLevelStreaming 仅从流中按需读取最小前缀字节并解析JXL码流头与容器声明档次
-// 入参: ctx 取消控制Context, r 输入字节流读取器, limits 输入与资源上限配置
-// 返回: *codestreamHeader 解析得到的码流头, uint8 容器声明的jxll档次（裸码流或省略时为5）, error 读取、取消、超限或格式错误
-func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, limits Limits) (*codestreamHeader, uint8, error) {
+// 入参: ctx 取消控制Context, r 输入字节流读取器
+// 返回: *codestreamHeader 解析得到的码流头, uint8 容器声明的jxll档次（裸码流或省略时为5）, error 读取、取消或格式错误
+func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader) (*codestreamHeader, uint8, error) {
 	if r == nil {
 		return nil, 0, formatErr("decoder", "nil reader")
 	}
-	limits = normalizeLimits(limits)
-	var totalRead uint64
 	readExact := func(buf []byte) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		n, err := io.ReadFull(r, buf)
-		totalRead += uint64(n)
-		if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
-			return n, limErr
-		}
-		return n, err
+		return io.ReadFull(r, buf)
 	}
 	var sig [12]byte
 	nSig, err := readExact(sig[:])
@@ -1396,7 +1198,7 @@ func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, li
 		return nil, 0, err
 	}
 	shouldStopOnParseErr := func(br *bitReader, perr error) bool {
-		if errors.Is(perr, ErrLimit) || errors.Is(perr, ErrUnsupported) || ctx.Err() != nil {
+		if errors.Is(perr, ErrUnsupported) || ctx.Err() != nil {
 			return true
 		}
 		if br.overrun > 0 || br.remainingBits() <= 64 || errors.Is(perr, io.EOF) || errors.Is(perr, io.ErrUnexpectedEOF) {
@@ -1409,7 +1211,7 @@ func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, li
 		return true
 	}
 	parseHeaderAligned := func(br *bitReader) (*codestreamHeader, error) {
-		h, perr := readCodestreamHeaderCtx(ctx, br, limits)
+		h, perr := readCodestreamHeaderCtx(ctx, br)
 		if perr != nil {
 			return nil, perr
 		}
@@ -1437,13 +1239,6 @@ func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, li
 			chunk := make([]byte, chunkSize)
 			nr, rerr := r.Read(chunk)
 			if nr > 0 {
-				totalRead += uint64(nr)
-				if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
-					return nil, 0, limErr
-				}
-				if memErr := checkLimitsMemory(limits, uint64(len(cs))+uint64(nr), "streaming header buffer"); memErr != nil {
-					return nil, 0, memErr
-				}
 				cs = append(cs, chunk[:nr]...)
 				if chunkSize < 256*1024 {
 					chunkSize *= 2
@@ -1473,7 +1268,6 @@ func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, li
 	var expectedJxlpIdx uint32
 	var jxlpParts map[uint32][]byte
 	var jxlpLastIdx uint32
-	var jxlpBuffered uint64
 	chunkSize := 4096
 	for {
 		if cerr := ctx.Err(); cerr != nil {
@@ -1521,15 +1315,9 @@ func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, li
 			if boxType != [4]byte{'f', 't', 'y', 'p'} || unbounded || payloadLen < 12 || (payloadLen-8)%4 != 0 {
 				return nil, 0, formatErr("container", "second box must be ftyp")
 			}
-			if memErr := checkLimitsMemory(limits, payloadLen, "streaming ftyp box"); memErr != nil {
-				return nil, 0, memErr
-			}
-			if payloadLen > 1<<20 {
-				return nil, 0, formatErr("container", "ftyp box exceeds maximum size")
-			}
-			ftyp := make([]byte, payloadLen)
-			if _, ferr := readExact(ftyp); ferr != nil {
-				if ferr == io.EOF || ferr == io.ErrUnexpectedEOF {
+			ftyp, ferr := readBoundedBoxPayload(ctx, r, payloadLen)
+			if ferr != nil {
+				if errors.Is(ferr, ErrInvalid) {
 					return nil, 0, formatErr("container", "truncated ftyp box")
 				}
 				return nil, 0, ferr
@@ -1644,38 +1432,24 @@ func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, li
 						jxlpEnded = true
 						jxlpLastIdx = idx
 					}
-					usedCS, carry := bits.Add64(uint64(len(csBuf)), jxlpBuffered, 0)
-					if carry != 0 {
-						usedCS = math.MaxUint64
-					}
-					mapBytes := uint64(len(jxlpParts)+1) * 40
-					usedWithMap, cMap := bits.Add64(usedCS, mapBytes, 0)
-					if cMap != 0 {
-						usedWithMap = math.MaxUint64
-					}
-					if memErr := checkLimitsMemory(limits, usedWithMap, "streaming jxlp map"); memErr != nil {
-						return nil, 0, memErr
-					}
 					var part []byte
 					var perr error
 					if !unbounded {
 						payloadLen -= 4
-						part, perr = readBoundedBoxPayload(ctx, r, payloadLen, limits, &totalRead, usedWithMap, "streaming jxlp part")
+						part, perr = readBoundedBoxPayload(ctx, r, payloadLen)
 					} else {
-						part, perr = readUnboundedBoxPayload(ctx, r, limits, &totalRead, usedWithMap, "streaming jxlp part")
+						part, perr = readAllCtx(ctx, r)
 					}
 					if perr != nil {
 						return nil, 0, perr
 					}
 					jxlpParts[idx] = part
-					jxlpBuffered += uint64(len(part))
 					for {
 						nextPart, ok := jxlpParts[expectedJxlpIdx]
 						if !ok {
 							break
 						}
 						csBuf = append(csBuf, nextPart...)
-						jxlpBuffered -= uint64(len(nextPart))
 						delete(jxlpParts, expectedJxlpIdx)
 						expectedJxlpIdx++
 					}
@@ -1713,13 +1487,6 @@ func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, li
 				chunk := make([]byte, want)
 				nr, rerr := r.Read(chunk)
 				if nr > 0 {
-					totalRead += uint64(nr)
-					if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
-						return nil, 0, limErr
-					}
-					if memErr := checkLimitsMemory(limits, uint64(len(csBuf))+uint64(nr), "streaming header buffer"); memErr != nil {
-						return nil, 0, memErr
-					}
 					if !unbounded {
 						rem -= uint64(nr)
 					}
@@ -1760,13 +1527,6 @@ func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, li
 		if payloadLen > math.MaxInt64 {
 			return nil, 0, formatErr("container", "box extends past end of file")
 		}
-		if limitActive(limits.MaxInputBytes) && payloadLen > limits.MaxInputBytes-totalRead {
-			req, carry := bits.Add64(totalRead, payloadLen, 0)
-			if carry != 0 {
-				req = math.MaxUint64
-			}
-			return nil, 0, limitErr("input", limits.MaxInputBytes, req, "input size exceeds limit")
-		}
 		var discardBuf [32768]byte
 		for remSkip := payloadLen; remSkip > 0; {
 			if cerr := ctx.Err(); cerr != nil {
@@ -1778,7 +1538,6 @@ func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, li
 			}
 			nr, serr := r.Read(discardBuf[:want])
 			if nr > 0 {
-				totalRead += uint64(nr)
 				remSkip -= uint64(nr)
 			}
 			if serr == io.EOF {
@@ -1797,23 +1556,19 @@ func readCodestreamHeaderWithLevelStreaming(ctx context.Context, r io.Reader, li
 
 // readInfoStreaming 流式解析JXL裸码流头或容器头及元数据盒，遇io.ReadSeeker时跳过码流主体收集尾随元数据盒
 // 入参: ctx 取消控制Context, r 输入字节流读取器, opts 解码选项
-// 返回: *codestreamHeader 码流头, *parsedContainer 收集到的容器元数据, error 解析或超限错误
+// 返回: *codestreamHeader 码流头, *parsedContainer 收集到的容器元数据, error 解析错误
 func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*codestreamHeader, *parsedContainer, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	limits := normalizeLimits(opts.Limits)
 	var totalRead uint64
 	readExact := func(buf []byte) (int, error) {
 		n, err := io.ReadFull(r, buf)
 		totalRead += uint64(n)
-		if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
-			return n, limErr
-		}
 		return n, err
 	}
 	shouldStopOnParseErr := func(br *bitReader, perr error) bool {
-		if errors.Is(perr, ErrLimit) || errors.Is(perr, ErrUnsupported) || ctx.Err() != nil {
+		if errors.Is(perr, ErrUnsupported) || ctx.Err() != nil {
 			return true
 		}
 		if br.overrun > 0 || br.remainingBits() <= 64 || errors.Is(perr, io.EOF) || errors.Is(perr, io.ErrUnexpectedEOF) {
@@ -1826,7 +1581,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 		return true
 	}
 	parseHeaderAligned := func(br *bitReader) (*codestreamHeader, error) {
-		h, perr := readCodestreamHeaderCtx(ctx, br, limits)
+		h, perr := readCodestreamHeaderCtx(ctx, br)
 		if perr != nil {
 			return nil, perr
 		}
@@ -1860,12 +1615,6 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			nr, rerr := r.Read(chunk)
 			if nr > 0 {
 				totalRead += uint64(nr)
-				if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
-					return nil, nil, limErr
-				}
-				if memErr := checkLimitsMemory(limits, uint64(len(cs))+uint64(nr), "streaming header buffer"); memErr != nil {
-					return nil, nil, memErr
-				}
 				cs = append(cs, chunk[:nr]...)
 				if chunkSize < 256*1024 {
 					chunkSize *= 2
@@ -1908,14 +1657,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 		if curPos < 0 || curPos > seekEnd || rem > uint64(seekEnd-curPos) {
 			return formatErr("container", "box extends past end of file")
 		}
-		nextTotal, carry := bits.Add64(totalRead, rem, 0)
-		if carry != 0 {
-			nextTotal = math.MaxUint64
-		}
-		totalRead = nextTotal
-		if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
-			return limErr
-		}
+		totalRead += rem
 		_, err = seeker.Seek(int64(rem), io.SeekCurrent)
 		return err
 	}
@@ -1926,25 +1668,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 	var hasJxlc, hasJxlp, jxlpEnded bool
 	var expectedJxlpIdx, jxlpLastIdx uint32
 	var jxlpParts map[uint32][]byte
-	var jxlpBuffered uint64
 	var seenJxli, seenJhgm, seenJbrd bool
-	var usedMem uint64
-	curTotalMem := func() uint64 {
-		s1, c1 := bits.Add64(usedMem, uint64(len(csBuf)), 0)
-		s2, c2 := bits.Add64(s1, jxlpBuffered, 0)
-		if c1 != 0 || c2 != 0 {
-			return math.MaxUint64
-		}
-		return s2
-	}
-	addMem := func(n uint64, detail string) error {
-		sum, carry := bits.Add64(usedMem, n, 0)
-		if carry != 0 {
-			sum = math.MaxUint64
-		}
-		usedMem = sum
-		return checkLimitsMemory(limits, curTotalMem(), detail)
-	}
 	validateInfoEOF := func() error {
 		if !hasJxlp || opts.AllowPartialFiles {
 			return nil
@@ -1965,9 +1689,6 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 		return nil
 	}
 	recordMetaBox := func(effType [4]byte, effData []byte, compressed bool, boxOff int64) error {
-		if err := addMem(40, "streaming metadata box"); err != nil {
-			return err
-		}
 		pc.boxes = append(pc.boxes, Box{Type: effType, Compressed: compressed, Data: effData})
 		pc.boxOffsets = append(pc.boxOffsets, boxOff)
 		switch effType {
@@ -1994,20 +1715,9 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 				return formatErr("container", "duplicate jxli box")
 			}
 			seenJxli = true
-			remLim := limits
-			if limitActive(limits.MaxMemoryBytes) {
-				cur := curTotalMem()
-				if cur >= limits.MaxMemoryBytes {
-					return limitErr("memory", limits.MaxMemoryBytes, satAdd1(cur), "jxli frame index exceeds memory limit")
-				}
-				remLim.MaxMemoryBytes = limits.MaxMemoryBytes - cur
-			}
-			fi, perr := parseFrameIndex(effData, remLim)
+			fi, perr := parseFrameIndex(effData)
 			if perr != nil {
 				return perr
-			}
-			if err := addMem(uint64(len(fi.Entries))*24, "jxli frame index exceeds memory limit"); err != nil {
-				return err
 			}
 			pc.frameIndex = fi
 		case [4]byte{'j', 'h', 'g', 'm'}:
@@ -2015,20 +1725,9 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 				return formatErr("container", "duplicate jhgm box")
 			}
 			seenJhgm = true
-			remLim := limits
-			if limitActive(limits.MaxMemoryBytes) {
-				cur := curTotalMem()
-				if cur >= limits.MaxMemoryBytes {
-					return limitErr("memory", limits.MaxMemoryBytes, satAdd1(cur), "jhgm gain map exceeds memory limit")
-				}
-				remLim.MaxMemoryBytes = limits.MaxMemoryBytes - cur
-			}
-			gm, perr := parseGainMapCtx(ctx, effData, remLim)
+			gm, perr := parseGainMapCtx(ctx, effData)
 			if perr != nil {
 				return perr
-			}
-			if err := addMem(uint64(len(gm.AltICC))+uint64(len(gm.Metadata))+uint64(len(gm.Codestream)), "jhgm gain map exceeds memory limit"); err != nil {
-				return err
 			}
 			pc.gainMap = gm
 		case [4]byte{'j', 'b', 'r', 'd'}:
@@ -2102,19 +1801,17 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			payloadLen = uint64(rawSize - 8)
 		}
 		if boxIdx == 1 {
-			if boxType != [4]byte{'f', 't', 'y', 'p'} || unbounded || payloadLen < 12 || (payloadLen-8)%4 != 0 || payloadLen > 1<<20 {
+			if boxType != [4]byte{'f', 't', 'y', 'p'} || unbounded || payloadLen < 12 || (payloadLen-8)%4 != 0 {
 				return nil, nil, formatErr("container", "second box must be ftyp")
 			}
-			if memErr := addMem(payloadLen, "streaming ftyp box"); memErr != nil {
-				return nil, nil, memErr
-			}
-			ftyp := make([]byte, payloadLen)
-			if _, ferr := readExact(ftyp); ferr != nil {
-				if ferr == io.EOF || ferr == io.ErrUnexpectedEOF {
+			ftyp, ferr := readBoundedBoxPayload(ctx, r, payloadLen)
+			if ferr != nil {
+				if errors.Is(ferr, ErrInvalid) {
 					return nil, nil, formatErr("container", "truncated ftyp box")
 				}
 				return nil, nil, ferr
 			}
+			totalRead += uint64(len(ftyp))
 			if !bytes.Equal(ftyp[:4], []byte("jxl ")) {
 				return nil, nil, formatErr("container", "second box must be ftyp")
 			}
@@ -2154,18 +1851,12 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			}
 			pc.hasJxll = true
 			pc.level = lv[0]
-			if err := addMem(40, "streaming box index"); err != nil {
-				return nil, nil, err
-			}
 			pc.boxes = append(pc.boxes, Box{Type: boxType, Data: []byte{lv[0]}})
 			pc.boxOffsets = append(pc.boxOffsets, boxOff)
 			boxIdx++
 			continue
 		}
 		if boxType == [4]byte{'j', 'x', 'l', 'c'} || boxType == [4]byte{'j', 'x', 'l', 'p'} {
-			if err := addMem(40, "streaming box index"); err != nil {
-				return nil, nil, err
-			}
 			pc.boxes = append(pc.boxes, Box{Type: boxType})
 			pc.boxOffsets = append(pc.boxOffsets, boxOff)
 			if hdr != nil {
@@ -2212,9 +1903,6 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 						}
 						jxlpEnded = true
 						jxlpLastIdx = idx
-					}
-					if err := addMem(40, "streaming jxlp map"); err != nil {
-						return nil, nil, err
 					}
 					jxlpParts[idx] = nil
 				}
@@ -2287,30 +1975,25 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 						jxlpEnded = true
 						jxlpLastIdx = idx
 					}
-					usedCS := curTotalMem()
 					var part []byte
 					var rerr error
 					if !unbounded {
 						payloadLen -= 4
-						part, rerr = readBoundedBoxPayload(ctx, r, payloadLen, limits, &totalRead, usedCS, "streaming jxlp part")
+						part, rerr = readBoundedBoxPayload(ctx, r, payloadLen)
 					} else {
-						part, rerr = readUnboundedBoxPayload(ctx, r, limits, &totalRead, usedCS, "streaming jxlp part")
+						part, rerr = readAllCtx(ctx, r)
 					}
 					if rerr != nil {
 						return nil, nil, rerr
 					}
-					if err := addMem(40, "streaming jxlp map"); err != nil {
-						return nil, nil, err
-					}
+					totalRead += uint64(len(part))
 					jxlpParts[idx] = part
-					jxlpBuffered += uint64(len(part))
 					for {
 						nextPart, ok := jxlpParts[expectedJxlpIdx]
 						if !ok {
 							break
 						}
 						csBuf = append(csBuf, nextPart...)
-						jxlpBuffered -= uint64(len(nextPart))
 						delete(jxlpParts, expectedJxlpIdx)
 						expectedJxlpIdx++
 					}
@@ -2362,16 +2045,6 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 				nr, rerr := r.Read(chunk)
 				if nr > 0 {
 					totalRead += uint64(nr)
-					if limErr := checkLimitsInput(limits, totalRead); limErr != nil {
-						return nil, nil, limErr
-					}
-					nextMem, carry := bits.Add64(curTotalMem(), uint64(nr), 0)
-					if carry != 0 {
-						nextMem = math.MaxUint64
-					}
-					if memErr := checkLimitsMemory(limits, nextMem, "streaming header buffer"); memErr != nil {
-						return nil, nil, memErr
-					}
 					if !unbounded {
 						rem -= uint64(nr)
 					}
@@ -2427,9 +2100,9 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 		var rawPayload []byte
 		var rerr error
 		if unbounded {
-			rawPayload, rerr = readUnboundedBoxPayload(ctx, r, limits, &totalRead, curTotalMem(), "streaming metadata box")
+			rawPayload, rerr = readAllCtx(ctx, r)
 		} else {
-			rawPayload, rerr = readBoundedBoxPayload(ctx, r, payloadLen, limits, &totalRead, curTotalMem(), "streaming metadata box")
+			rawPayload, rerr = readBoundedBoxPayload(ctx, r, payloadLen)
 		}
 		if rerr != nil {
 			if opts.AllowPartialFiles && hdr != nil && errors.Is(rerr, ErrInvalid) {
@@ -2437,9 +2110,7 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			}
 			return nil, nil, rerr
 		}
-		if err := addMem(uint64(len(rawPayload)), "streaming metadata box"); err != nil {
-			return nil, nil, err
-		}
+		totalRead += uint64(len(rawPayload))
 		effType := boxType
 		effData := rawPayload
 		compressed := false
@@ -2451,23 +2122,9 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 			if isForbiddenBrobType(effType) {
 				return nil, nil, formatErr("container", "forbidden payload box type inside brob")
 			}
-			brobLimits := limits
-			totalCur := curTotalMem()
-			if limitActive(limits.MaxMemoryBytes) {
-				if totalCur >= limits.MaxMemoryBytes {
-					return nil, nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(totalCur), "container payload exceeds memory limit")
-				}
-				brobLimits.MaxMemoryBytes = limits.MaxMemoryBytes - totalCur
-			}
-			dec, derr := brotliDecompressCtx(ctx, rawPayload[4:], brobLimits)
+			dec, derr := brotliDecompressCtx(ctx, rawPayload[4:])
 			if derr != nil {
 				return nil, nil, derr
-			}
-			if usedMem >= uint64(len(rawPayload)) {
-				usedMem -= uint64(len(rawPayload))
-			}
-			if err := addMem(uint64(len(dec)), "container brob payload exceeds memory limit"); err != nil {
-				return nil, nil, err
 			}
 			effData = dec
 			compressed = true
@@ -2488,10 +2145,10 @@ func readInfoStreaming(ctx context.Context, r io.Reader, opts DecodeOptions) (*c
 	}
 }
 
-// readAllWithLimits 在输入字节上限、内存上限与Context取消约束下分块读取r的全部字节
-// 入参: ctx 用于取消控制的Context, r 输入流读取器, limits 资源上限配置
-// 返回: []byte 完整读取的字节切片, error 取消、超限或读取错误
-func readAllWithLimits(ctx context.Context, r io.Reader, limits Limits) ([]byte, error) {
+// readAllCtx 在Context取消约束下分块读取r的全部字节
+// 入参: ctx 用于取消控制的Context, r 输入流读取器
+// 返回: []byte 完整读取的字节切片, error 取消或读取错误
+func readAllCtx(ctx context.Context, r io.Reader) ([]byte, error) {
 	ctx = normalizeContext(ctx)
 	var knownRem int
 	var hasKnownLen bool
@@ -2507,16 +2164,7 @@ func readAllWithLimits(ctx context.Context, r io.Reader, limits Limits) ([]byte,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if knownRem < 0 {
-			knownRem = 0
-		}
-		if limErr := checkLimitsInput(limits, uint64(knownRem)); limErr != nil {
-			return nil, limErr
-		}
-		if memErr := checkLimitsMemory(limits, uint64(knownRem), "input buffer"); memErr != nil {
-			return nil, memErr
-		}
-		if knownRem == 0 {
+		if knownRem <= 0 {
 			return nil, nil
 		}
 		out := make([]byte, knownRem)
@@ -2531,24 +2179,12 @@ func readAllWithLimits(ctx context.Context, r io.Reader, limits Limits) ([]byte,
 	}
 	var out []byte
 	var tmp [32768]byte
-	var total uint64
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		nr, err := r.Read(tmp[:])
 		if nr > 0 {
-			nextTotal, carry := bits.Add64(total, uint64(nr), 0)
-			if carry != 0 {
-				nextTotal = math.MaxUint64
-			}
-			if limErr := checkLimitsInput(limits, nextTotal); limErr != nil {
-				return nil, limErr
-			}
-			if memErr := checkLimitsMemory(limits, nextTotal, "input buffer"); memErr != nil {
-				return nil, memErr
-			}
-			total = nextTotal
 			out = append(out, tmp[:nr]...)
 		}
 		if err == io.EOF {
@@ -2561,28 +2197,9 @@ func readAllWithLimits(ctx context.Context, r io.Reader, limits Limits) ([]byte,
 }
 
 // readBoundedBoxPayload 按安全分块策略从r读取精确payloadLen字节载荷，避免依据未验证盒头声明直接一次性大内存分配
-// 入参: ctx 用于取消控制的Context, r 输入流读取器, payloadLen 盒头声明的载荷字节数, limits 资源上限配置, totalRead 已读总字节数指针, usedMem 当前已占用内存字节数, detail 超限错误说明
-// 返回: []byte 完整读取的载荷切片, error 取消、超限、截断或读取错误
-func readBoundedBoxPayload(ctx context.Context, r io.Reader, payloadLen uint64, limits Limits, totalRead *uint64, usedMem uint64, detail string) ([]byte, error) {
-	limits = normalizeLimits(limits)
-	if limitActive(limits.MaxMemoryBytes) {
-		needMem, carry := bits.Add64(usedMem, payloadLen, 0)
-		if carry != 0 {
-			needMem = math.MaxUint64
-		}
-		if carry != 0 || needMem > limits.MaxMemoryBytes {
-			return nil, limitErr("memory", limits.MaxMemoryBytes, needMem, detail)
-		}
-	}
-	if limitActive(limits.MaxInputBytes) {
-		needIn, carry := bits.Add64(*totalRead, payloadLen, 0)
-		if carry != 0 {
-			needIn = math.MaxUint64
-		}
-		if carry != 0 || needIn > limits.MaxInputBytes {
-			return nil, limitErr("input", limits.MaxInputBytes, needIn, "input size exceeds limit")
-		}
-	}
+// 入参: ctx 用于取消控制的Context, r 输入流读取器, payloadLen 盒头声明的载荷字节数
+// 返回: []byte 完整读取的载荷切片, error 取消、截断或读取错误
+func readBoundedBoxPayload(ctx context.Context, r io.Reader, payloadLen uint64) ([]byte, error) {
 	if payloadLen == 0 {
 		return nil, nil
 	}
@@ -2600,11 +2217,6 @@ func readBoundedBoxPayload(ctx context.Context, r io.Reader, payloadLen uint64, 
 		}
 		nr, err := r.Read(tmp[:want])
 		if nr > 0 {
-			nextTotal, cIn := bits.Add64(*totalRead, uint64(nr), 0)
-			if cIn != 0 {
-				nextTotal = math.MaxUint64
-			}
-			*totalRead = nextTotal
 			buf = append(buf, tmp[:nr]...)
 			rem -= uint64(nr)
 		}
@@ -2621,90 +2233,17 @@ func readBoundedBoxPayload(ctx context.Context, r io.Reader, payloadLen uint64, 
 	return buf, nil
 }
 
-// readUnboundedBoxPayload 在输入字节、内存双重限额与Context取消约束下读取持续至流末尾的无界容器盒载荷
-// 入参: ctx 用于取消控制的Context, r 输入流读取器, limits 资源上限配置, totalRead 已读总字节数指针, usedMem 当前已占用内存字节数, detail 超限错误说明
-// 返回: []byte 读取得到的载荷切片, error 取消、超限或读取错误
-func readUnboundedBoxPayload(ctx context.Context, r io.Reader, limits Limits, totalRead *uint64, usedMem uint64, detail string) ([]byte, error) {
-	limits = normalizeLimits(limits)
-	if (limitActive(limits.MaxInputBytes) && *totalRead >= limits.MaxInputBytes) || (limitActive(limits.MaxMemoryBytes) && usedMem >= limits.MaxMemoryBytes) {
-		var probe [1]byte
-		for {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			nr, err := r.Read(probe[:])
-			if nr > 0 {
-				if limitActive(limits.MaxInputBytes) && *totalRead >= limits.MaxInputBytes {
-					req, carry := bits.Add64(*totalRead, uint64(nr), 0)
-					if carry != 0 {
-						req = math.MaxUint64
-					}
-					return nil, limitErr("input", limits.MaxInputBytes, req, "input size exceeds limit")
-				}
-				req, carry := bits.Add64(usedMem, uint64(nr), 0)
-				if carry != 0 {
-					req = math.MaxUint64
-				}
-				return nil, limitErr("memory", limits.MaxMemoryBytes, req, detail)
-			}
-			if err == io.EOF {
-				return nil, nil
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	remLim := limits
-	if limitActive(limits.MaxInputBytes) {
-		remLim.MaxInputBytes = limits.MaxInputBytes - *totalRead
-	}
-	if limitActive(limits.MaxMemoryBytes) {
-		remLim.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
-	}
-	data, err := readAllWithLimits(ctx, r, remLim)
-	if err != nil {
-		var le *LimitError
-		if errors.As(err, &le) {
-			if le.Resource == "input" {
-				req, carry := bits.Add64(*totalRead, le.Required, 0)
-				if carry != 0 {
-					req = math.MaxUint64
-				}
-				return nil, limitErr("input", limits.MaxInputBytes, req, "input size exceeds limit")
-			}
-			if le.Resource == "memory" {
-				req, carry := bits.Add64(usedMem, le.Required, 0)
-				if carry != 0 {
-					req = math.MaxUint64
-				}
-				return nil, limitErr("memory", limits.MaxMemoryBytes, req, detail)
-			}
-		}
-		return nil, err
-	}
-	nextTotal, carry := bits.Add64(*totalRead, uint64(len(data)), 0)
-	if carry != 0 {
-		nextTotal = math.MaxUint64
-	}
-	*totalRead = nextTotal
-	if limErr := checkLimitsInput(limits, *totalRead); limErr != nil {
-		return nil, limErr
-	}
-	return data, nil
+// brotliDecompress 解压brob盒中的Brotli载荷
+// 入参: src Brotli压缩字节切片
+// 返回: []byte 解压后的原始字节切片, error 解压失败时返回错误
+func brotliDecompress(src []byte) ([]byte, error) {
+	return brotliDecompressCtx(context.Background(), src)
 }
 
-// brotliDecompress 解压brob盒中的Brotli载荷并按Limits.MaxMemoryBytes限制输出大小
-// 入参: src Brotli压缩字节切片, limits 资源上限配置
-// 返回: []byte 解压后的原始字节切片, error 解压失败或超过内存上限时返回错误
-func brotliDecompress(src []byte, limits Limits) ([]byte, error) {
-	return brotliDecompressCtx(context.Background(), src, limits)
-}
-
-// brotliDecompressCtx 在上下文取消与内存预算约束下解压brob盒中的Brotli载荷
-// 入参: ctx 用于取消控制的上下文, src Brotli压缩字节切片, limits 资源上限配置
-// 返回: []byte 解压后的原始字节切片, error 取消、解压失败或超过内存上限时返回错误
-func brotliDecompressCtx(ctx context.Context, src []byte, limits Limits) ([]byte, error) {
+// brotliDecompressCtx 在上下文取消约束下解压brob盒中的Brotli载荷
+// 入参: ctx 用于取消控制的上下文, src Brotli压缩字节切片
+// 返回: []byte 解压后的原始字节切片, error 取消或解压失败时返回错误
+func brotliDecompressCtx(ctx context.Context, src []byte) ([]byte, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -2712,38 +2251,15 @@ func brotliDecompressCtx(ctx context.Context, src []byte, limits Limits) ([]byte
 	if len(src) == 0 {
 		return nil, formatErr("brotli", "empty brotli stream")
 	}
-	limits = normalizeLimits(limits)
 	br := bytes.NewReader(src)
 	r := brotli.NewReader(br)
-	hasLimit := limitActive(limits.MaxMemoryBytes)
 	var out []byte
 	var chunk [32768]byte
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		want := len(chunk)
-		if hasLimit {
-			if uint64(len(out)) >= limits.MaxMemoryBytes {
-				var extra [1]byte
-				n, err := r.Read(extra[:])
-				if n > 0 {
-					return nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(uint64(len(out))), "brotli payload exceeds memory limit")
-				}
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					return nil, wrapFormatErr("brotli", "decompress failed", err)
-				}
-				continue
-			}
-			rem := limits.MaxMemoryBytes - uint64(len(out))
-			if rem < uint64(want) {
-				want = int(rem)
-			}
-		}
-		n, err := r.Read(chunk[:want])
+		n, err := r.Read(chunk[:])
 		if n > 0 {
 			out = append(out, chunk[:n]...)
 		}
@@ -2782,9 +2298,9 @@ func brotliCompress(src []byte, quality int) ([]byte, error) {
 }
 
 // parseFrameIndex 解析jxli帧索引盒中的时间基与关键帧索引条目
-// 入参: data jxli盒原始载荷, limits 资源上限配置
-// 返回: *FrameIndex 帧索引结构, error 载荷截断、超限或参数非法时返回错误
-func parseFrameIndex(data []byte, limits Limits) (*FrameIndex, error) {
+// 入参: data jxli盒原始载荷
+// 返回: *FrameIndex 帧索引结构, error 载荷截断或参数非法时返回错误
+func parseFrameIndex(data []byte) (*FrameIndex, error) {
 	nf, n, err := readVarint63(data)
 	if err != nil || nf == 0 {
 		return nil, formatErr("jxli", "invalid frame count")
@@ -2801,13 +2317,6 @@ func parseFrameIndex(data []byte, limits Limits) (*FrameIndex, error) {
 	}
 	if nf > uint64(len(data)-pos)/3 {
 		return nil, formatErr("jxli", "frame index entry count exceeds box length")
-	}
-	hi, memNeed := bits.Mul64(nf, 24)
-	if hi != 0 {
-		memNeed = math.MaxUint64
-	}
-	if err := checkLimitsMemory(limits, memNeed, "jxli frame index"); err != nil {
-		return nil, err
 	}
 	entries := make([]FrameIndexEntry, 0, min(nf, 1024))
 	for i := range nf {
@@ -2880,21 +2389,20 @@ func encodeFrameIndex(fi *FrameIndex) ([]byte, error) {
 }
 
 // parseGainMap 解析ISO/IEC 18181-2 jhgm HDR增益图盒的元数据、替代色彩配置与内嵌码流
-// 入参: data jhgm盒原始载荷, limits 资源上限配置
+// 入参: data jhgm盒原始载荷
 // 返回: *GainMap 增益图结构, error 版本不支持、载荷截断或ICC解码失败时返回错误
-func parseGainMap(data []byte, limits Limits) (*GainMap, error) {
-	return parseGainMapCtx(context.Background(), data, limits)
+func parseGainMap(data []byte) (*GainMap, error) {
+	return parseGainMapCtx(context.Background(), data)
 }
 
-// parseGainMapCtx 在上下文取消与资源限制下解析ISO/IEC 18181-2 jhgm HDR增益图盒
-// 入参: ctx 用于取消控制的上下文, data jhgm盒原始载荷, limits 资源上限配置
-// 返回: *GainMap 增益图结构, error 取消、超限、版本不支持、载荷截断或ICC解码失败时返回错误
-func parseGainMapCtx(ctx context.Context, data []byte, limits Limits) (*GainMap, error) {
+// parseGainMapCtx 在上下文取消约束下解析ISO/IEC 18181-2 jhgm HDR增益图盒
+// 入参: ctx 用于取消控制的上下文, data jhgm盒原始载荷
+// 返回: *GainMap 增益图结构, error 取消、版本不支持、载荷截断或ICC解码失败时返回错误
+func parseGainMapCtx(ctx context.Context, data []byte) (*GainMap, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	limits = normalizeLimits(limits)
 	if len(data) < 3 {
 		return nil, formatErr("jhgm", "truncated gain map box")
 	}
@@ -2906,21 +2414,6 @@ func parseGainMapCtx(ctx context.Context, data []byte, limits Limits) (*GainMap,
 	pos := 3
 	if pos+metaSize+1 > len(data) {
 		return nil, formatErr("jhgm", "truncated gain map metadata")
-	}
-	var usedMem uint64
-	addMem := func(n uint64, detail string) error {
-		next, carry := bits.Add64(usedMem, n, 0)
-		if carry != 0 {
-			next = math.MaxUint64
-		}
-		if err := checkLimitsMemory(limits, next, detail); err != nil {
-			return err
-		}
-		usedMem = next
-		return nil
-	}
-	if err := addMem(uint64(metaSize), "jhgm gain map metadata exceeds memory limit"); err != nil {
-		return nil, err
 	}
 	gm := &GainMap{
 		Version:  version,
@@ -2960,15 +2453,8 @@ func parseGainMapCtx(ctx context.Context, data []byte, limits Limits) (*GainMap,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		iccLim := limits
-		if limitActive(limits.MaxMemoryBytes) {
-			if usedMem >= limits.MaxMemoryBytes {
-				return nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(usedMem), "jhgm gain map ICC exceeds memory limit")
-			}
-			iccLim.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
-		}
 		br := newBitReader(data[pos : pos+int(altICCSize)])
-		icc, err := decodeICCProfileCtx(ctx, br, iccLim)
+		icc, err := decodeICCProfileCtx(ctx, br)
 		if err != nil {
 			return nil, err
 		}
@@ -2978,9 +2464,6 @@ func parseGainMapCtx(ctx context.Context, data []byte, limits Limits) (*GainMap,
 		if uint64(br.byteOffset()) != altICCSize {
 			return nil, formatErr("jhgm", "trailing bytes in gain map ICC")
 		}
-		if err := addMem(uint64(len(icc)), "jhgm gain map ICC exceeds memory limit"); err != nil {
-			return nil, err
-		}
 		gm.AltICC = icc
 		pos += int(altICCSize)
 	}
@@ -2989,21 +2472,10 @@ func parseGainMapCtx(ctx context.Context, data []byte, limits Limits) (*GainMap,
 		return nil, err
 	}
 	if len(cs) > 0 {
-		total, carry := bits.Add64(usedMem, uint64(len(cs)), 0)
-		if carry != 0 {
-			total = math.MaxUint64
-		}
-		if err := checkLimitsMemory(limits, total, "jhgm gain map codestream exceeds memory limit"); err != nil {
-			return nil, err
-		}
 		switch detectFormat(cs) {
 		case FormatCodestream:
 		case FormatContainer:
-			nestedLim := limits
-			if limitActive(limits.MaxMemoryBytes) {
-				nestedLim.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
-			}
-			if _, err := parseContainerInternalCtx(ctx, cs, nestedLim, false, true); err != nil {
+			if _, err := parseContainerInternalCtx(ctx, cs, false, true); err != nil {
 				return nil, err
 			}
 		default:
@@ -3023,9 +2495,9 @@ func parseGainMapCtx(ctx context.Context, data []byte, limits Limits) (*GainMap,
 }
 
 // validateGainMap 快速校验GainMap版本、长度、替代色彩一致性与内嵌增益图合法性而不触发完整编码
-// 入参: gm 待校验的增益图结构, limits 内嵌容器解析的资源上限配置
+// 入参: gm 待校验的增益图结构
 // 返回: error 增益图参数非法或含嵌套jhgm盒时返回错误
-func validateGainMap(gm *GainMap, limits Limits) error {
+func validateGainMap(gm *GainMap) error {
 	if gm == nil {
 		return formatErr("jhgm", "nil gain map")
 	}
@@ -3042,7 +2514,7 @@ func validateGainMap(gm *GainMap, limits Limits) error {
 		switch detectFormat(gm.Codestream) {
 		case FormatCodestream:
 		case FormatContainer:
-			if _, err := parseContainerInternalCtx(context.Background(), gm.Codestream, limits, false, true); err != nil {
+			if _, err := parseContainerInternalCtx(context.Background(), gm.Codestream, false, true); err != nil {
 				return err
 			}
 		default:
@@ -3056,7 +2528,7 @@ func validateGainMap(gm *GainMap, limits Limits) error {
 // 入参: gm 增益图结构
 // 返回: []byte 序列化后的jhgm载荷, error 增益图为空、版本不支持或字段长度超限时返回错误
 func encodeGainMap(gm *GainMap) ([]byte, error) {
-	if err := validateGainMap(gm, Limits{}); err != nil {
+	if err := validateGainMap(gm); err != nil {
 		return nil, err
 	}
 	var buf bytes.Buffer
@@ -3363,19 +2835,15 @@ func readExactAt(ctx context.Context, r io.ReaderAt, buf []byte, off int64) erro
 }
 
 // parseContainerOrCodestreamAt 基于io.ReaderAt按需扫描JXL裸码流或ISOBMFF容器元数据并建立稀疏分段码流映射表，不一次性拷贝整份主码流
-// 入参: ctx 用于取消控制的Context, r 随机读取器, size 输入总字节长度, limits 资源上限配置, allowPartial 是否允许截断或不完整容器
-// 返回: *parsedContainer 解析得到的容器元信息与稀疏码流源, error 取消、超限、读取或格式错误
-func parseContainerOrCodestreamAt(ctx context.Context, r io.ReaderAt, size int64, limits Limits, allowPartial bool) (*parsedContainer, error) {
+// 入参: ctx 用于取消控制的Context, r 随机读取器, size 输入总字节长度, allowPartial 是否允许截断或不完整容器
+// 返回: *parsedContainer 解析得到的容器元信息与稀疏码流源, error 取消、读取或格式错误
+func parseContainerOrCodestreamAt(ctx context.Context, r io.ReaderAt, size int64, allowPartial bool) (*parsedContainer, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	limits = normalizeLimits(limits)
 	if size < 0 {
 		return nil, formatErr("container", "negative reader size")
-	}
-	if err := checkLimitsInput(limits, uint64(size)); err != nil {
-		return nil, err
 	}
 	if size < 2 {
 		return nil, formatErr("container", "unrecognized JXL signature")
@@ -3396,13 +2864,13 @@ func parseContainerOrCodestreamAt(ctx context.Context, r io.ReaderAt, size int64
 	if headLen < int64(len(jxlContainerSig)) || !bytes.Equal(sig[:], jxlContainerSig) {
 		return nil, formatErr("container", "unrecognized JXL signature")
 	}
-	return parseContainerAt(ctx, r, size, limits, allowPartial)
+	return parseContainerAt(ctx, r, size, allowPartial)
 }
 
 // parseContainerAt 基于io.ReaderAt仅读取容器盒头与元数据盒并记录jxlc/jxlp物理偏移分段，避免主码流全量拷贝
-// 入参: ctx 用于取消控制的Context, r 随机读取器, size 容器总字节长度, limits 资源上限配置, allowPartial 是否允许截断或不完整容器
-// 返回: *parsedContainer 解析得到的容器元信息与稀疏码流源, error 取消、超限、读取或结构错误
-func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Limits, allowPartial bool) (*parsedContainer, error) {
+// 入参: ctx 用于取消控制的Context, r 随机读取器, size 容器总字节长度, allowPartial 是否允许截断或不完整容器
+// 返回: *parsedContainer 解析得到的容器元信息与稀疏码流源, error 取消、读取或结构错误
+func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, allowPartial bool) (*parsedContainer, error) {
 	if size < int64(len(jxlContainerSig)+len(jxlFtypBox)) {
 		return nil, formatErr("container", "truncated JXL container")
 	}
@@ -3419,18 +2887,9 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 	var jxlpLastIdx uint32
 	var minorVer uint32
 	var seenJxli, seenJhgm, seenJbrd bool
-	var usedMem uint64
 	var orderedSegs []csSegment
 	var partSegs map[uint32]csSegment
 	var totalCS int64
-	addMem := func(n uint64, detail string) error {
-		sum, carry := bits.Add64(usedMem, n, 0)
-		if carry != 0 {
-			sum = math.MaxUint64
-		}
-		usedMem = sum
-		return checkLimitsMemory(limits, usedMem, detail)
-	}
 	hasPartialCS := func() bool {
 		return hasJxlc || len(orderedSegs) > 0 || len(partSegs) > 0
 	}
@@ -3501,11 +2960,8 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 		payloadOff := pos + hdrLen
 		payloadLen := payloadEnd - payloadOff
 		if boxIdx == 1 {
-			if boxType != [4]byte{'f', 't', 'y', 'p'} || payloadLen < 12 || (payloadLen-8)%4 != 0 || payloadLen > 1<<20 {
+			if boxType != [4]byte{'f', 't', 'y', 'p'} || payloadLen < 12 || (payloadLen-8)%4 != 0 {
 				return nil, formatErr("container", "second box must be ftyp")
-			}
-			if err := addMem(uint64(payloadLen), "container ftyp box"); err != nil {
-				return nil, err
 			}
 			payload := make([]byte, payloadLen)
 			if err := readExactAt(ctx, r, payload, payloadOff); err != nil {
@@ -3544,9 +3000,6 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 			if hasJxlc || hasJxlp {
 				return nil, formatErr("container", "duplicate or conflicting jxlc box")
 			}
-			if err := addMem(40, "container box index"); err != nil {
-				return nil, err
-			}
 			hasJxlc = true
 			orderedSegs = []csSegment{{csOff: 0, physOff: payloadOff, length: payloadLen}}
 			totalCS = payloadLen
@@ -3565,9 +3018,6 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 			}
 			if hasJxlc || payloadLen < 4 {
 				return nil, formatErr("container", "invalid jxlp box")
-			}
-			if err := addMem(40, "container jxlp index"); err != nil {
-				return nil, err
 			}
 			var idxBytes [4]byte
 			if err := readExactAt(ctx, r, idxBytes[:], payloadOff); err != nil {
@@ -3617,9 +3067,6 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 			boxIdx++
 			continue
 		}
-		if err := addMem(uint64(payloadLen)+40, "container metadata box"); err != nil {
-			return nil, err
-		}
 		payload := make([]byte, payloadLen)
 		if payloadLen > 0 {
 			if err := readExactAt(ctx, r, payload, payloadOff); err != nil {
@@ -3637,21 +3084,8 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 			if isForbiddenBrobType(effType) {
 				return nil, formatErr("container", "forbidden payload box type inside brob")
 			}
-			brobLimits := limits
-			if limitActive(limits.MaxMemoryBytes) {
-				if usedMem >= limits.MaxMemoryBytes {
-					return nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(usedMem), "container payload exceeds memory limit")
-				}
-				brobLimits.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
-			}
-			dec, err := brotliDecompressCtx(ctx, payload[4:], brobLimits)
+			dec, err := brotliDecompressCtx(ctx, payload[4:])
 			if err != nil {
-				return nil, err
-			}
-			if usedMem >= uint64(len(payload)) {
-				usedMem -= uint64(len(payload))
-			}
-			if err := addMem(uint64(len(dec)), "container brob payload exceeds memory limit"); err != nil {
 				return nil, err
 			}
 			effData = dec
@@ -3696,18 +3130,8 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 				return nil, formatErr("container", "duplicate jxli box")
 			}
 			seenJxli = true
-			remLim := limits
-			if limitActive(limits.MaxMemoryBytes) {
-				if usedMem >= limits.MaxMemoryBytes {
-					return nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(usedMem), "jxli frame index exceeds memory limit")
-				}
-				remLim.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
-			}
-			fi, err := parseFrameIndex(effData, remLim)
+			fi, err := parseFrameIndex(effData)
 			if err != nil {
-				return nil, err
-			}
-			if err := addMem(uint64(len(fi.Entries))*24, "jxli frame index exceeds memory limit"); err != nil {
 				return nil, err
 			}
 			res.frameIndex = fi
@@ -3716,18 +3140,8 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 				return nil, formatErr("container", "duplicate jhgm box")
 			}
 			seenJhgm = true
-			remLim := limits
-			if limitActive(limits.MaxMemoryBytes) {
-				if usedMem >= limits.MaxMemoryBytes {
-					return nil, limitErr("memory", limits.MaxMemoryBytes, satAdd1(usedMem), "jhgm gain map exceeds memory limit")
-				}
-				remLim.MaxMemoryBytes = limits.MaxMemoryBytes - usedMem
-			}
-			gm, err := parseGainMapCtx(ctx, effData, remLim)
+			gm, err := parseGainMapCtx(ctx, effData)
 			if err != nil {
-				return nil, err
-			}
-			if err := addMem(uint64(len(gm.AltICC))+uint64(len(gm.Metadata))+uint64(len(gm.Codestream)), "jhgm gain map exceeds memory limit"); err != nil {
 				return nil, err
 			}
 			res.gainMap = gm
@@ -3777,16 +3191,6 @@ func parseContainerAt(ctx context.Context, r io.ReaderAt, size int64, limits Lim
 	}
 	res.source = newReaderAtCodestreamSource(r, orderedSegs, totalCS)
 	return res, nil
-}
-
-// satAdd1 对无符号64位整数执行防回绕饱和加一
-// 入参: v 输入无符号整数
-// 返回: uint64 饱和加一后的结果
-func satAdd1(v uint64) uint64 {
-	if v == math.MaxUint64 {
-		return math.MaxUint64
-	}
-	return v + 1
 }
 
 // Clone 返回Container的深拷贝副本，包含全部顶层盒、兼容品牌与brob原始透传记录
@@ -3930,7 +3334,7 @@ func (c *Container) AddJUMBF(data []byte, compress bool) {
 
 // NewDecoder 直接从内存中的Container对象构造JXL解码器，避免重新序列化完整容器字节
 // 入参: ctx 用于取消控制的Context, opts 可选解码选项
-// 返回: *Decoder 初始化完成的解码器实例, error 容器结构非法、取消或超限时返回错误
+// 返回: *Decoder 初始化完成的解码器实例, error 容器结构非法或取消时返回错误
 func (c *Container) NewDecoder(ctx context.Context, opts *DecodeOptions) (*Decoder, error) {
 	if c == nil {
 		return nil, formatErr("container", "nil container")
@@ -3952,40 +3356,13 @@ func (c *Container) NewDecoder(ctx context.Context, opts *DecodeOptions) (*Decod
 	if err := validateDecodeOptions(o); err != nil {
 		return nil, err
 	}
-	lim := normalizeLimits(o.Limits)
-	var estCS uint64
-	var usedMem uint64
-	addMem := func(n uint64, detail string) error {
-		sum, carry := bits.Add64(usedMem, n, 0)
-		if carry != 0 {
-			sum = math.MaxUint64
-		}
-		usedMem = sum
-		return checkLimitsMemory(lim, usedMem, detail)
-	}
 	for _, b := range c.Boxes {
 		if b.Type == [4]byte{'J', 'X', 'L', ' '} || b.Type == [4]byte{'f', 't', 'y', 'p'} || b.Type == [4]byte{'j', 'x', 'l', 'l'} || b.Type == [4]byte{'b', 'r', 'o', 'b'} {
 			return nil, formatErr("container", "reserved box type in container")
 		}
-		if b.Type == [4]byte{'j', 'x', 'l', 'c'} || b.Type == [4]byte{'j', 'x', 'l', 'p'} {
-			next, carry := bits.Add64(estCS, uint64(len(b.Data)), 0)
-			if carry != 0 {
-				next = math.MaxUint64
-			}
-			estCS = next
-			if err := checkLimitsInput(lim, estCS); err != nil {
-				return nil, err
-			}
-		}
 	}
 	cs, err := c.Codestream()
 	if err != nil {
-		return nil, err
-	}
-	if err := checkLimitsInput(lim, uint64(len(cs))); err != nil {
-		return nil, err
-	}
-	if err := addMem(uint64(len(cs)), "container codestream exceeds memory limit"); err != nil {
 		return nil, err
 	}
 	pc := &parsedContainer{
@@ -4005,9 +3382,6 @@ func (c *Container) NewDecoder(ctx context.Context, opts *DecodeOptions) (*Decod
 		if b.Type == [4]byte{'j', 'x', 'l', 'c'} || b.Type == [4]byte{'j', 'x', 'l', 'p'} {
 			pc.boxes = append(pc.boxes, Box{Type: b.Type, Compressed: b.Compressed})
 			continue
-		}
-		if err := addMem(uint64(len(b.Data))+40, "container box exceeds memory limit"); err != nil {
-			return nil, err
 		}
 		copied := append([]byte(nil), b.Data...)
 		pc.boxes = append(pc.boxes, Box{
@@ -4039,19 +3413,9 @@ func (c *Container) NewDecoder(ctx context.Context, opts *DecodeOptions) (*Decod
 				return nil, formatErr("container", "duplicate jxli box")
 			}
 			seenJxli = true
-			remLim := lim
-			if limitActive(lim.MaxMemoryBytes) {
-				if usedMem >= lim.MaxMemoryBytes {
-					return nil, limitErr("memory", lim.MaxMemoryBytes, satAdd1(usedMem), "jxli frame index exceeds memory limit")
-				}
-				remLim.MaxMemoryBytes = lim.MaxMemoryBytes - usedMem
-			}
-			fi, perr := parseFrameIndex(copied, remLim)
+			fi, perr := parseFrameIndex(copied)
 			if perr != nil {
 				return nil, perr
-			}
-			if err := addMem(uint64(len(fi.Entries))*24, "jxli frame index exceeds memory limit"); err != nil {
-				return nil, err
 			}
 			pc.frameIndex = fi
 		case [4]byte{'j', 'h', 'g', 'm'}:
@@ -4059,19 +3423,9 @@ func (c *Container) NewDecoder(ctx context.Context, opts *DecodeOptions) (*Decod
 				return nil, formatErr("container", "duplicate jhgm box")
 			}
 			seenJhgm = true
-			remLim := lim
-			if limitActive(lim.MaxMemoryBytes) {
-				if usedMem >= lim.MaxMemoryBytes {
-					return nil, limitErr("memory", lim.MaxMemoryBytes, satAdd1(usedMem), "jhgm gain map exceeds memory limit")
-				}
-				remLim.MaxMemoryBytes = lim.MaxMemoryBytes - usedMem
-			}
-			gm, perr := parseGainMapCtx(ctx, copied, remLim)
+			gm, perr := parseGainMapCtx(ctx, copied)
 			if perr != nil {
 				return nil, perr
-			}
-			if err := addMem(uint64(len(gm.AltICC))+uint64(len(gm.Metadata))+uint64(len(gm.Codestream)), "jhgm gain map exceeds memory limit"); err != nil {
-				return nil, err
 			}
 			pc.gainMap = gm
 		case [4]byte{'j', 'b', 'r', 'd'}:
@@ -4402,7 +3756,7 @@ func (c *Container) GainMap() (*GainMap, error) {
 	if !ok {
 		return nil, nil
 	}
-	return parseGainMap(b.Data, Limits{})
+	return parseGainMap(b.Data)
 }
 
 // FrameIndex 解析并返回容器中的jxli动画帧索引盒，无该盒时返回nil
@@ -4412,7 +3766,7 @@ func (c *Container) FrameIndex() (*FrameIndex, error) {
 	if !ok {
 		return nil, nil
 	}
-	return parseFrameIndex(b.Data, Limits{})
+	return parseFrameIndex(b.Data)
 }
 
 // WriteTo 按ISOBMFF JXL容器规范无损序列化全部顶层盒并写入w，实现io.WriterTo接口
@@ -4638,9 +3992,9 @@ func (s *codestreamSource) length() int64 {
 }
 
 // readRange 读取逻辑偏移off起长度为n字节的码流区间，内存源零拷贝返回子切片，ReaderAt源按分段精确拉取
-// 入参: ctx 用于取消控制的Context, off 逻辑起始偏移, n 请求读取字节数, limits 资源上限配置
-// 返回: []byte 读取得到的字节切片, error 取消、超限、越界或I/O错误
-func (s *codestreamSource) readRange(ctx context.Context, off, n int64, limits Limits) ([]byte, error) {
+// 入参: ctx 用于取消控制的Context, off 逻辑起始偏移, n 请求读取字节数
+// 返回: []byte 读取得到的字节切片, error 取消、越界或I/O错误
+func (s *codestreamSource) readRange(ctx context.Context, off, n int64) ([]byte, error) {
 	if s == nil || off < 0 || n < 0 || off > s.total || n > s.total-off {
 		return nil, formatErr("container", "codestream range out of bounds")
 	}
@@ -4649,9 +4003,6 @@ func (s *codestreamSource) readRange(ctx context.Context, off, n int64, limits L
 	}
 	if s.data != nil {
 		return s.data[off : off+n], nil
-	}
-	if err := checkLimitsMemory(limits, uint64(n), "codestream range buffer"); err != nil {
-		return nil, err
 	}
 	out := make([]byte, n)
 	lo, hi := 0, len(s.segs)-1
@@ -4691,9 +4042,9 @@ func (s *codestreamSource) readRange(ctx context.Context, off, n int64, limits L
 }
 
 // readUpTo 读取逻辑偏移off起最多maxLen字节的码流前缀，自动截断至码流末尾
-// 入参: ctx 用于取消控制的Context, off 逻辑起始偏移, maxLen 最大读取字节数, limits 资源上限配置
-// 返回: []byte 读取得到的字节切片, error 取消、超限或I/O错误
-func (s *codestreamSource) readUpTo(ctx context.Context, off, maxLen int64, limits Limits) ([]byte, error) {
+// 入参: ctx 用于取消控制的Context, off 逻辑起始偏移, maxLen 最大读取字节数
+// 返回: []byte 读取得到的字节切片, error 取消或I/O错误
+func (s *codestreamSource) readUpTo(ctx context.Context, off, maxLen int64) ([]byte, error) {
 	if s == nil || off < 0 || off > s.total {
 		return nil, formatErr("container", "codestream offset out of bounds")
 	}
@@ -4704,15 +4055,15 @@ func (s *codestreamSource) readUpTo(ctx context.Context, off, maxLen int64, limi
 	if maxLen > rem {
 		maxLen = rem
 	}
-	return s.readRange(ctx, off, maxLen, limits)
+	return s.readRange(ctx, off, maxLen)
 }
 
 // materialize 返回从逻辑偏移off起至末尾的完整连续码流字节切片，内存源零拷贝返回
-// 入参: ctx 用于取消控制的Context, off 逻辑起始偏移, limits 资源上限配置
-// 返回: []byte 连续码流字节切片, error 取消、超限或I/O错误
-func (s *codestreamSource) materialize(ctx context.Context, off int64, limits Limits) ([]byte, error) {
+// 入参: ctx 用于取消控制的Context, off 逻辑起始偏移
+// 返回: []byte 连续码流字节切片, error 取消或I/O错误
+func (s *codestreamSource) materialize(ctx context.Context, off int64) ([]byte, error) {
 	if s == nil || off < 0 || off > s.total {
 		return nil, formatErr("container", "codestream offset out of bounds")
 	}
-	return s.readRange(ctx, off, s.total-off, limits)
+	return s.readRange(ctx, off, s.total-off)
 }

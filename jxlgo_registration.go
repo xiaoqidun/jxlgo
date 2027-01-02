@@ -129,7 +129,6 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 		return image.Config{}, err
 	}
 	var hdr *codestreamHeader
-	var level uint8
 	var err error
 	switch v := r.(type) {
 	case *bytes.Reader:
@@ -139,22 +138,17 @@ func DecodeConfigContext(ctx context.Context, r io.Reader, opts *DecodeOptions) 
 		cp := *v
 		var capW bytesSliceCapture
 		_, _ = cp.WriteTo(&capW)
-		hdr, level, err = readCodestreamHeaderWithLevelBytes(ctx, capW.data, o.Limits)
+		hdr, _, err = readCodestreamHeaderWithLevelBytes(ctx, capW.data)
 	case *bytes.Buffer:
 		if v == nil {
 			return image.Config{}, formatErr("decoder", "nil reader")
 		}
-		hdr, level, err = readCodestreamHeaderWithLevelBytes(ctx, v.Bytes(), o.Limits)
+		hdr, _, err = readCodestreamHeaderWithLevelBytes(ctx, v.Bytes())
 	default:
-		hdr, level, err = readCodestreamHeaderWithLevelStreaming(ctx, r, o.Limits)
+		hdr, _, err = readCodestreamHeaderWithLevelStreaming(ctx, r)
 	}
 	if err != nil {
 		return image.Config{}, err
-	}
-	if o.StrictLevel {
-		if err := validateStrictCodestreamLevel(hdr, level); err != nil {
-			return image.Config{}, err
-		}
 	}
 	if !o.Crop.Empty() {
 		if _, _, err := resolveDecodeCrop(o.Crop, hdr, o); err != nil {
@@ -179,14 +173,9 @@ func DecodeConfigBytes(ctx context.Context, data []byte, opts *DecodeOptions) (i
 	if err := validateDecodeOptions(o); err != nil {
 		return image.Config{}, err
 	}
-	hdr, level, err := readCodestreamHeaderWithLevelBytes(ctx, data, o.Limits)
+	hdr, _, err := readCodestreamHeaderWithLevelBytes(ctx, data)
 	if err != nil {
 		return image.Config{}, err
-	}
-	if o.StrictLevel {
-		if err := validateStrictCodestreamLevel(hdr, level); err != nil {
-			return image.Config{}, err
-		}
 	}
 	if !o.Crop.Empty() {
 		if _, _, err := resolveDecodeCrop(o.Crop, hdr, o); err != nil {

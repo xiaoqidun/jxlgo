@@ -17,12 +17,8 @@ package jxlgo
 import (
 	"context"
 	"encoding/binary"
-	"math"
 	"slices"
 )
-
-// maxICCSize 指定规范Level10允许的最大ICC配置文件字节上限（256MiB）
-const maxICCSize = uint64(1 << 28)
 
 // iccTagStrings与iccTypeStrings保存JXL ICC预测压缩使用的标准标签字典与数据类型签名表
 var (
@@ -173,16 +169,16 @@ func iccShuffle(src []byte, width int) []byte {
 }
 
 // decodeICCProfile 从码流熵解码ICC压缩字节流并还原完整ICC配置文件
-// 入参: br 比特流读取器, limits 资源上限配置
-// 返回: []byte 解码后的ICC配置文件字节, error 熵解码失败、格式非法或内存超限时返回错误
-func decodeICCProfile(br *bitReader, limits Limits) ([]byte, error) {
-	return decodeICCProfileCtx(context.Background(), br, limits)
+// 入参: br 比特流读取器
+// 返回: []byte 解码后的ICC配置文件字节, error 熵解码失败或格式非法时返回错误
+func decodeICCProfile(br *bitReader) ([]byte, error) {
+	return decodeICCProfileCtx(context.Background(), br)
 }
 
-// decodeICCProfileCtx 在上下文取消与累计内存预算约束下从码流熵解码并还原完整ICC配置文件
-// 入参: ctx 用于取消控制的上下文, br 比特流读取器, limits 资源上限配置
-// 返回: []byte 解码后的ICC配置文件字节, error 取消、熵解码失败、格式非法或内存超限时返回错误
-func decodeICCProfileCtx(ctx context.Context, br *bitReader, limits Limits) ([]byte, error) {
+// decodeICCProfileCtx 在上下文取消控制下从码流熵解码并还原完整ICC配置文件
+// 入参: ctx 用于取消控制的上下文, br 比特流读取器
+// 返回: []byte 解码后的ICC配置文件字节, error 取消、熵解码失败或格式非法时返回错误
+func decodeICCProfileCtx(ctx context.Context, br *bitReader) ([]byte, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -191,13 +187,11 @@ func decodeICCProfileCtx(ctx context.Context, br *bitReader, limits Limits) ([]b
 	if err != nil {
 		return nil, err
 	}
-	if encSize == 0 || encSize > maxICCSize+65536 {
+	maxIntU := uint64(int(^uint(0) >> 1))
+	if encSize == 0 || encSize > maxIntU {
 		return nil, formatErr("icc", "encoded ICC size overflow")
 	}
-	if err := checkLimitsMemory(limits, encSize, "encoded ICC stream"); err != nil {
-		return nil, err
-	}
-	ed, err := newEntropyDecoderCtx(ctx, br, 41, limits, encSize)
+	ed, err := newEntropyDecoderCtx(ctx, br, 41)
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +201,6 @@ func decodeICCProfileCtx(ctx context.Context, br *bitReader, limits Limits) ([]b
 			ed.release()
 		}
 	}()
-	edMem := ed.memoryBytes()
 	enc := make([]byte, 0, min(encSize, 65536))
 	var b1, b2 byte
 	checkedPreamble := false
@@ -235,21 +228,12 @@ func decodeICCProfileCtx(ctx context.Context, br *bitReader, limits Limits) ([]b
 		if !checkedPreamble && (len(enc) == 20 || i+1 == encSize) {
 			checkedPreamble = true
 			outSz, n1, perr := readVarint(enc)
-			if perr != nil || outSz == 0 || outSz > maxICCSize || outSz+65536 < encSize {
+			if perr != nil || outSz == 0 || outSz > maxIntU {
 				return nil, formatErr("icc", "invalid ICC preamble size")
 			}
 			cmdSz, n2, perr2 := readVarint(enc[n1:])
 			if perr2 != nil || cmdSz > encSize-uint64(n1+n2) {
 				return nil, formatErr("icc", "invalid ICC command stream size")
-			}
-			peakMem := encSize + outSz
-			if edMem <= math.MaxUint64-peakMem {
-				peakMem += edMem
-			} else {
-				peakMem = math.MaxUint64
-			}
-			if err := checkLimitsMemory(limits, peakMem, "ICC decode buffers"); err != nil {
-				return nil, err
 			}
 			outSize = outSz
 			cmdSize = cmdSz
@@ -263,29 +247,26 @@ func decodeICCProfileCtx(ctx context.Context, br *bitReader, limits Limits) ([]b
 	edReleased = true
 	cmds := enc[preambleEnd : preambleEnd+int(cmdSize)]
 	data := enc[preambleEnd+int(cmdSize):]
-	return unpackICCStreamCtx(ctx, outSize, cmds, data, limits, encSize)
+	return unpackICCStreamCtx(ctx, outSize, cmds, data)
 }
 
 // unpackICCStream 解析已校验的ICC命令流与数据流并重建原始ICC配置文件
 // 入参: outSize64 目标ICC配置文件字节总数, cmds ICC命令流切片, data ICC数据流切片
 // 返回: []byte 重建后的ICC配置文件字节, error 命令非法或数据截断时返回错误
 func unpackICCStream(outSize64 uint64, cmds, data []byte) ([]byte, error) {
-	return unpackICCStreamCtx(context.Background(), outSize64, cmds, data, Limits{MaxMemoryBytes: LimitsUnlimited}, 0)
+	return unpackICCStreamCtx(context.Background(), outSize64, cmds, data)
 }
 
-// unpackICCStreamCtx 在上下文取消与累计内存预算约束下解析ICC命令流与数据流并重建原始ICC配置文件
-// 入参: ctx 用于取消控制的上下文, outSize64 目标ICC配置文件字节总数, cmds ICC命令流切片, data ICC数据流切片, limits 资源上限配置, baseMem 调用方仍同时驻留的编码缓冲字节数
-// 返回: []byte 重建后的ICC配置文件字节, error 取消、超限、命令非法或数据截断时返回错误
-func unpackICCStreamCtx(ctx context.Context, outSize64 uint64, cmds, data []byte, limits Limits, baseMem uint64) ([]byte, error) {
+// unpackICCStreamCtx 在上下文取消控制下解析ICC命令流与数据流并重建原始ICC配置文件
+// 入参: ctx 用于取消控制的上下文, outSize64 目标ICC配置文件字节总数, cmds ICC命令流切片, data ICC数据流切片
+// 返回: []byte 重建后的ICC配置文件字节, error 取消、命令非法或数据截断时返回错误
+func unpackICCStreamCtx(ctx context.Context, outSize64 uint64, cmds, data []byte) ([]byte, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if outSize64 > math.MaxUint64-baseMem {
-		return nil, limitErr("memory", normalizeLimits(limits).MaxMemoryBytes, math.MaxUint64, "ICC unpack buffers")
-	}
-	if err := checkLimitsMemory(limits, baseMem+outSize64, "ICC unpack buffers"); err != nil {
-		return nil, err
+	if outSize64 > uint64(int(^uint(0)>>1)) {
+		return nil, formatErr("icc", "ICC output size overflow")
 	}
 	cmdPos := 0
 	dataPos := 0
@@ -479,12 +460,6 @@ func unpackICCStreamCtx(ctx context.Context, outSize64 uint64, cmds, data []byte
 			buf := data[dataPos : dataPos+int(num)]
 			dataPos += int(num)
 			if width == 2 || width == 4 {
-				if num > math.MaxUint64-(baseMem+outSize64) {
-					return nil, limitErr("memory", normalizeLimits(limits).MaxMemoryBytes, math.MaxUint64, "ICC predict unshuffle buffer")
-				}
-				if err := checkLimitsMemory(limits, baseMem+outSize64+num, "ICC predict unshuffle buffer"); err != nil {
-					return nil, err
-				}
 				unshuf := make([]byte, int(num))
 				iccUnshuffleTo(unshuf, buf, width)
 				buf = unshuf
@@ -581,7 +556,7 @@ func findICCTypeCmd(b []byte) (byte, bool) {
 // 入参: bw 比特流写入器, icc 原始ICC配置文件字节
 // 返回: error 熵编码失败时返回错误
 func encodeICCProfile(bw *bitWriter, icc []byte) error {
-	if len(icc) == 0 || uint64(len(icc)) > maxICCSize {
+	if len(icc) == 0 {
 		return formatErr("icc", "invalid ICC profile size")
 	}
 	outSize := uint64(len(icc))
@@ -597,7 +572,7 @@ func encodeICCProfile(bw *bitWriter, icc []byte) error {
 		usedTagTable := false
 		if len(icc) >= 132 {
 			numTags := uint64(binary.BigEndian.Uint32(icc[128:132]))
-			if numTags <= 10000 && 132+numTags*12 <= uint64(len(icc)) {
+			if numTags <= (uint64(len(icc))-132)/12 {
 				usedTagTable = true
 				cmds = appendVarint(cmds, numTags+1)
 				prevStart := numTags*12 + 128

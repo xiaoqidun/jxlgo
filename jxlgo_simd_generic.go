@@ -370,3 +370,46 @@ func fdctLeeSplitF64SIMD(args *fdctLeeSplitF64Args) {
 func fdctLeeMergeF64SIMD(args *fdctLeeMergeF64Args) {
 	fdctLeeMergeF64Go(args)
 }
+
+// transposeRectF32SIMD 回退至纯Go标量单精度矩形矩阵分块转置实现
+// 入参: args 源指针、目标指针、源行数与源列数参数结构体
+func transposeRectF32SIMD(args *transposeF32Args) {
+	transposeRectF32Go(args)
+}
+
+// fdct2D8x8F32StridedSIMD 回退至纯Go标量带步长单精度8x8二维正向DCT实现
+// 入参: args 源块指针、目标指针、常量表与源行字节步长参数结构体
+func fdct2D8x8F32StridedSIMD(args *fdctColF32Args) {
+	fdct2D8x8F32StridedGo(args)
+}
+
+// fdctCol4F32SIMD 回退至纯Go标量单精度4行逐列正向DCT实现
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol4F32SIMD(args *fdctColF32Args) {
+	fdctCol4F32Go(args)
+}
+
+// fdctCol8F32SIMD 回退至纯Go标量单精度8行逐列正向DCT实现
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol8F32SIMD(args *fdctColF32Args) {
+	fdctCol8F32Go(args)
+}
+
+// fdctCol16F32SIMD 回退至纯Go标量单精度16行逐列正向DCT实现
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol16F32SIMD(args *fdctColF32Args) {
+	fdctCol16F32Go(args)
+}
+
+// fdctCol32F32SIMD 回退至纯Go标量单精度32行逐列正向DCT实现
+// 入参: args 源指针、目标指针、常量表、字节步长与列数参数结构体
+func fdctCol32F32SIMD(args *fdctColF32Args) {
+	fdctCol32F32Go(args)
+}
+
+// quantizeACBlockF32SIMD 回退至纯Go标量单精度交流系数死区量化实现
+// 入参: args 输入输出切片指针、元素数、步长倒数、CfL系数与死区分界阈值参数结构体
+// 返回: int64 位0表示存在快速区非零系数，位1表示存在需慢路径精算的大系数哨兵
+func quantizeACBlockF32SIMD(args *quantACBlockF32Args) int64 {
+	return quantizeACBlockF32Go(args)
+}

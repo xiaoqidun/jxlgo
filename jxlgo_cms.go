@@ -18,7 +18,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"image"
 	"math"
+	"math/bits"
 	"sync/atomic"
 )
 
@@ -39,17 +41,15 @@ const (
 	iccLoadBoth = iccLoadA2B | iccLoadB2A
 )
 
-// iccD50WhiteXYZ、errCMSChunkUnsupported与errICCLUTQuota定义ICC标准D50白点、CMS分块哨兵与单配置CLUT配额错误
+// iccD50WhiteXYZ与errCMSChunkUnsupported定义ICC标准D50白点与CMS分块哨兵错误
 var (
 	iccD50WhiteXYZ         = [3]float64{0.96420288, 1.0, 0.82490540}
 	errCMSChunkUnsupported = errors.New("cms chunk unsupported")
-	errICCLUTQuota         = errors.New("icc clut quota exceeded")
 )
 
 // builtinCMS 实现支持ICC v2/v4四面体CLUT、Matrix-TRC与可选黑点补偿的内置色彩管理系统
 type builtinCMS struct {
-	bpc    bool
-	limits Limits
+	bpc bool
 }
 
 // iccLUTPipeline 表示解析后的单个ICC A2B或B2A多维查找表变换管线
@@ -92,6 +92,13 @@ type iccProfileParsed struct {
 	b2a          [3]*iccLUTPipeline
 }
 
+// displayBandSource 封装单个输入通道的浮点或整数平面视图，供64行分块行带直出零整图拷贝读取
+type displayBandSource struct {
+	fp []float32
+	ip []int32
+	bd BitDepth
+}
+
 // NewBuiltinCMS 创建内置纯Go ICC v2/v4色彩管理系统，支持Matrix-TRC、mft1/mft2与mAB/mBA四面体CLUT及CMYK/Lab转换
 // 返回: ColorManagementSystem 内置色彩管理系统实例
 func NewBuiltinCMS() ColorManagementSystem {
@@ -111,10 +118,11 @@ func parseICCCICPOnly(raw []byte, intent RenderingIntent) *ColorEncoding {
 	if len(raw) < 132 || string(raw[36:40]) != "acsp" || string(raw[16:20]) != "RGB " {
 		return nil
 	}
-	tagCount := int(binary.BigEndian.Uint32(raw[128:132]))
-	if tagCount <= 0 || tagCount > 4096 || 132+tagCount*12 > len(raw) {
+	tagCountU := uint64(binary.BigEndian.Uint32(raw[128:132]))
+	if tagCountU == 0 || tagCountU > (uint64(len(raw))-132)/12 {
 		return nil
 	}
+	tagCount := int(tagCountU)
 	rawLen := uint64(len(raw))
 	for i := range tagCount {
 		base := 132 + i*12
@@ -151,17 +159,17 @@ func iccDestLoadMask(raw []byte) uint8 {
 // 入参: raw 原始ICC配置文件字节切片
 // 返回: *iccProfileParsed 解析后的ICC配置对象，格式非法或缺少有效变换时返回nil
 func parseFullICCProfile(raw []byte) *iccProfileParsed {
-	prof, err := parseICCProfileWithOptions(context.Background(), raw, Limits{}, iccLoadBoth)
+	prof, err := parseICCProfileWithOptions(context.Background(), raw, iccLoadBoth)
 	if err != nil {
 		return nil
 	}
 	return prof
 }
 
-// parseICCProfileWithOptions 在上下文与内存上限约束下按需解析ICC v2/v4配置文件，先校验预留再分配CLUT
-// 入参: ctx 用于取消控制的上下文, raw 原始ICC配置文件字节切片, limits 资源上限配置, loadMask 需加载的A2B或B2A方向掩码
-// 返回: *iccProfileParsed 解析后的ICC配置对象, error 上下文取消或内存超限时返回错误，格式非法返回nil和nil
-func parseICCProfileWithOptions(ctx context.Context, raw []byte, limits Limits, loadMask uint8) (*iccProfileParsed, error) {
+// parseICCProfileWithOptions 在上下文取消控制下按需解析ICC v2/v4配置文件
+// 入参: ctx 用于取消控制的上下文, raw 原始ICC配置文件字节切片, loadMask 需加载的A2B或B2A方向掩码
+// 返回: *iccProfileParsed 解析后的ICC配置对象, error 上下文取消时返回错误，格式非法返回nil和nil
+func parseICCProfileWithOptions(ctx context.Context, raw []byte, loadMask uint8) (*iccProfileParsed, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -184,10 +192,11 @@ func parseICCProfileWithOptions(ctx context.Context, raw []byte, limits Limits, 
 			return nil, nil
 		}
 	}
-	tagCount := int(binary.BigEndian.Uint32(raw[128:132]))
-	if tagCount <= 0 || tagCount > 4096 || 132+tagCount*12 > len(raw) {
+	tagCountU := uint64(binary.BigEndian.Uint32(raw[128:132]))
+	if tagCountU == 0 || tagCountU > (uint64(len(raw))-132)/12 {
 		return nil, nil
 	}
+	tagCount := int(tagCountU)
 	prof := &iccProfileParsed{
 		version:      raw[8],
 		profileClass: profileClass,
@@ -252,40 +261,6 @@ func parseICCProfileWithOptions(ctx context.Context, raw []byte, limits Limits, 
 		isAToB bool
 	}
 	lutCache := make(map[lutKey]*iccLUTPipeline, 6)
-	var totalCLUTSamples uint64
-	var usedMem uint64
-	const maxProfileCLUTSamples uint64 = 1 << 24
-	limits = normalizeLimits(limits)
-	maxIntU := uint64(int(^uint(0) >> 1))
-	reserveLUT := func(samples, extraBytes uint64) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var clutBytes uint64
-		if samples > 0 {
-			if samples > maxIntU/8-1 {
-				return limitErr("memory", limits.MaxMemoryBytes, math.MaxUint64, "ICC CLUT memory")
-			}
-			clutBytes = (samples + 1) * 8
-		}
-		if extraBytes > math.MaxUint64-clutBytes {
-			return limitErr("memory", limits.MaxMemoryBytes, math.MaxUint64, "ICC LUT memory")
-		}
-		addBytes := clutBytes + extraBytes
-		if addBytes > math.MaxUint64-usedMem {
-			return limitErr("memory", limits.MaxMemoryBytes, math.MaxUint64, "ICC LUT memory")
-		}
-		nextMem := usedMem + addBytes
-		if err := checkLimitsMemory(limits, nextMem, "ICC LUT table"); err != nil {
-			return err
-		}
-		if samples > maxProfileCLUTSamples || totalCLUTSamples > maxProfileCLUTSamples-samples {
-			return errICCLUTQuota
-		}
-		totalCLUTSamples += samples
-		usedMem = nextMem
-		return nil
-	}
 	loadLUT := func(sig string, isAToB bool) (*iccLUTPipeline, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -299,11 +274,8 @@ func parseICCProfileWithOptions(ctx context.Context, raw []byte, limits Limits, 
 		if cached, hit := lutCache[key]; hit {
 			return cached, nil
 		}
-		p, err := parseICCLUTTag(ctx, d, pcs, cs, isAToB, reserveLUT)
+		p, err := parseICCLUTTag(ctx, d, pcs, cs, isAToB)
 		if err != nil {
-			if errors.Is(err, errICCLUTQuota) {
-				return nil, nil
-			}
 			return nil, err
 		}
 		lutCache[key] = p
@@ -403,31 +375,31 @@ func parseICCMatrixTRCBasic(tags map[string][]byte, cs string, pcs uint8) (*iccM
 }
 
 // parseICCLUTTag 解析ICC mft1、mft2、mAB或mBA查找表标签构造通用CLUT管线
-// 入参: ctx 用于取消控制的上下文, data 标签完整字节载荷, pcs 连接空间编码, inputSpace 设备色彩空间签名, isAToB 是否为设备到PCS方向, reserve 分配前预算预留回调
-// 返回: *iccLUTPipeline 解析后的查找表管线, error 上下文取消或配额超限时返回错误
-func parseICCLUTTag(ctx context.Context, data []byte, pcs uint8, inputSpace string, isAToB bool, reserve func(samples, extraBytes uint64) error) (*iccLUTPipeline, error) {
+// 入参: ctx 用于取消控制的上下文, data 标签完整字节载荷, pcs 连接空间编码, inputSpace 设备色彩空间签名, isAToB 是否为设备到PCS方向
+// 返回: *iccLUTPipeline 解析后的查找表管线, error 上下文取消时返回错误
+func parseICCLUTTag(ctx context.Context, data []byte, pcs uint8, inputSpace string, isAToB bool) (*iccLUTPipeline, error) {
 	if len(data) < 32 {
 		return nil, nil
 	}
 	sig := string(data[:4])
 	switch sig {
 	case "mft1":
-		return parseICCMft(ctx, data, false, pcs, inputSpace, isAToB, reserve)
+		return parseICCMft(ctx, data, false, pcs, inputSpace, isAToB)
 	case "mft2":
-		return parseICCMft(ctx, data, true, pcs, inputSpace, isAToB, reserve)
+		return parseICCMft(ctx, data, true, pcs, inputSpace, isAToB)
 	case "mAB ":
-		return parseICCMAB(ctx, data, true, pcs, reserve)
+		return parseICCMAB(ctx, data, true, pcs)
 	case "mBA ":
-		return parseICCMAB(ctx, data, false, pcs, reserve)
+		return parseICCMAB(ctx, data, false, pcs)
 	default:
 		return nil, nil
 	}
 }
 
-// parseICCMft 解析ICC v2 mft1（8位）或mft2（16位）查找表标签，先校验尺寸并向预算预留后再分配
-// 入参: ctx 用于取消控制的上下文, data 标签完整字节载荷, is16 是否为16位mft2格式, pcs 连接空间编码, inputSpace 设备色彩空间签名, isAToB 是否为A2B方向, reserve 分配前预算预留回调
-// 返回: *iccLUTPipeline 解析后的查找表管线, error 上下文取消或配额超限时返回错误
-func parseICCMft(ctx context.Context, data []byte, is16 bool, pcs uint8, inputSpace string, isAToB bool, reserve func(samples, extraBytes uint64) error) (*iccLUTPipeline, error) {
+// parseICCMft 解析ICC v2 mft1（8位）或mft2（16位）查找表标签
+// 入参: ctx 用于取消控制的上下文, data 标签完整字节载荷, is16 是否为16位mft2格式, pcs 连接空间编码, inputSpace 设备色彩空间签名, isAToB 是否为A2B方向
+// 返回: *iccLUTPipeline 解析后的查找表管线, error 上下文取消时返回错误
+func parseICCMft(ctx context.Context, data []byte, is16 bool, pcs uint8, inputSpace string, isAToB bool) (*iccLUTPipeline, error) {
 	if len(data) < 52 {
 		return nil, nil
 	}
@@ -447,35 +419,32 @@ func parseICCMft(ctx context.Context, data []byte, is16 bool, pcs uint8, inputSp
 	if is16 {
 		inEnt = int(binary.BigEndian.Uint16(data[48:50]))
 		outEnt = int(binary.BigEndian.Uint16(data[50:52]))
-		if inEnt < 2 || inEnt > 4096 || outEnt < 2 || outEnt > 4096 {
+		if inEnt < 2 || outEnt < 2 {
 			return nil, nil
 		}
 		off = 52
 	}
+	maxIntU := uint64(int(^uint(0) >> 1))
 	clutNodes := uint64(1)
 	for range inCh {
-		clutNodes *= uint64(gridPts)
-		if clutNodes > 1<<24 {
+		hi, prod := bits.Mul64(clutNodes, uint64(gridPts))
+		if hi != 0 || prod > maxIntU {
 			return nil, nil
 		}
+		clutNodes = prod
 	}
-	clutSamples := clutNodes * uint64(outCh)
-	if clutSamples > 1<<24 {
+	hiS, clutSamples := bits.Mul64(clutNodes, uint64(outCh))
+	if hiS != 0 || clutSamples >= maxIntU {
 		return nil, nil
 	}
-	elemBytes := 1
+	elemBytes := uint64(1)
 	if is16 {
 		elemBytes = 2
 	}
-	need := uint64(off) + uint64(inCh*inEnt+outCh*outEnt)*uint64(elemBytes) + clutSamples*uint64(elemBytes)
-	if need > uint64(len(data)) {
+	hiC, clutBytes := bits.Mul64(clutSamples, elemBytes)
+	curveBytes := uint64(inCh*inEnt+outCh*outEnt) * elemBytes
+	if hiC != 0 || clutBytes > uint64(len(data)) || curveBytes > uint64(len(data))-clutBytes || uint64(off) > uint64(len(data))-clutBytes-curveBytes {
 		return nil, nil
-	}
-	extraBytes := uint64(inCh*inEnt+outCh*outEnt) * 8
-	if reserve != nil {
-		if err := reserve(clutSamples, extraBytes); err != nil {
-			return nil, err
-		}
 	}
 	inCurves := make([]iccCurve, inCh)
 	for c := range inCh {
@@ -543,10 +512,10 @@ func parseICCMft(ctx context.Context, data []byte, is16 bool, pcs uint8, inputSp
 	}, nil
 }
 
-// parseICCMAB 解析ICC v4 lutAToBType（mAB）或lutBToAType（mBA）查找表标签，先校验尺寸并向预算预留后再分配
-// 入参: ctx 用于取消控制的上下文, data 标签完整字节载荷, isAToB 为真时按mAB解析否则按mBA解析, pcs 连接空间编码, reserve 分配前预算预留回调
-// 返回: *iccLUTPipeline 解析后的查找表管线, error 上下文取消或配额超限时返回错误
-func parseICCMAB(ctx context.Context, data []byte, isAToB bool, pcs uint8, reserve func(samples, extraBytes uint64) error) (*iccLUTPipeline, error) {
+// parseICCMAB 解析ICC v4 lutAToBType（mAB）或lutBToAType（mBA）查找表标签
+// 入参: ctx 用于取消控制的上下文, data 标签完整字节载荷, isAToB 为真时按mAB解析否则按mBA解析, pcs 连接空间编码
+// 返回: *iccLUTPipeline 解析后的查找表管线, error 上下文取消时返回错误
+func parseICCMAB(ctx context.Context, data []byte, isAToB bool, pcs uint8) (*iccLUTPipeline, error) {
 	inCh := int(data[8])
 	outCh := int(data[9])
 	if inCh < 1 || inCh > 4 || outCh < 1 || outCh > 4 {
@@ -579,6 +548,7 @@ func parseICCMAB(ctx context.Context, data []byte, isAToB bool, pcs uint8, reser
 		if clutPrec != 1 && clutPrec != 2 {
 			return nil, nil
 		}
+		maxIntU := uint64(int(^uint(0) >> 1))
 		nodes := uint64(1)
 		for d := range inCh {
 			g := int(data[oc+d])
@@ -586,23 +556,24 @@ func parseICCMAB(ctx context.Context, data []byte, isAToB bool, pcs uint8, reser
 				return nil, nil
 			}
 			grid[d] = g
-			nodes *= uint64(g)
-			if nodes > 1<<24 {
+			hi, prod := bits.Mul64(nodes, uint64(g))
+			if hi != 0 || prod > maxIntU {
 				return nil, nil
 			}
+			nodes = prod
 		}
-		clutSamples = nodes * uint64(outCh)
-		if clutSamples > 1<<24 || dataLen-(offCLUT+20) < clutSamples*uint64(clutPrec) {
+		hiS, cs := bits.Mul64(nodes, uint64(outCh))
+		if hiS != 0 || cs >= maxIntU {
+			return nil, nil
+		}
+		clutSamples = cs
+		hiB, needBytes := bits.Mul64(clutSamples, uint64(clutPrec))
+		if hiB != 0 || dataLen-(offCLUT+20) < needBytes {
 			return nil, nil
 		}
 	}
 	if offMat != 0 && (offMat < 32 || offMat > dataLen || dataLen-offMat < 48) {
 		return nil, nil
-	}
-	if reserve != nil {
-		if err := reserve(clutSamples, 0); err != nil {
-			return nil, err
-		}
 	}
 	parseCurves := func(off uint64, count int) ([]iccCurve, bool, error) {
 		if off == 0 {
@@ -623,11 +594,6 @@ func parseICCMAB(ctx context.Context, data []byte, isAToB bool, pcs uint8, reser
 			c, step, ok := parseICCCurveSubtag(data[int(pos):])
 			if !ok {
 				return nil, false, nil
-			}
-			if len(c.lut) > 0 && reserve != nil {
-				if err := reserve(0, uint64(len(c.lut))*8); err != nil {
-					return nil, false, err
-				}
 			}
 			cs[i] = c
 			pos += (uint64(step) + 3) &^ 3
@@ -781,6 +747,20 @@ func applyICCCurveToLinearF64(c *iccCurve, vals []float64, clampIn bool) {
 	}
 }
 
+// isSRGBParametricCurve 判断ICC参数曲线是否与标准sRGB传递函数等价（误差在1e-4以内）
+// 入参: c ICC曲线指针
+// 返回: bool 是否匹配标准sRGB传递函数
+func isSRGBParametricCurve(c *iccCurve) bool {
+	if c == nil || c.kind != 3 || c.funcType != 3 {
+		return false
+	}
+	return math.Abs(c.params[0]-2.4) < 1e-4 &&
+		math.Abs(c.params[1]-1.0/1.055) < 1e-4 &&
+		math.Abs(c.params[2]-0.055/1.055) < 1e-4 &&
+		math.Abs(c.params[3]-1.0/12.92) < 1e-4 &&
+		math.Abs(c.params[4]-0.04045) < 1e-4
+}
+
 // applyICCCurveToLinearF32ToF64 批量将单精度输入切片经ICC电光曲线写入双精度输出切片
 // 入参: c ICC曲线指针, src 单精度源切片, dst 双精度目标切片
 func applyICCCurveToLinearF32ToF64(c *iccCurve, src []float32, dst []float64) {
@@ -794,6 +774,19 @@ func applyICCCurveToLinearF32ToF64(c *iccCurve, src []float32, dst []float64) {
 	case 0:
 		for i := range n {
 			dst[i] = float64(src[i])
+		}
+	case 1:
+		g := c.gamma
+		tab := getFastLogExpTable()
+		for i := range n {
+			x := float64(src[i])
+			if x > 0 {
+				dst[i] = fastExp2F64(g*fastLog2PosF64(x, tab), tab)
+			} else if x < 0 {
+				dst[i] = -fastExp2F64(g*fastLog2PosF64(-x, tab), tab)
+			} else {
+				dst[i] = 0
+			}
 		}
 	case 2:
 		lut := c.lut
@@ -815,6 +808,72 @@ func applyICCCurveToLinearF32ToF64(c *iccCurve, src []float32, dst []float64) {
 			idx := min(int(pos), maxIdx)
 			frac := pos - float64(idx)
 			dst[i] = lut[idx]*(1.0-frac) + lut[idx+1]*frac
+		}
+	case 3:
+		g, a, b, cc, d, e, f := c.params[0], c.params[1], c.params[2], c.params[3], c.params[4], c.params[5], c.params[6]
+		tab := getFastLogExpTable()
+		switch c.funcType {
+		case 0:
+			for i := range n {
+				x := float64(src[i])
+				if x > 0 {
+					dst[i] = fastExp2F64(g*fastLog2PosF64(x, tab), tab)
+				} else if x < 0 {
+					dst[i] = -fastExp2F64(g*fastLog2PosF64(-x, tab), tab)
+				} else {
+					dst[i] = 0
+				}
+			}
+		case 1:
+			for i := range n {
+				v := a*float64(src[i]) + b
+				if v > 0 {
+					dst[i] = fastExp2F64(g*fastLog2PosF64(v, tab), tab)
+				} else {
+					dst[i] = 0
+				}
+			}
+		case 2:
+			for i := range n {
+				v := a*float64(src[i]) + b
+				if v > 0 {
+					dst[i] = fastExp2F64(g*fastLog2PosF64(v, tab), tab) + cc
+				} else {
+					dst[i] = cc
+				}
+			}
+		case 3:
+			for i := range n {
+				x := float64(src[i])
+				if x >= d {
+					v := a*x + b
+					if v > 0 {
+						dst[i] = fastExp2F64(g*fastLog2PosF64(v, tab), tab)
+					} else {
+						dst[i] = 0
+					}
+				} else {
+					dst[i] = cc * x
+				}
+			}
+		case 4:
+			for i := range n {
+				x := float64(src[i])
+				if x >= d {
+					v := a*x + b
+					if v > 0 {
+						dst[i] = fastExp2F64(g*fastLog2PosF64(v, tab), tab) + e
+					} else {
+						dst[i] = e
+					}
+				} else {
+					dst[i] = cc*x + f
+				}
+			}
+		default:
+			for i := range n {
+				dst[i] = c.toLinear(float64(src[i]))
+			}
 		}
 	default:
 		for i := range n {
@@ -1287,7 +1346,7 @@ func (b builtinCMS) Transform(ctx context.Context, req CMSTransformRequest) ([][
 	var srcProf *iccProfileParsed
 	if len(req.SrcICC) > 0 {
 		var err error
-		srcProf, err = parseICCProfileWithOptions(ctx, req.SrcICC, b.limits, iccLoadA2B)
+		srcProf, err = parseICCProfileWithOptions(ctx, req.SrcICC, iccLoadA2B)
 		if err != nil {
 			return nil, err
 		}
@@ -1298,7 +1357,7 @@ func (b builtinCMS) Transform(ctx context.Context, req CMSTransformRequest) ([][
 	var dstProf *iccProfileParsed
 	if len(req.DstICC) > 0 {
 		var err error
-		dstProf, err = parseICCProfileWithOptions(ctx, req.DstICC, b.limits, iccDestLoadMask(req.DstICC))
+		dstProf, err = parseICCProfileWithOptions(ctx, req.DstICC, iccDestLoadMask(req.DstICC))
 		if err != nil {
 			return nil, err
 		}
@@ -1327,7 +1386,7 @@ func (b builtinCMS) transformWithContext(srcCE ColorEncoding, srcICC []byte, dst
 	var srcProf *iccProfileParsed
 	if len(srcICC) > 0 {
 		var err error
-		srcProf, err = parseICCProfileWithOptions(context.Background(), srcICC, b.limits, iccLoadA2B)
+		srcProf, err = parseICCProfileWithOptions(context.Background(), srcICC, iccLoadA2B)
 		if err != nil || srcProf == nil {
 			return nil, false
 		}
@@ -1335,7 +1394,7 @@ func (b builtinCMS) transformWithContext(srcCE ColorEncoding, srcICC []byte, dst
 	var dstProf *iccProfileParsed
 	if len(dstICC) > 0 {
 		var err error
-		dstProf, err = parseICCProfileWithOptions(context.Background(), dstICC, b.limits, iccDestLoadMask(dstICC))
+		dstProf, err = parseICCProfileWithOptions(context.Background(), dstICC, iccDestLoadMask(dstICC))
 		if err != nil || dstProf == nil {
 			return nil, false
 		}
@@ -2566,4 +2625,1034 @@ func (p *iccProfileParsed) applyAbsIntentDst(intent RenderingIntent, xyzX, xyzY,
 		xyzY[i] *= sy
 		xyzZ[i] *= sz
 	}
+}
+
+// readChunk 将[p0,p0+cnt)区间的源通道像素读取到dst单精度缓冲（浮点直接拷贝、整数按位深即时转换）
+// 入参: dst 目标单精度缓冲切片, p0 起始像素索引, cnt 像素数量
+func (s displayBandSource) readChunk(dst []float32, p0, cnt int) {
+	if s.fp != nil {
+		copy(dst[:cnt], s.fp[p0:p0+cnt])
+		return
+	}
+	convertModularIntRangeToFloat(dst[:cnt], s.ip[p0:p0+cnt], s.bd)
+}
+
+// allocDisplayTargetImage 按目标色彩空间、色深与Alpha关联状态分配最终标准库image.Image及其像素切片
+// 入参: w 图像宽度, h 图像高度, dstGray 目标是否为灰度空间, highDepth 是否输出16位高色深, outPremul 是否输出预乘Alpha, hasAlpha 是否含Alpha通道
+// 返回: image.Image 目标标准库图像, []byte 像素字节切片, int 每像素字节数
+func allocDisplayTargetImage(w, h int, dstGray, highDepth, outPremul, hasAlpha bool) (image.Image, []byte, int) {
+	rect := image.Rect(0, 0, w, h)
+	if dstGray && !hasAlpha {
+		if highDepth {
+			gi := image.NewGray16(rect)
+			return gi, gi.Pix, 2
+		}
+		gi := image.NewGray(rect)
+		return gi, gi.Pix, 1
+	}
+	if highDepth {
+		if outPremul && hasAlpha {
+			ri := image.NewRGBA64(rect)
+			return ri, ri.Pix, 8
+		}
+		ni := image.NewNRGBA64(rect)
+		return ni, ni.Pix, 8
+	}
+	if outPremul && hasAlpha {
+		ri := image.NewRGBA(rect)
+		return ri, ri.Pix, 4
+	}
+	ni := image.NewNRGBA(rect)
+	return ni, ni.Pix, 4
+}
+
+// packDisplayBandChunk 在单个条带子块内执行可选重预乘并通过SIMD将单精度结果直接打包写入目标像素缓冲
+// 入参: outR 红色或灰度输出缓冲, outG 绿色输出缓冲（灰度时可为nil）, outB 蓝色输出缓冲（灰度时可为nil）, aSub 可选Alpha子块切片, dstPix 目标像素字节区间, cnt 像素数, dstGray 目标是否为灰度, highDepth 是否16位输出, outPremul 是否输出预乘Alpha
+func packDisplayBandChunk(outR, outG, outB, aSub []float32, dstPix []byte, cnt int, dstGray, highDepth, outPremul bool) {
+	if cnt <= 0 {
+		return
+	}
+	var aPtr *float32
+	if aSub != nil {
+		aPtr = &aSub[0]
+	}
+	if dstGray {
+		if outPremul && aSub != nil {
+			for i := range cnt {
+				outR[i] *= aSub[i]
+			}
+		}
+		if aSub == nil {
+			if highDepth {
+				for i := range cnt {
+					v := floatToUint16(outR[i])
+					dstPix[i*2] = byte(v >> 8)
+					dstPix[i*2+1] = byte(v)
+				}
+				return
+			}
+			pa := packFloat32RowArgs{r: &outR[0], dst: &dstPix[0], n: int64(cnt)}
+			packFloat32ToGray8SIMD(&pa)
+			return
+		}
+		if highDepth {
+			var pm int64
+			if outPremul {
+				pm = 1
+			}
+			pa := packFloat32RowArgs{r: &outR[0], g: &outR[0], b: &outR[0], a: aPtr, dst: &dstPix[0], n: int64(cnt), premul: pm}
+			packFloat32ToNRGBA64SIMD(&pa)
+			return
+		}
+		if outPremul {
+			pa := packFloat32RowArgs{r: &outR[0], g: &outR[0], b: &outR[0], a: aPtr, dst: &dstPix[0], n: int64(cnt), premul: 1}
+			packFloat32ToRGBA8SIMD(&pa)
+			return
+		}
+		pa := packFloat32RowArgs{r: &outR[0], g: &outR[0], b: &outR[0], a: aPtr, dst: &dstPix[0], n: int64(cnt)}
+		packFloat32ToNRGBA8SIMD(&pa)
+		return
+	}
+	if outPremul && aSub != nil {
+		for i := range cnt {
+			a := aSub[i]
+			outR[i] *= a
+			outG[i] *= a
+			outB[i] *= a
+		}
+	}
+	if highDepth {
+		var pm int64
+		if outPremul && aPtr != nil {
+			pm = 1
+		}
+		pa := packFloat32RowArgs{r: &outR[0], g: &outG[0], b: &outB[0], a: aPtr, dst: &dstPix[0], n: int64(cnt), premul: pm}
+		packFloat32ToNRGBA64SIMD(&pa)
+		return
+	}
+	if outPremul && aPtr != nil {
+		pa := packFloat32RowArgs{r: &outR[0], g: &outG[0], b: &outB[0], a: aPtr, dst: &dstPix[0], n: int64(cnt), premul: 1}
+		packFloat32ToRGBA8SIMD(&pa)
+		return
+	}
+	pa := packFloat32RowArgs{r: &outR[0], g: &outG[0], b: &outB[0], a: aPtr, dst: &dstPix[0], n: int64(cnt)}
+	packFloat32ToNRGBA8SIMD(&pa)
+}
+
+// displayBanded 按64行分块行带并发执行内置CMS色彩转换并直接SIMD打包输出至image.Image，消除整图中间浮点平面分配
+// 入参: ctx 用于取消控制的上下文, w 图像宽度, h 图像高度, srcs 源色彩通道视图切片（CMYK含4通道）, numColor 源主色通道数, hasAlpha 是否含Alpha通道, aSrc Alpha通道视图, unpremulBefore 变换前是否需解预乘, outPremul 输出是否需预乘, highDepth 是否16位输出, srcCE 源色彩编码, srcProf 已解析源ICC配置, dstCE 目标色彩编码, dstProf 已解析目标ICC配置, srcNits 源峰值亮度, dstNits 目标峰值亮度, oim XYB Opsin逆矩阵
+// 返回: image.Image 渲染后的标准库图像, bool 是否成功执行行带直出, error 取消错误
+func (b builtinCMS) displayBanded(
+	ctx context.Context,
+	w, h int,
+	srcs []displayBandSource,
+	numColor int,
+	hasAlpha bool,
+	aSrc displayBandSource,
+	unpremulBefore, outPremul, highDepth bool,
+	srcCE ColorEncoding,
+	srcProf *iccProfileParsed,
+	dstCE ColorEncoding,
+	dstProf *iccProfileParsed,
+	srcNits, dstNits float32,
+	oim OpsinInverseMatrix,
+) (image.Image, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	n := w * h
+	if n <= 0 || (numColor != 1 && numColor != 3 && numColor != 4) || len(srcs) < numColor {
+		return nil, false, nil
+	}
+	isCMYKInput := (srcProf != nil && srcProf.colorSpace == "CMYK") || (srcProf == nil && dstProf != nil && dstProf.isDeviceLink && dstProf.colorSpace == "CMYK")
+	if isCMYKInput {
+		if (numColor != 3 && numColor != 4) || len(srcs) < 4 {
+			return nil, false, nil
+		}
+	} else if numColor == 4 {
+		return nil, false, nil
+	}
+	resolveDefaultNits := func(prof *iccProfileParsed, ce ColorEncoding) float32 {
+		if prof != nil && prof.hasCICP {
+			switch prof.cicpCE.TransferFunction {
+			case TransferHLG:
+				return 1000.0
+			case TransferPQ:
+				return 10000.0
+			}
+			return 255.0
+		}
+		if isHDRTransfer(ce) {
+			if ce.TransferFunction == TransferPQ {
+				return 10000.0
+			}
+			return 1000.0
+		}
+		return 255.0
+	}
+	if srcNits <= 0 {
+		srcNits = resolveDefaultNits(srcProf, srcCE)
+	}
+	if dstNits <= 0 {
+		dstNits = resolveDefaultNits(dstProf, dstCE)
+	}
+	intent := dstCE.RenderingIntent
+	if dstProf != nil && dstCE == (ColorEncoding{}) {
+		intent = dstProf.intent
+	}
+	const (
+		bandRows = 64
+		chunkPix = 4096
+	)
+	numBands := (h + bandRows - 1) / bandRows
+	nw := resolveWorkers(0, numBands)
+	var linkProf *iccProfileParsed
+	if srcProf != nil && srcProf.isDeviceLink {
+		if dstProf != nil {
+			return nil, false, nil
+		}
+		linkProf = srcProf
+	} else if dstProf != nil && dstProf.isDeviceLink {
+		if srcProf != nil {
+			if srcProf.colorSpace != dstProf.colorSpace {
+				return nil, false, nil
+			}
+		} else {
+			switch dstProf.colorSpace {
+			case "CMYK":
+				if len(srcs) < 4 {
+					return nil, false, nil
+				}
+			case "GRAY":
+				if srcCE.ColorSpace != ColorSpaceGray && numColor != 1 {
+					return nil, false, nil
+				}
+			case "RGB ":
+				if srcCE.ColorSpace == ColorSpaceGray {
+					return nil, false, nil
+				}
+			default:
+				return nil, false, nil
+			}
+		}
+		linkProf = dstProf
+	}
+	if linkProf != nil {
+		lut := pickICCLUT(linkProf.a2b, intent)
+		if lut == nil || (lut.outCh != 1 && lut.outCh != 3) {
+			return nil, false, nil
+		}
+		switch linkProf.colorSpace {
+		case "CMYK":
+			if len(srcs) < 4 || lut.inCh != 4 {
+				return nil, false, nil
+			}
+		case "GRAY":
+			if lut.inCh != 1 || numColor != 1 {
+				return nil, false, nil
+			}
+		case "RGB ":
+			if lut.inCh != 3 || (numColor != 1 && numColor != 3) {
+				return nil, false, nil
+			}
+		default:
+			return nil, false, nil
+		}
+		switch linkProf.dstSpace {
+		case "GRAY":
+			if lut.outCh != 1 {
+				return nil, false, nil
+			}
+		case "RGB ":
+			if lut.outCh != 3 {
+				return nil, false, nil
+			}
+		default:
+			return nil, false, nil
+		}
+		checkDstCE := dstProf == nil || (dstCE != (ColorEncoding{}) && !dstCE.WantICC)
+		if checkDstCE && linkProf.dstSpace == "GRAY" && dstCE.ColorSpace != ColorSpaceGray {
+			return nil, false, nil
+		}
+		if checkDstCE && linkProf.dstSpace == "RGB " && dstCE.ColorSpace == ColorSpaceGray {
+			return nil, false, nil
+		}
+		dstGray := lut.outCh == 1
+		img, pix, bpp := allocDisplayTargetImage(w, h, dstGray, highDepth, outPremul, hasAlpha)
+		canBatch := lut.canEvalBatch()
+		inChCount := lut.inCh
+		runBand := func(y0, y1 int, inF [4][]float32, outF [3][]float32, aBuf []float32, inD, outD *[4][]float64) {
+			pStart := y0 * w
+			pEnd := y1 * w
+			for p0 := pStart; p0 < pEnd; p0 += chunkPix {
+				cnt := min(chunkPix, pEnd-p0)
+				var aSub []float32
+				if hasAlpha {
+					if aSrc.fp != nil {
+						aSub = aSrc.fp[p0 : p0+cnt]
+					} else {
+						aSrc.readChunk(aBuf, p0, cnt)
+						aSub = aBuf[:cnt]
+					}
+				}
+				for c := range inChCount {
+					sc := min(c, numColor-1)
+					if linkProf.colorSpace == "CMYK" {
+						sc = c
+					}
+					srcs[sc].readChunk(inF[c], p0, cnt)
+					if unpremulBefore && aSub != nil {
+						s := inF[c][:cnt]
+						for i := range cnt {
+							if a := aSub[i]; a > 1e-6 {
+								s[i] /= a
+							} else {
+								s[i] = 0
+							}
+						}
+					}
+				}
+				if canBatch {
+					if linkProf.colorSpace == "CMYK" {
+						for c := range 4 {
+							src := inF[c][:cnt]
+							dst := inD[c][:cnt]
+							for i := range cnt {
+								dst[i] = 1.0 - clamp01(float64(src[i]))
+							}
+						}
+					} else {
+						for c := range inChCount {
+							src := inF[c][:cnt]
+							dst := inD[c][:cnt]
+							for i := range cnt {
+								dst[i] = clamp01(float64(src[i]))
+							}
+						}
+					}
+					lut.evalBatch(*inD, *outD, cnt)
+					for c := range lut.outCh {
+						src := outD[c][:cnt]
+						dst := outF[c][:cnt]
+						for i := range cnt {
+							dst[i] = float32(src[i])
+						}
+					}
+				} else {
+					for i := range cnt {
+						var in [4]float64
+						if linkProf.colorSpace == "CMYK" {
+							for c := range 4 {
+								in[c] = 1.0 - clamp01(float64(inF[c][i]))
+							}
+						} else {
+							for c := range inChCount {
+								in[c] = clamp01(float64(inF[c][i]))
+							}
+						}
+						res := lut.eval(in)
+						for c := range lut.outCh {
+							outF[c][i] = float32(res[c])
+						}
+					}
+				}
+				packDisplayBandChunk(outF[0], outF[1], outF[2], aSub, pix[p0*bpp:(p0+cnt)*bpp], cnt, dstGray, highDepth, outPremul)
+			}
+		}
+		var next atomic.Int64
+		err := runWorkers(ctx, nw, nw, func(runCtx context.Context, _ int) error {
+			fSlab := make([]float32, chunkPix*8)
+			inF := [4][]float32{fSlab[:chunkPix], fSlab[chunkPix : chunkPix*2], fSlab[chunkPix*2 : chunkPix*3], fSlab[chunkPix*3 : chunkPix*4]}
+			outF := [3][]float32{fSlab[chunkPix*4 : chunkPix*5], fSlab[chunkPix*5 : chunkPix*6], fSlab[chunkPix*6 : chunkPix*7]}
+			aBuf := fSlab[chunkPix*7 : chunkPix*8]
+			var inD, outD [4][]float64
+			if canBatch {
+				dSlab := make([]float64, chunkPix*8)
+				for c := range 4 {
+					inD[c] = dSlab[c*chunkPix : (c+1)*chunkPix]
+					outD[c] = dSlab[(c+4)*chunkPix : (c+5)*chunkPix]
+				}
+			}
+			for {
+				if err := runCtx.Err(); err != nil {
+					return err
+				}
+				bi := int(next.Add(1) - 1)
+				if bi >= numBands {
+					return nil
+				}
+				y0 := bi * bandRows
+				runBand(y0, min(y0+bandRows, h), inF, outF, aBuf, &inD, &outD)
+			}
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		return img, true, nil
+	}
+	isAbsNits := func(prof *iccProfileParsed, ce ColorEncoding) bool {
+		if prof != nil && prof.hasCICP {
+			return isHDRTransfer(prof.cicpCE)
+		}
+		return isHDRTransfer(ce) || (!ce.WantICC && ce.ColorSpace == ColorSpaceXYB)
+	}
+	scaleNits := 1.0
+	if srcNits != dstNits && (isAbsNits(srcProf, srcCE) || isAbsNits(dstProf, dstCE)) {
+		scaleNits = float64(srcNits) / float64(dstNits)
+	}
+	useBPC := b.bpc && intent != IntentAbsolute && (srcProf != nil || dstProf != nil)
+	srcBP := 0.0
+	dstBP := 0.0
+	if useBPC {
+		if srcProf != nil {
+			srcBP = srcProf.blackPointYForDir(intent, false)
+		}
+		if dstProf != nil {
+			dstBP = dstProf.blackPointYForDir(intent, true)
+		}
+	}
+	inChCount := numColor
+	if isCMYKInput && inChCount < 4 {
+		inChCount = 4
+	}
+	needTmp := srcProf == nil || srcProf.hasCICP
+	needCLUTWork := (srcProf != nil && pickICCLUT(srcProf.a2b, intent) != nil) || (dstProf != nil && pickICCLUT(dstProf.b2a, intent) != nil)
+	var srcMatCache *mat3
+	var dstMatCache *mat3
+	probeCnt := min(n, 64)
+	probeF := make([]float32, probeCnt*(inChCount+3))
+	probeIn := make([][]float32, inChCount)
+	for c := range inChCount {
+		probeIn[c] = probeF[c*probeCnt : (c+1)*probeCnt]
+		srcs[c].readChunk(probeIn[c], 0, probeCnt)
+	}
+	var probeTmp [3][]float32
+	if needTmp {
+		for c := range 3 {
+			probeTmp[c] = probeF[(inChCount+c)*probeCnt : (inChCount+c+1)*probeCnt]
+		}
+	}
+	probeXYZ := make([]float64, probeCnt*3)
+	px0, py0, pz0 := probeXYZ[:probeCnt], probeXYZ[probeCnt:probeCnt*2], probeXYZ[probeCnt*2:probeCnt*3]
+	if srcProf != nil {
+		if !srcProf.toXYZD50WithNitsBuf(probeIn, numColor, intent, srcNits, px0, py0, pz0, &probeTmp, &srcMatCache, nil) {
+			return nil, false, nil
+		}
+	} else {
+		if !enumPlanesToXYZD50Buf(srcCE, probeIn, numColor, intent, srcNits, oim, px0, py0, pz0, &probeTmp, &srcMatCache) {
+			return nil, false, nil
+		}
+	}
+	var probeOut [][]float32
+	var ok bool
+	if dstProf != nil {
+		probeOut, ok = dstProf.fromXYZD50WithNitsBuf(px0, py0, pz0, intent, dstNits, nil, &dstMatCache, nil)
+	} else {
+		probeOut, ok = enumPlanesFromXYZD50Buf(dstCE, intent, dstNits, oim, px0, py0, pz0, nil, &dstMatCache)
+	}
+	if !ok || (len(probeOut) != 1 && len(probeOut) != 3) {
+		return nil, false, nil
+	}
+	outCh := len(probeOut)
+	dstGray := outCh == 1
+	img, pix, bpp := allocDisplayTargetImage(w, h, dstGray, highDepth, outPremul, hasAlpha)
+	allocWorker := func() ([]float64, []float64, []float64, [3][]float32, *[8][]float64, [][]float32, [][]float32, []float32) {
+		xyzSlab := make([]float64, chunkPix*3)
+		var tb [3][]float32
+		if needTmp {
+			tSlab := make([]float32, chunkPix*3)
+			tb[0], tb[1], tb[2] = tSlab[:chunkPix], tSlab[chunkPix:chunkPix*2], tSlab[chunkPix*2:chunkPix*3]
+		}
+		var cw *[8][]float64
+		if needCLUTWork {
+			cSlab := make([]float64, chunkPix*8)
+			var cwArr [8][]float64
+			for c := range 8 {
+				cwArr[c] = cSlab[c*chunkPix : (c+1)*chunkPix]
+			}
+			cw = &cwArr
+		}
+		ioSlab := make([]float32, chunkPix*(inChCount+outCh+1))
+		wIn := make([][]float32, inChCount)
+		for c := range inChCount {
+			wIn[c] = ioSlab[c*chunkPix : (c+1)*chunkPix]
+		}
+		wOut := make([][]float32, outCh)
+		for c := range outCh {
+			wOut[c] = ioSlab[(inChCount+c)*chunkPix : (inChCount+c+1)*chunkPix]
+		}
+		aBuf := ioSlab[(inChCount+outCh)*chunkPix:]
+		return xyzSlab[:chunkPix], xyzSlab[chunkPix : chunkPix*2], xyzSlab[chunkPix*2 : chunkPix*3], tb, cw, wIn, wOut, aBuf
+	}
+	var next atomic.Int64
+	err := runWorkers(ctx, nw, nw, func(runCtx context.Context, _ int) error {
+		wx, wy, wz, wt, wc, wIn, wOut, aBuf := allocWorker()
+		inView := make([][]float32, inChCount)
+		outView := make([][]float32, outCh)
+		for {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			bi := int(next.Add(1) - 1)
+			if bi >= numBands {
+				return nil
+			}
+			y0 := bi * bandRows
+			y1 := min(y0+bandRows, h)
+			pStart := y0 * w
+			pEnd := y1 * w
+			for p0 := pStart; p0 < pEnd; p0 += chunkPix {
+				cnt := min(chunkPix, pEnd-p0)
+				var aSub []float32
+				if hasAlpha {
+					if aSrc.fp != nil {
+						aSub = aSrc.fp[p0 : p0+cnt]
+					} else {
+						aSrc.readChunk(aBuf, p0, cnt)
+						aSub = aBuf[:cnt]
+					}
+				}
+				for c := range inChCount {
+					if !unpremulBefore && srcs[c].fp != nil {
+						inView[c] = srcs[c].fp[p0 : p0+cnt]
+					} else {
+						srcs[c].readChunk(wIn[c], p0, cnt)
+						if unpremulBefore && aSub != nil {
+							s := wIn[c][:cnt]
+							for i := range cnt {
+								if a := aSub[i]; a > 1e-6 {
+									s[i] /= a
+								} else {
+									s[i] = 0
+								}
+							}
+						}
+						inView[c] = wIn[c][:cnt]
+					}
+				}
+				cx, cy, cz := wx[:cnt], wy[:cnt], wz[:cnt]
+				smPtr, dmPtr := srcMatCache, dstMatCache
+				if srcProf != nil {
+					if !srcProf.toXYZD50WithNitsBuf(inView, numColor, intent, srcNits, cx, cy, cz, &wt, &smPtr, wc) {
+						return errCMSChunkUnsupported
+					}
+				} else {
+					if !enumPlanesToXYZD50Buf(srcCE, inView, numColor, intent, srcNits, oim, cx, cy, cz, &wt, &smPtr) {
+						return errCMSChunkUnsupported
+					}
+				}
+				if scaleNits != 1.0 {
+					if useBPC && srcBP > 0 {
+						applyBPCXYZD50(cx, cy, cz, srcBP, 0)
+					}
+					for i := range cnt {
+						cx[i] *= scaleNits
+						cy[i] *= scaleNits
+						cz[i] *= scaleNits
+					}
+					if useBPC && dstBP > 0 {
+						applyBPCXYZD50(cx, cy, cz, 0, dstBP)
+					}
+				} else if useBPC {
+					applyBPCXYZD50(cx, cy, cz, srcBP, dstBP)
+				}
+				for c := range outCh {
+					outView[c] = wOut[c][:cnt]
+				}
+				var chunkOut [][]float32
+				var cok bool
+				if dstProf != nil {
+					chunkOut, cok = dstProf.fromXYZD50WithNitsBuf(cx, cy, cz, intent, dstNits, outView, &dmPtr, wc)
+				} else {
+					chunkOut, cok = enumPlanesFromXYZD50Buf(dstCE, intent, dstNits, oim, cx, cy, cz, outView, &dmPtr)
+				}
+				if !cok || len(chunkOut) != outCh {
+					return errCMSChunkUnsupported
+				}
+				var outG, outB []float32
+				if outCh == 3 {
+					outG, outB = chunkOut[1], chunkOut[2]
+				}
+				packDisplayBandChunk(chunkOut[0], outG, outB, aSub, pix[p0*bpp:(p0+cnt)*bpp], cnt, dstGray, highDepth, outPremul)
+			}
+		}
+	})
+	if err != nil {
+		if errors.Is(err, errCMSChunkUnsupported) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return img, true, nil
+}
+
+// displayRasterBanded 将Raster经内置ICC、Matrix-TRC或广色域与HDR管线按64行分块行带直写输出至image.Image，消除整图中间浮点平面分配
+// 入参: ctx 用于取消控制的上下文, r 源光栅图像, dstCE 目标枚举色彩编码（可为nil）, o 显示选项
+// 返回: image.Image 渲染后的标准库图像, bool 是否命中行带直出快路径, error 取消、格式或配置错误
+func displayRasterBanded(ctx context.Context, r *Raster, dstCE *ColorEncoding, o DisplayOptions) (image.Image, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	w, h := r.Width, r.Height
+	nPix := w * h
+	numColor := r.ColorChannels
+	baseBD := r.BitDepth
+	if baseBD.BitsPerSample == 0 {
+		baseBD.BitsPerSample = 8
+	}
+	getChSource := func(ch int, bd BitDepth) (displayBandSource, bool) {
+		if ch < len(r.Planes) && len(r.Planes[ch]) >= nPix {
+			return displayBandSource{fp: r.Planes[ch]}, true
+		}
+		if ch < len(r.IntPlanes) && len(r.IntPlanes[ch]) >= nPix {
+			return displayBandSource{ip: r.IntPlanes[ch], bd: bd}, true
+		}
+		return displayBandSource{}, false
+	}
+	colorSrcs := make([]displayBandSource, numColor)
+	for c := range numColor {
+		s, ok := getChSource(c, baseBD)
+		if !ok {
+			return nil, false, nil
+		}
+		colorSrcs[c] = s
+	}
+	srcCE := r.ColorEncoding
+	srcICC := r.ICCProfile
+	targetCE := srcCE
+	var outICC []byte
+	if len(o.OutputICCProfile) > 0 {
+		targetCE = defaultColorEncoding(false)
+		if iccOutputColorSpace(o.OutputICCProfile) == "GRAY" {
+			targetCE = defaultColorEncoding(true)
+		}
+		if dstCE != nil {
+			targetCE.RenderingIntent = dstCE.RenderingIntent
+		}
+		targetCE.WantICC = true
+		outICC = o.OutputICCProfile
+	} else if dstCE != nil {
+		targetCE = *dstCE
+		targetCE.WantICC = false
+	} else {
+		outICC = srcICC
+	}
+	if targetCE.ColorSpace == ColorSpaceRGB || targetCE.ColorSpace == ColorSpaceGray {
+		if targetCE.WhitePoint == 0 {
+			targetCE.WhitePoint = WhitePointD65
+		}
+		if targetCE.ColorSpace == ColorSpaceRGB && targetCE.Primaries == 0 {
+			targetCE.Primaries = PrimariesSRGB
+		}
+		if !targetCE.HaveGamma && targetCE.TransferFunction == 0 {
+			targetCE.TransferFunction = TransferSRGB
+		}
+	}
+	if targetCE.ColorSpace == ColorSpaceXYB || iccOutputColorSpace(outICC) == "CMYK" {
+		return nil, false, nil
+	}
+	alphaIdx := r.AlphaIndex()
+	blackIdx := r.BlackIndex()
+	var aSrc displayBandSource
+	hasAlpha := false
+	srcPremul := false
+	if alphaIdx >= 0 {
+		aBD := r.ExtraChannels[alphaIdx].BitDepth
+		if aBD.BitsPerSample == 0 {
+			aBD = baseBD
+		}
+		if s, ok := getChSource(numColor+alphaIdx, aBD); ok {
+			aSrc = s
+			hasAlpha = true
+			srcPremul = r.ExtraChannels[alphaIdx].AlphaAssociated
+		}
+	}
+	highDepth := r.BitDepth.FloatSample || r.BitDepth.BitsPerSample > 8
+	if alphaIdx >= 0 && (r.ExtraChannels[alphaIdx].BitDepth.FloatSample || r.ExtraChannels[alphaIdx].BitDepth.BitsPerSample > 8) {
+		highDepth = true
+	}
+	unpremulBefore := srcPremul
+	outPremul := srcPremul && !o.UnpremultiplyAlpha
+	oim := r.OpsinInverseMatrix
+	if oim == (OpsinInverseMatrix{}) {
+		oim = defaultOpsinInverseMatrix
+	}
+	var srcMTRC *iccMatrixTRC
+	var srcProf *iccProfileParsed
+	if srcCE.WantICC && len(srcICC) > 0 {
+		if parseICCCICPOnly(srcICC, srcCE.RenderingIntent) == nil {
+			srcMTRC = parseICCMatrixTRC(srcICC)
+		}
+		if srcMTRC == nil {
+			var err error
+			srcProf, err = parseICCProfileWithOptions(ctx, srcICC, iccLoadA2B)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	var dstMTRC *iccMatrixTRC
+	var dstProf *iccProfileParsed
+	if len(outICC) > 0 {
+		if dstCE == nil && len(outICC) >= 68 {
+			targetCE.RenderingIntent = RenderingIntent(binary.BigEndian.Uint32(outICC[64:68]) & 3)
+		}
+		if parseICCCICPOnly(outICC, targetCE.RenderingIntent) == nil {
+			dstMTRC = parseICCMatrixTRC(outICC)
+		}
+		if dstMTRC == nil {
+			var err error
+			dstProf, err = parseICCProfileWithOptions(ctx, outICC, iccDestLoadMask(outICC))
+			if err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	srcEffCE := srcCE
+	if srcProf != nil && srcProf.hasCICP && (isHDRTransfer(srcProf.cicpCE) || (srcProf.mtrc == nil && pickICCLUT(srcProf.a2b, srcProf.intent) == nil)) {
+		srcEffCE = srcProf.cicpCE
+	}
+	dstEffCE := targetCE
+	if dstProf != nil && dstProf.hasCICP && (isHDRTransfer(dstProf.cicpCE) || (dstProf.mtrc == nil && pickICCLUT(dstProf.b2a, dstProf.intent) == nil)) {
+		dstEffCE = dstProf.cicpCE
+	}
+	srcIsPQ := !srcEffCE.WantICC && !srcEffCE.HaveGamma && srcEffCE.TransferFunction == TransferPQ
+	srcIsHLG := !srcEffCE.WantICC && !srcEffCE.HaveGamma && srcEffCE.TransferFunction == TransferHLG
+	dstIsHLG := dstEffCE.ColorSpace != ColorSpaceXYB && !dstEffCE.WantICC && !dstEffCE.HaveGamma && dstEffCE.TransferFunction == TransferHLG
+	dstIsPQ := dstEffCE.ColorSpace != ColorSpaceXYB && !dstEffCE.WantICC && !dstEffCE.HaveGamma && dstEffCE.TransferFunction == TransferPQ
+	srcNits := float64(r.ToneMapping.IntensityTarget)
+	if srcNits <= 0 {
+		if srcIsPQ {
+			srcNits = 10000.0
+		} else if srcIsHLG {
+			srcNits = 1000.0
+		} else {
+			srcNits = 255.0
+		}
+	}
+	outNits := float64(o.DisplayNits)
+	keepSrcICC := dstCE == nil && len(o.OutputICCProfile) == 0 && srcCE.WantICC
+	if outNits <= 0 {
+		if keepSrcICC {
+			outNits = srcNits
+		} else if !isHDRTransfer(dstEffCE) && (isHDRTransfer(srcEffCE) || srcNits > 255.0) {
+			outNits = 255.0
+		} else if !isHDRTransfer(srcEffCE) && dstIsHLG && srcNits <= 255.0 {
+			outNits = 1000.0
+		} else if !isHDRTransfer(srcEffCE) && dstIsPQ && srcNits <= 255.0 {
+			outNits = 10000.0
+		} else {
+			outNits = srcNits
+		}
+	}
+	needToneMap := (srcNits > outNits && !srcIsHLG) || (outNits > srcNits && (dstIsPQ || dstIsHLG)) || (!isHDRTransfer(dstEffCE) && (srcIsPQ || srcIsHLG)) || (srcIsHLG && dstIsHLG && srcNits != outNits)
+	srcNeedCLUT := srcCE.WantICC && len(srcICC) > 0 && srcMTRC == nil
+	dstNeedCLUT := len(outICC) > 0 && dstMTRC == nil
+	needAbsCMS := targetCE.RenderingIntent == IntentAbsolute && (len(outICC) > 0 || len(srcICC) > 0)
+	useCMS := (dstCE != nil || len(o.OutputICCProfile) > 0 || needToneMap) && (srcNeedCLUT || dstNeedCLUT || needAbsCMS)
+	if useCMS && !needToneMap && (dstCE != nil || len(o.OutputICCProfile) > 0) {
+		cmsSrcs := colorSrcs
+		cmsInputICC := srcICC
+		if len(cmsInputICC) == 0 && len(outICC) >= 24 && string(outICC[12:16]) == "link" {
+			cmsInputICC = outICC
+		}
+		if blackIdx >= 0 && numColor == 3 && len(cmsInputICC) >= 20 && string(cmsInputICC[16:20]) == "CMYK" {
+			kBD := r.ExtraChannels[blackIdx].BitDepth
+			if kBD.BitsPerSample == 0 {
+				kBD = baseBD
+			}
+			ks, ok := getChSource(numColor+blackIdx, kBD)
+			if !ok {
+				return nil, false, nil
+			}
+			cmsSrcs = []displayBandSource{colorSrcs[0], colorSrcs[1], colorSrcs[2], ks}
+		} else if blackIdx >= 0 {
+			return nil, false, nil
+		}
+		cmsSrcProf := srcProf
+		if len(srcICC) > 0 && cmsSrcProf == nil {
+			var err error
+			cmsSrcProf, err = parseICCProfileWithOptions(ctx, srcICC, iccLoadA2B)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		cmsDstProf := dstProf
+		if len(outICC) > 0 && cmsDstProf == nil {
+			var err error
+			cmsDstProf, err = parseICCProfileWithOptions(ctx, outICC, iccDestLoadMask(outICC))
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		if (len(srcICC) == 0 || cmsSrcProf != nil) && (len(outICC) == 0 || cmsDstProf != nil) {
+			img, ok, err := builtinCMS{}.displayBanded(ctx, w, h, cmsSrcs, numColor, hasAlpha, aSrc, unpremulBefore, outPremul, highDepth, srcCE, cmsSrcProf, targetCE, cmsDstProf, float32(srcNits), float32(outNits), oim)
+			if err != nil || ok {
+				return img, ok, err
+			}
+		}
+	}
+	if blackIdx >= 0 || useCMS || (srcIsPQ && !isHDRTransfer(dstEffCE) && srcNits <= outNits) {
+		return nil, false, nil
+	}
+	srcIsXYB := srcCE.ColorSpace == ColorSpaceXYB
+	srcWorkCE := srcCE
+	var baseXYB xybRowArgs
+	if srcIsXYB {
+		baseXYB = prepareXYBRowArgs(oim, float32(srcNits))
+		srcWorkCE = defaultColorEncoding(false)
+	}
+	srcWideGamutICC := false
+	if !srcIsXYB && srcCE.WantICC && srcMTRC != nil {
+		if !srcMTRC.isGray && numColor != 1 {
+			id := mat3{1, 0, 0, 0, 1, 0, 0, 0, 1}
+			for k := range 9 {
+				if math.Abs(srcMTRC.iccToSRGB[k]-id[k]) > 1e-3 {
+					srcWideGamutICC = true
+					break
+				}
+			}
+		}
+		srcWorkCE.WantICC = false
+		srcWorkCE.Primaries = PrimariesSRGB
+		srcWorkCE.WhitePoint = WhitePointD65
+	}
+	srcHLGScene := !srcIsXYB && !srcCE.WantICC && srcIsHLG && (dstIsHLG || !isHDRTransfer(dstEffCE))
+	srcHLGApplied := srcHLGScene && !dstIsHLG
+	if srcHLGApplied {
+		srcHLGScene = false
+	}
+	var srcToSRGBMat mat3
+	needSrcMat := false
+	if !srcWorkCE.WantICC && (numColor == 3 || (numColor == 1 && targetCE.RenderingIntent == IntentAbsolute && srcWorkCE.WhitePoint != 0 && srcWorkCE.WhitePoint != WhitePointD65)) {
+		srcForMat := srcWorkCE
+		srcForMat.RenderingIntent = targetCE.RenderingIntent
+		if numColor == 1 {
+			srcForMat.ColorSpace = ColorSpaceRGB
+			srcForMat.Primaries = PrimariesSRGB
+		}
+		if m, need := linearSRGBToTargetMatrix(srcForMat); need {
+			if invM, ok := mat3Inv(m); ok {
+				srcToSRGBMat = invM
+				needSrcMat = true
+			}
+		}
+	}
+	dstGray := targetCE.ColorSpace == ColorSpaceGray
+	if !targetCE.WantICC {
+		dstMTRC = nil
+	}
+	tmCE := defaultColorEncoding(false)
+	var dstMat mat3
+	needDstMat := false
+	needGamutMap := false
+	if !dstGray {
+		if targetCE.WantICC {
+			if dstMTRC != nil && !dstMTRC.isGray {
+				if invM, ok := mat3Inv(dstMTRC.iccToSRGB); ok {
+					dstMat = invM
+					needDstMat = true
+				}
+			}
+		} else {
+			tmCE = targetCE
+			if m, need := linearSRGBToTargetMatrix(targetCE); need {
+				dstMat = m
+				needDstMat = true
+			}
+			if (srcWideGamutICC && targetCE.Primaries == PrimariesSRGB) || (!srcWorkCE.WantICC && srcWorkCE.Primaries != targetCE.Primaries && (targetCE.Primaries == PrimariesSRGB || (srcWorkCE.Primaries == PrimariesBT2100 && targetCE.Primaries == PrimariesP3))) {
+				needGamutMap = true
+			}
+		}
+	}
+	img, pix, bpp := allocDisplayTargetImage(w, h, dstGray, highDepth, outPremul, hasAlpha)
+	const (
+		bandRows = 64
+		chunkPix = 4096
+	)
+	numBands := (h + bandRows - 1) / bandRows
+	nw := resolveWorkers(0, numBands)
+	srcMTRCSRGB := !srcIsXYB && srcCE.WantICC && srcMTRC != nil && !srcMTRC.isGray && numColor != 1 &&
+		isSRGBParametricCurve(&srcMTRC.trc[0]) && isSRGBParametricCurve(&srcMTRC.trc[1]) && isSRGBParametricCurve(&srcMTRC.trc[2])
+	needF64 := !srcIsXYB && srcCE.WantICC && srcMTRC != nil && !srcMTRC.isGray && numColor != 1 && !srcMTRCSRGB
+	var next atomic.Int64
+	err := runWorkers(ctx, nw, nw, func(runCtx context.Context, _ int) error {
+		fSlab := make([]float32, chunkPix*4)
+		rBuf := fSlab[:chunkPix]
+		gBuf := fSlab[chunkPix : chunkPix*2]
+		bBuf := fSlab[chunkPix*2 : chunkPix*3]
+		aBuf := fSlab[chunkPix*3 : chunkPix*4]
+		var f64X, f64Y, f64Z []float64
+		if needF64 {
+			dSlab := make([]float64, chunkPix*3)
+			f64X, f64Y, f64Z = dSlab[:chunkPix], dSlab[chunkPix:chunkPix*2], dSlab[chunkPix*2:chunkPix*3]
+		}
+		for {
+			if err := runCtx.Err(); err != nil {
+				return err
+			}
+			bi := int(next.Add(1) - 1)
+			if bi >= numBands {
+				return nil
+			}
+			y0 := bi * bandRows
+			y1 := min(y0+bandRows, h)
+			pStart := y0 * w
+			pEnd := y1 * w
+			for p0 := pStart; p0 < pEnd; p0 += chunkPix {
+				cnt := min(chunkPix, pEnd-p0)
+				rb, gb, bb := rBuf[:cnt], gBuf[:cnt], bBuf[:cnt]
+				var aSub []float32
+				if hasAlpha {
+					if aSrc.fp != nil {
+						aSub = aSrc.fp[p0 : p0+cnt]
+					} else {
+						aSrc.readChunk(aBuf, p0, cnt)
+						aSub = aBuf[:cnt]
+					}
+				}
+				if numColor == 1 {
+					colorSrcs[0].readChunk(rb, p0, cnt)
+					if unpremulBefore && aSub != nil {
+						for i := range cnt {
+							if a := aSub[i]; a > 1e-6 {
+								rb[i] /= a
+							} else {
+								rb[i] = 0
+							}
+						}
+					}
+					copy(gb, rb)
+					copy(bb, rb)
+				} else {
+					colorSrcs[0].readChunk(rb, p0, cnt)
+					colorSrcs[1].readChunk(gb, p0, cnt)
+					colorSrcs[2].readChunk(bb, p0, cnt)
+					if unpremulBefore && aSub != nil {
+						for i := range cnt {
+							if a := aSub[i]; a > 1e-6 {
+								rb[i] /= a
+								gb[i] /= a
+								bb[i] /= a
+							} else {
+								rb[i], gb[i], bb[i] = 0, 0, 0
+							}
+						}
+					}
+				}
+				if srcIsXYB {
+					ua := scaleXYBArgs{x: &rb[0], y: &gb[0], b: &bb[0], n: int64(cnt)}
+					unscaleXYBPlanesSIMD(&ua)
+					xa := baseXYB
+					xa.x, xa.y, xa.b, xa.n = &rb[0], &gb[0], &bb[0], int64(cnt)
+					xybToLinearSRGBSIMD(&xa)
+				} else if srcCE.WantICC && srcMTRC != nil {
+					if srcMTRC.isGray || numColor == 1 {
+						for i := range cnt {
+							lv := float32(srcMTRC.trc[0].toLinear(float64(rb[i])))
+							rb[i], gb[i], bb[i] = lv, lv, lv
+						}
+					} else if srcMTRCSRGB {
+						s0 := srgbSliceArgs{plane: &rb[0], n: int64(cnt)}
+						srgbEOTFSliceSIMD(&s0)
+						s1 := srgbSliceArgs{plane: &gb[0], n: int64(cnt)}
+						srgbEOTFSliceSIMD(&s1)
+						s2 := srgbSliceArgs{plane: &bb[0], n: int64(cnt)}
+						srgbEOTFSliceSIMD(&s2)
+						ma := mat3RowArgs{r: &rb[0], g: &gb[0], b: &bb[0], n: int64(cnt), mat: [9]float64(srcMTRC.iccToSRGB)}
+						applyMat3RowSIMD(&ma)
+					} else {
+						dx, dy, dz := f64X[:cnt], f64Y[:cnt], f64Z[:cnt]
+						applyICCCurveToLinearF32ToF64(&srcMTRC.trc[0], rb, dx)
+						applyICCCurveToLinearF32ToF64(&srcMTRC.trc[1], gb, dy)
+						applyICCCurveToLinearF32ToF64(&srcMTRC.trc[2], bb, dz)
+						ma := mat3F64ToF32Args{x: &dx[0], y: &dy[0], z: &dz[0], r: &rb[0], g: &gb[0], b: &bb[0], n: int64(cnt), mat: [9]float64(srcMTRC.iccToSRGB)}
+						mat3F64ToF32SIMD(&ma)
+					}
+				} else if srcHLGScene || srcHLGApplied {
+					for i := range cnt {
+						rb[i] = float32(hlgChannelToScene(float64(rb[i])))
+						gb[i] = float32(hlgChannelToScene(float64(gb[i])))
+						bb[i] = float32(hlgChannelToScene(float64(bb[i])))
+					}
+					if srcHLGApplied {
+						applyHLGOOTFLinear(rb, gb, bb, srcWorkCE, outNits, false)
+					}
+				} else {
+					applyTransferEOTFWorkers(rb, gb, bb, srcCE, float32(srcNits), 1)
+				}
+				if needSrcMat {
+					ma := mat3RowArgs{r: &rb[0], g: &gb[0], b: &bb[0], n: int64(cnt), mat: [9]float64(srcToSRGBMat)}
+					applyMat3RowSIMD(&ma)
+				}
+				var gOut, bOut []float32
+				if dstGray {
+					ga := mergeLinearGrayArgs{r: &rb[0], g: &gb[0], b: &bb[0], n: int64(cnt)}
+					mergeLinearGrayRowSIMD(&ga)
+				} else {
+					gOut, bOut = gb, bb
+					if needDstMat {
+						ma := mat3RowArgs{r: &rb[0], g: &gb[0], b: &bb[0], n: int64(cnt), mat: [9]float64(dstMat)}
+						applyMat3RowSIMD(&ma)
+					}
+				}
+				if srcHLGScene {
+					for i := range cnt {
+						rb[i] = float32(linearToHLGChannel(float64(rb[i])))
+						if gOut != nil {
+							gOut[i] = float32(linearToHLGChannel(float64(gOut[i])))
+							bOut[i] = float32(linearToHLGChannel(float64(bOut[i])))
+						}
+					}
+				} else {
+					if srcHLGApplied {
+						if gOut != nil {
+							gamutMapLinear(rb, gOut, bOut, tmCE)
+						} else {
+							for i := range cnt {
+								rb[i] = float32(clamp01(float64(rb[i])))
+							}
+						}
+					} else if srcNits > outNits {
+						applyToneMappingLinearEx(rb, gOut, bOut, tmCE, r.ToneMapping, srcNits, outNits, true)
+					} else if outNits > srcNits && (dstIsPQ || dstIsHLG) {
+						sc := float32(srcNits / outNits)
+						for i := range cnt {
+							rb[i] *= sc
+							if gOut != nil {
+								gOut[i] *= sc
+								bOut[i] *= sc
+							}
+						}
+					} else if needGamutMap && gOut != nil && !isHDRTransfer(targetCE) {
+						gamutMapLinear(rb, gOut, bOut, tmCE)
+					}
+					if targetCE.WantICC {
+						if dstMTRC != nil {
+							if dstGray || dstMTRC.isGray {
+								for i := range cnt {
+									rb[i] = float32(dstMTRC.trc[0].fromLinear(float64(rb[i])))
+								}
+							} else {
+								for i := range cnt {
+									rb[i] = float32(dstMTRC.trc[0].fromLinear(float64(rb[i])))
+									gb[i] = float32(dstMTRC.trc[1].fromLinear(float64(gb[i])))
+									bb[i] = float32(dstMTRC.trc[2].fromLinear(float64(bb[i])))
+								}
+							}
+						} else {
+							applyTransferOETF(rb, gOut, bOut, defaultColorEncoding(dstGray), float32(outNits))
+						}
+					} else {
+						applyTransferOETF(rb, gOut, bOut, targetCE, float32(outNits))
+					}
+				}
+				packDisplayBandChunk(rb, gOut, bOut, aSub, pix[p0*bpp:(p0+cnt)*bpp], cnt, dstGray, highDepth, outPremul)
+			}
+		}
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return img, true, nil
 }

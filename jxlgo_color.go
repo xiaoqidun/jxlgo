@@ -419,9 +419,9 @@ func ApplyGainMap(base, gainMap *Raster, meta GainMapMetadata, displayHeadroom f
 	return ApplyGainMapWithOptions(context.Background(), base, gainMap, meta, displayHeadroom, nil)
 }
 
-// ApplyGainMapWithOptions 在Context、Limits与可选外部CMS控制下按ISO/IEC 21496-1规范合成目标Headroom线性光光栅
-// 入参: ctx 用于取消控制的Context, base 基础图像光栅, gainMap 增益图光栅, meta 解析后的增益图元数据, displayHeadroom 目标显示对数动态范围余量, opts 可选替代色彩、CMS与资源上限配置
-// 返回: *Raster 合成后的32位浮点线性光光栅图像, error 取消、超限或参数错误
+// ApplyGainMapWithOptions 在Context与可选外部CMS控制下按ISO/IEC 21496-1规范合成目标Headroom线性光光栅
+// 入参: ctx 用于取消控制的Context, base 基础图像光栅, gainMap 增益图光栅, meta 解析后的增益图元数据, displayHeadroom 目标显示对数动态范围余量, opts 可选替代色彩与CMS配置
+// 返回: *Raster 合成后的32位浮点线性光光栅图像, error 取消或参数错误
 func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta GainMapMetadata, displayHeadroom float64, opts *GainMapApplyOptions) (*Raster, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
@@ -438,12 +438,6 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 	}
 	w, h := base.Width, base.Height
 	gw, gh := gainMap.Width, gainMap.Height
-	if err := checkLimitsPixels(o.Limits, uint64(w), uint64(h)); err != nil {
-		return nil, err
-	}
-	if err := checkLimitsMemory(o.Limits, uint64(w)*uint64(h)*4*6, "gain map synthesis buffers"); err != nil {
-		return nil, err
-	}
 	maxIntU := uint(int(^uint(0) >> 1))
 	hiB, nPixU := bits.Mul(uint(w), uint(h))
 	hiG, gmPixU := bits.Mul(uint(gw), uint(gh))
@@ -576,7 +570,7 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 				}
 			}
 		} else if base.ColorEncoding.WantICC && len(base.ICCProfile) > 0 {
-			baseProf, err := parseICCProfileWithOptions(ctx, base.ICCProfile, o.Limits, iccLoadA2B)
+			baseProf, err := parseICCProfileWithOptions(ctx, base.ICCProfile, iccLoadA2B)
 			if err != nil {
 				return nil, err
 			}
@@ -729,7 +723,7 @@ func ApplyGainMapWithOptions(ctx context.Context, base, gainMap *Raster, meta Ga
 			}
 			if !useAltICC {
 				var perr error
-				fullProf, perr = parseICCProfileWithOptions(ctx, altICC, o.Limits, iccLoadA2B)
+				fullProf, perr = parseICCProfileWithOptions(ctx, altICC, iccLoadA2B)
 				if perr != nil {
 					return nil, perr
 				}
@@ -1143,12 +1137,6 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 	if opts != nil {
 		o = *opts
 	}
-	if err := checkLimitsPixels(o.Limits, uint64(w), uint64(h)); err != nil {
-		return nil, err
-	}
-	if err := checkLimitsMemory(o.Limits, uint64(w)*uint64(h)*4*12, "gain map build buffers"); err != nil {
-		return nil, err
-	}
 	hiP, nPixU := bits.Mul(uint(w), uint(h))
 	if hiP != 0 || nPixU > uint(int(^uint(0)>>1)) {
 		return nil, formatErr("gainmap", "raster dimensions overflow")
@@ -1321,12 +1309,12 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 						conv, cmsOK = res, true
 					}
 				} else {
-					prof, perr := parseICCProfileWithOptions(ctx, r.ICCProfile, o.Limits, iccLoadA2B)
+					prof, perr := parseICCProfileWithOptions(ctx, r.ICCProfile, iccLoadA2B)
 					if perr != nil {
 						return [3][]float32{}, perr
 					}
 					if prof != nil {
-						res, ok, cerr := (builtinCMS{limits: o.Limits}).transformWithProfilesCtx(ctx, r.ColorEncoding, prof, linSRGB, nil, cmsIn, r.ColorChannels, cmsSrcNits, 255.0, defaultOpsinInverseMatrix)
+						res, ok, cerr := (builtinCMS{}).transformWithProfilesCtx(ctx, r.ColorEncoding, prof, linSRGB, nil, cmsIn, r.ColorChannels, cmsSrcNits, 255.0, defaultOpsinInverseMatrix)
 						if cerr != nil {
 							return [3][]float32{}, cerr
 						}
@@ -1398,7 +1386,7 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 		var workProf *iccProfileParsed
 		if mtrc == nil {
 			var perr error
-			workProf, perr = parseICCProfileWithOptions(ctx, workRaster.ICCProfile, o.Limits, 0)
+			workProf, perr = parseICCProfileWithOptions(ctx, workRaster.ICCProfile, 0)
 			if perr != nil {
 				return nil, perr
 			}
@@ -1562,7 +1550,6 @@ func BuildGainMap(ctx context.Context, sdr, hdr *Raster, opts *GainMapEncodeOpti
 		Format:   FormatCodestream,
 		Lossless: o.Lossless,
 		Distance: o.Distance,
-		Limits:   o.Limits,
 	}
 	if !encOpts.Lossless && encOpts.Distance <= 0 {
 		encOpts.Distance = 0.5
@@ -2317,7 +2304,7 @@ func parseICCCurveTag(tagData []byte) (iccCurve, bool) {
 			}
 			return iccCurve{kind: 1, gamma: g}, true
 		}
-		if uint64(count) > 65536 || uint64(len(tagData)-12) < uint64(count)*2 {
+		if uint64(count) > (uint64(len(tagData))-12)/2 {
 			return iccCurve{}, false
 		}
 		lut := make([]float64, count)
@@ -2378,7 +2365,7 @@ func parseICCMatrixTRC(profile []byte) *iccMatrixTRC {
 		return nil
 	}
 	tagCount := binary.BigEndian.Uint32(profile[128:132])
-	if uint64(tagCount) > 4096 || 132+uint64(tagCount)*12 > uint64(len(profile)) {
+	if uint64(tagCount) > (uint64(len(profile))-132)/12 {
 		return nil
 	}
 	getTag := func(sig string) []byte {
@@ -4422,24 +4409,6 @@ func convertOutputColorSpace(
 	cms ColorManagementSystem,
 	numColor int,
 ) ([][]float32, ColorEncoding, []byte, int, bool, error) {
-	return convertOutputColorSpaceWithLimits(ctx, planes, srcLinear, hdr, dstCE, dstICC, displayNits, cms, numColor, Limits{})
-}
-
-// convertOutputColorSpaceWithLimits 在资源限制与上下文控制下将解码后的通道平面转换到目标色彩空间
-// 入参: ctx 用于取消控制的上下文, planes 画布通道平面切片, srcLinear 输入主色平面是否已处于线性光空间, hdr 码流头配置, dstCE 目标色彩编码（nil保持源编码）, dstICC 目标ICC配置（非空时优先生效）, displayNits 目标显示峰值亮度（尼特，非正数自动推导）, cms 可选外部色彩管理系统, numColor 源主色通道数, limits 资源上限配置
-// 返回: [][]float32 转换后的通道平面切片, ColorEncoding 输出色彩编码, []byte 输出ICC配置, int 输出主色通道数, bool 是否由外部CMS完成色彩转换, error 取消、超限或外部CMS转换错误
-func convertOutputColorSpaceWithLimits(
-	ctx context.Context,
-	planes [][]float32,
-	srcLinear bool,
-	hdr *codestreamHeader,
-	dstCE *ColorEncoding,
-	dstICC []byte,
-	displayNits float32,
-	cms ColorManagementSystem,
-	numColor int,
-	limits Limits,
-) ([][]float32, ColorEncoding, []byte, int, bool, error) {
 	ctx = normalizeContext(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, ColorEncoding{}, nil, 0, false, err
@@ -4482,7 +4451,7 @@ func convertOutputColorSpaceWithLimits(
 		}
 		if srcMTRC == nil {
 			var err error
-			srcProf, err = parseICCProfileWithOptions(ctx, srcICC, limits, iccLoadA2B)
+			srcProf, err = parseICCProfileWithOptions(ctx, srcICC, iccLoadA2B)
 			if err != nil {
 				return nil, ColorEncoding{}, nil, 0, false, err
 			}
@@ -4499,7 +4468,7 @@ func convertOutputColorSpaceWithLimits(
 		}
 		if dstMTRC == nil {
 			var err error
-			dstProf, err = parseICCProfileWithOptions(ctx, outICC, limits, iccDestLoadMask(outICC))
+			dstProf, err = parseICCProfileWithOptions(ctx, outICC, iccDestLoadMask(outICC))
 			if err != nil {
 				return nil, ColorEncoding{}, nil, 0, false, err
 			}
@@ -4566,18 +4535,14 @@ func convertOutputColorSpaceWithLimits(
 		dstNeedCLUT := len(outICC) > 0 && dstMTRC == nil
 		needAbsCMS := targetCE.RenderingIntent == IntentAbsolute && (len(outICC) > 0 || (!srcLinear && len(srcICC) > 0))
 		if srcNeedCLUT || dstNeedCLUT || needAbsCMS {
-			effCMS = builtinCMS{limits: limits}
+			effCMS = builtinCMS{}
 		}
 	}
 	callCMS := func(sCE ColorEncoding, sICC []byte, sProf *iccProfileParsed, dCE ColorEncoding, dICC []byte, dProf *iccProfileParsed, ps [][]float32, nc int, sNits, dNits float32) ([][]float32, bool, error) {
 		if bc, ok := effCMS.(builtinCMS); ok {
-			effLim := bc.limits
-			if effLim == (Limits{}) {
-				effLim = limits
-			}
 			if len(sICC) > 0 && sProf == nil {
 				var err error
-				sProf, err = parseICCProfileWithOptions(ctx, sICC, effLim, iccLoadA2B)
+				sProf, err = parseICCProfileWithOptions(ctx, sICC, iccLoadA2B)
 				if err != nil {
 					return nil, false, err
 				}
@@ -4587,7 +4552,7 @@ func convertOutputColorSpaceWithLimits(
 			}
 			if len(dICC) > 0 && dProf == nil {
 				var err error
-				dProf, err = parseICCProfileWithOptions(ctx, dICC, effLim, iccDestLoadMask(dICC))
+				dProf, err = parseICCProfileWithOptions(ctx, dICC, iccDestLoadMask(dICC))
 				if err != nil {
 					return nil, false, err
 				}
